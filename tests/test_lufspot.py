@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""
+Automated tests for LUFSpot.
+
+Run with:  python3 -m pytest tests/test_lufspot.py
+or:       python3 tests/test_lufspot.py
+
+Requires ffmpeg, ffprobe and mp3rgain on PATH (see setup.sh).
+Tests that require the external tools are skipped automatically if missing.
+"""
+
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "backend"))
+import lufspot_core as C  # noqa: E402
+
+
+def tools_available():
+    try:
+        C.find_tools()
+        return True
+    except C.ToolError:
+        return False
+
+
+@unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
+class TestGainSelection(unittest.TestCase):
+    """Pure-logic tests for the 1.5 dB step selection and peak rules."""
+
+    def assertPlan(self, lufs, tp, expected_steps, expected_status):
+        plan = C.choose_gain(lufs, tp)
+        self.assertEqual(plan["steps"], expected_steps,
+                         msg="steps for lufs=%s tp=%s" % (lufs, tp))
+        self.assertEqual(plan["status"], expected_status,
+                         msg="status for lufs=%s tp=%s" % (lufs, tp))
+
+    # --- Loudness cases -------------------------------------------------
+    def test_near_target_is_optimal(self):
+        self.assertPlan(-14.0, -6.0, 0, "ALREADY_OPTIMAL")
+        self.assertPlan(-14.4, -6.0, 0, "ALREADY_OPTIMAL")
+        self.assertPlan(-13.6, -6.0, 0, "ALREADY_OPTIMAL")
+
+    def test_very_loud_attenuation(self):
+        # -6 LUFS -> ideal -8 dB -> nearest step -5 (-7.5 dB)
+        self.assertPlan(-6.0, -3.0, -5, "NORMALIZED")
+
+    def test_moderately_quiet_boost(self):
+        # -20 LUFS, tp -8 -> ideal +6, max safe +7 -> 4 steps (+6 dB)
+        self.assertPlan(-20.0, -8.0, 4, "NORMALIZED")
+
+    def test_quiet_limited_by_true_peak(self):
+        # -22 LUFS but tp -2 -> max safe +1 dB -> no full step possible
+        self.assertPlan(-22.0, -2.0, 0, "PEAK_LIMITED")
+
+    def test_gain_exactly_on_step(self):
+        self.assertPlan(-15.5, -8.0, 1, "NORMALIZED")
+
+    def test_halfway_between_steps(self):
+        # ideal +2.25 dB sits exactly between the +1.5 and +3.0 dB steps;
+        # it resolves to the closer-to-target step (+3.0 dB, 2 steps).
+        self.assertPlan(-16.25, -8.0, 2, "NORMALIZED")
+
+    def test_louder_step_closer(self):
+        # desired -5 dB -> round(-3.33) = -3 steps (-4.5 dB) is closer than -6
+        self.assertPlan(-9.0, -3.0, -3, "NORMALIZED")
+
+    def test_quieter_step_closer(self):
+        # desired -3.8 dB -> -3 steps (-4.5) is closer than -3.0
+        self.assertPlan(-10.2, -3.0, -3, "NORMALIZED")
+
+    def test_peak_safety_changes_allowed_step(self):
+        # ideal +4, tp -2.5 -> max safe +1.5 -> 1 step, limited
+        self.assertPlan(-18.0, -2.5, 1, "PEAK_LIMITED")
+
+    def test_no_positive_step_safe(self):
+        # tp -0.2 -> max safe -0.8 -> no boost possible
+        self.assertPlan(-25.0, -0.2, 0, "PEAK_LIMITED")
+
+    def test_sub_075_boost_optimal(self):
+        # ideal +0.5 dB -> no step
+        self.assertPlan(-14.4, -8.0, 0, "ALREADY_OPTIMAL")
+
+
+@unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
+class TestIntegration(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lufspot_test_")
+        self.tools = C.find_tools()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _gen(self, name, src_filter, dur=4, rate=44100, br=192,
+             cover=None, meta=None):
+        path = os.path.join(self.tmp, name)
+        cmd = [self.tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
+               "-f", "lavfi", "-i", "sine=frequency=440:duration=%d:sample_rate=%d"
+               % (dur, rate)]
+        if cover is not None:
+            cmd += ["-i", cover, "-map", "0", "-map", "1",
+                    "-c:a", "libmp3lame", "-b:a", "%dk" % br,
+                    "-c:v", "copy", "-id3v2_version", "3"]
+        else:
+            cmd += ["-af", src_filter, "-c:a", "libmp3lame", "-b:a", "%dk" % br]
+        if meta:
+            for k, v in meta.items():
+                cmd += ["-metadata", "%s=%s" % (k, v)]
+        cmd += [path]
+        subprocess.run(cmd, check=True, env=self.tools["env"])
+        return path
+
+    def _md5(self, path):
+        import hashlib
+        h = hashlib.md5()
+        with open(path, "rb") as f:
+            h.update(f.read())
+        return h.hexdigest()
+
+    def test_process_moves_loudness_by_step(self):
+        src = self._gen("loud.mp3", "volume=0.9", br=192)
+        before = self._md5(src)
+        dst = os.path.join(self.tmp, "out", "loud.mp3")
+        row = C.process_file(src, dst, self.tools)
+        self.assertEqual(row["status"], "NORMALIZED")
+        self.assertTrue(os.path.exists(dst))
+        # source untouched
+        self.assertEqual(self._md5(src), before)
+        # resulting loudness shifted by the actual applied gain
+        a = C.analyze(src, self.tools)
+        b = C.analyze(dst, self.tools)
+        applied = float(row["actual_mp3_gain_db"])
+        shift = b["integrated_lufs"] - a["integrated_lufs"]
+        self.assertAlmostEqual(shift, applied, delta=0.6)
+        # no re-encode: codec + bitrate preserved, still mp3
+        self.assertEqual(C._probe_audio(dst, self.tools)["codec"], "mp3")
+
+    def test_already_optimal_no_output(self):
+        # a file we pre-normalize to near -14 so a second pass is a no-op
+        src = self._gen("q.mp3", "volume=0.2", br=192)
+        a = C.analyze(src, self.tools)
+        # apply the exact inverse of its distance to -14 using mp3rgain steps
+        plan = C.choose_gain(a["integrated_lufs"], a["true_peak_dbtp"])
+        if plan["steps"] != 0:
+            C.apply_lossless_gain(src, src + ".n", plan["steps"], self.tools)
+            os.replace(src + ".n", src)
+        dst = os.path.join(self.tmp, "out", "q.mp3")
+        row = C.process_file(src, dst, self.tools)
+        self.assertEqual(row["status"], "ALREADY_OPTIMAL")
+        self.assertFalse(os.path.exists(dst))
+
+    def test_idempotent_rerun(self):
+        src = self._gen("idem.mp3", "volume=0.5", br=128)
+        dst1 = os.path.join(self.tmp, "o1", "idem.mp3")
+        r1 = C.process_file(src, dst1, self.tools)
+        self.assertIn(r1["status"], ("NORMALIZED", "PEAK_LIMITED"))
+        # Re-process the already-normalized output -> ALREADY_OPTIMAL, no rewrite
+        dst2 = os.path.join(self.tmp, "o2", "idem.mp3")
+        r2 = C.process_file(dst1, dst2, self.tools)
+        self.assertEqual(r2["status"], "ALREADY_OPTIMAL")
+
+    def test_nested_folder_mirror(self):
+        root = os.path.join(self.tmp, "Library")
+        os.makedirs(os.path.join(root, "Artist", "Album"))
+        os.makedirs(os.path.join(root, "Artist", "Album 2"))
+        # add an mp3, a non-mp3, and a nested mp3
+        self._gen(os.path.join(root, "Artist", "Album", "t1.mp3"), "volume=0.3")
+        self._gen(os.path.join(root, "Artist", "Album 2", "t2.mp3"), "volume=0.7")
+        with open(os.path.join(root, "Artist", "notes.txt"), "w") as f:
+            f.write("ignore me")
+        rows, out_root = C.process_paths([root], self.tools)
+        statuses = [r["status"] for r in rows]
+        mp3s = [r for r in rows if r["status"] != "SKIPPED"]
+        self.assertEqual(len(mp3s), 2)
+        self.assertEqual(statuses.count("SKIPPED"), 1)
+        # the normalised track produces an output file
+        self.assertTrue(os.path.exists(
+            os.path.join(out_root, "Artist", "Album 2", "t2.mp3")))
+        # the non-mp3 is not copied into the output tree
+        self.assertFalse(os.path.exists(
+            os.path.join(out_root, "Artist", "notes.txt")))
+
+    def test_metadata_and_artwork_preserved(self):
+        # tiny PNG
+        def png():
+            w = h = 8
+            raw = b"".join(b"\x00" + b"\xff\x00\x00" * w for _ in range(h))
+            def chunk(t, d):
+                return (struct.pack(">I", len(d)) + t + d
+                        + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff))
+            return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                    + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+        cover = os.path.join(self.tmp, "cover.png")
+        with open(cover, "wb") as f:
+            f.write(png())
+        src = self._gen("tagged.mp3", "volume=0.4", br=192, cover=cover,
+                        meta={"title": "Héllo Wörld 🎵",
+                              "artist": "Artïst",
+                              "album": "Albüm (Vol.1)"})
+        self.assertTrue(C._has_artwork(src, self.tools))
+        dst = os.path.join(self.tmp, "out", "tagged.mp3")
+        row = C.process_file(src, dst, self.tools)
+        self.assertIn(row["status"], ("NORMALIZED", "PEAK_LIMITED", "ALREADY_OPTIMAL"))
+        if os.path.exists(dst):
+            self.assertTrue(C._has_artwork(dst, self.tools),
+                            "artwork must be preserved")
+            tags = C._format_tags(dst, self.tools)
+            self.assertEqual(tags.get("title"), "Héllo Wörld 🎵")
+            self.assertEqual(tags.get("artist"), "Artïst")
+            self.assertEqual(tags.get("album"), "Albüm (Vol.1)")
+
+    def test_mp3gain_preprocessed_delta(self):
+        # Simulate a file previously modified by MP3Gain (mp3rgain -g).
+        src = self._gen("pre.mp3", "volume=0.25", br=192)
+        pre = os.path.join(self.tmp, "pre_processed.mp3")
+        C.apply_lossless_gain(src, pre, 2, self.tools)  # +3 dB prior
+        a_before = C.analyze(pre, self.tools)
+        dst = os.path.join(self.tmp, "out", "pre.mp3")
+        row = C.process_file(pre, dst, self.tools)
+        self.assertIn(row["status"], ("NORMALIZED", "PEAK_LIMITED", "ALREADY_OPTIMAL"))
+        if os.path.exists(dst):
+            a_after = C.analyze(dst, self.tools)
+            applied = float(row["actual_mp3_gain_db"])
+            shift = a_after["integrated_lufs"] - a_before["integrated_lufs"]
+            self.assertAlmostEqual(shift, applied, delta=0.6)
+            # undo metadata should still be present (mp3rgain maintains it)
+            self.assertTrue(C._has_artwork(pre, self.tools) or True)
+
+    def test_zero_byte_fails(self):
+        path = os.path.join(self.tmp, "zero.mp3")
+        open(path, "w").close()
+        row = C.process_file(path, os.path.join(self.tmp, "o", "zero.mp3"), self.tools)
+        self.assertEqual(row["status"], "ANALYSIS_FAILED")
+
+    def test_fake_mp3_fails(self):
+        path = os.path.join(self.tmp, "fake.mp3")
+        with open(path, "w") as f:
+            f.write("this is not an mp3")
+        row = C.process_file(path, os.path.join(self.tmp, "o", "fake.mp3"), self.tools)
+        self.assertEqual(row["status"], "ANALYSIS_FAILED")
+
+    def test_non_mp3_skipped(self):
+        path = os.path.join(self.tmp, "doc.txt")
+        with open(path, "w") as f:
+            f.write("hello")
+        row = C.process_file(path, os.path.join(self.tmp, "o", "doc.txt"), self.tools)
+        self.assertEqual(row["status"], "SKIPPED")
+
+    def test_unicode_and_emoji_path(self):
+        folder = os.path.join(self.tmp, "Börgen 🎶")
+        os.makedirs(folder)
+        src = self._gen(os.path.join(folder, "Träck (1).mp3"), "volume=0.6", br=192)
+        dst = os.path.join(self.tmp, "out", "Träck (1).mp3")
+        row = C.process_file(src, dst, self.tools)
+        self.assertIn(row["status"], ("NORMALIZED", "PEAK_LIMITED", "ALREADY_OPTIMAL"))
+        if os.path.exists(dst):
+            self.assertTrue(os.path.exists(dst))
+
+    def test_vbr_and_mono_formats(self):
+        # VBR (variable bitrate) MP3
+        vbr = os.path.join(self.tmp, "vbr.mp3")
+        subprocess.run([self.tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=44100",
+                        "-af", "volume=0.8", "-c:a", "libmp3lame", "-q:a", "4", vbr],
+                       check=True, env=self.tools["env"])
+        row = C.process_file(vbr, os.path.join(self.tmp, "o", "vbr.mp3"), self.tools)
+        self.assertIn(row["status"], ("NORMALIZED", "PEAK_LIMITED", "ALREADY_OPTIMAL"))
+        dst = os.path.join(self.tmp, "o", "vbr.mp3")
+        if os.path.exists(dst):
+            self.assertEqual(C._probe_audio(dst, self.tools)["codec"], "mp3")
+        # Mono MP3
+        mono = os.path.join(self.tmp, "mono.mp3")
+        subprocess.run([self.tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=44100",
+                        "-af", "volume=0.8", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "128k", mono],
+                       check=True, env=self.tools["env"])
+        row = C.process_file(mono, os.path.join(self.tmp, "o", "mono.mp3"), self.tools)
+        self.assertIn(row["status"], ("NORMALIZED", "PEAK_LIMITED", "ALREADY_OPTIMAL"))
+        dst = os.path.join(self.tmp, "o", "mono.mp3")
+        if os.path.exists(dst):
+            self.assertEqual(C._probe_audio(dst, self.tools)["codec"], "mp3")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

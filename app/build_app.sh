@@ -1,0 +1,79 @@
+#!/bin/bash
+# Builds LUFSpot.app — a tiny native macOS drop-target app.
+#
+# The app executable is a small Objective-C / AppKit program (app/main.m)
+# that shows a "drop here" window when opened directly, accepts file/folder
+# drops on the app icon or inside the window, and runs the bundled Python
+# backend. No Electron, no web UI, no large framework.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+APP="$ROOT/LUFSpot.app"
+CONTENTS="$APP/Contents"
+MACOS="$CONTENTS/MacOS"
+RES="$CONTENTS/Resources/lufspot"
+
+rm -rf "$APP"
+mkdir -p "$MACOS" "$RES"
+
+# Copy backend into the bundle (single source of truth lives in backend/).
+cp "$ROOT/backend/lufspot_core.py" "$RES/lufspot_core.py"
+cp "$ROOT/backend/lufspot_cli.py"  "$RES/lufspot_cli.py"
+
+# Compile the native drop-target executable.
+echo "==> Compiling native app executable"
+clang -framework AppKit -framework Foundation -framework UniformTypeIdentifiers \
+      -fobjc-arc -O2 -o "$MACOS/LUFSpot" "$SCRIPT_DIR/main.m"
+
+cat > "$CONTENTS/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>LUFSpot</string>
+    <key>CFBundleDisplayName</key>
+    <string>LUFSpot</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.lufspot.app</string>
+    <key>CFBundleVersion</key>
+    <string>1.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>LUFSpot</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>CFBundleIconFile</key>
+    <string>appicon</string>
+    <key>LSItemContentTypes</key>
+    <array>
+        <string>public.item</string>
+        <string>public.content</string>
+        <string>public.data</string>
+        <string>public.audio</string>
+        <string>public.mp3</string>
+        <string>public.directory</string>
+        <string>public.folder</string>
+    </array>
+    <key>CFBundleTypeRole</key>
+    <string>Viewer</string>
+    <key>LSHandlerRank</key>
+    <string>Alternate</string>
+</dict>
+</plist>
+PLIST
+
+# Ad-hoc sign so local launches are not quarantined (no Apple ID required).
+if command -v codesign >/dev/null 2>&1; then
+  echo "==> Ad-hoc signing"
+  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || \
+    echo "    (codesign unavailable/written; run 'xattr -dr com.apple.quarantine LUFSpot.app' if Gatekeeper blocks)"
+fi
+
+echo "Built $APP"

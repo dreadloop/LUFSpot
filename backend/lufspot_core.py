@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""
+LUFSpot core normalization logic.
+
+This module contains the entire normalization algorithm separate from any UI,
+so it can be imported and tested directly. It deliberately has no macOS /
+GUI dependencies.
+
+Hard requirements honoured here:
+  * No MP3 re-encoding. Gain is applied with `mp3rgain -g` which modifies the
+    MP3 frame / global-gain fields losslessly (1.5 dB quantised steps).
+  * Audio is only *decoded* (to PCM) for analysis and verification, never
+    re-encoded back to MP3.
+  * Metadata and embedded artwork are preserved (verified after each change).
+  * Source files are never modified; normalized copies are written to a
+    separate output tree using atomic temp-file + rename.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+
+# ---------------------------------------------------------------------------
+# Policy constants (hard-coded on purpose: this utility has exactly one job)
+# ---------------------------------------------------------------------------
+
+TARGET_LUFS = -14.0          # Spotify "Normal" behaviour target (approx)
+PEAK_CEILING_DBTP = -1.0     # maximum allowed true peak when boosting
+STEP_DB = 1.5                # one MP3 lossless gain step
+MAX_STEPS = 30               # safety cap (~ +45 dB / -45 dB)
+# A file whose measured loudness is within this distance of the -14 LUFS
+# target is treated as "already optimal" (do nothing). The natural
+# nearest-step boundary is +/-0.75 LU (half of one 1.5 dB step); this band
+# of 0.8 LU adds a little hysteresis for measurement / gain-step variance
+# (~0.1 dB, measured) while still choosing the closer available step whenever
+# it is meaningfully better. After a normalisation pass the result is at most
+# ~0.75 dB (rounding) + ~0.1 dB (mp3rgain step inaccuracy) from target, so
+# re-processing converges and never oscillates.
+NO_CHANGE_BAND_DB = 0.8
+
+# Verification tolerances
+GAIN_TOL_DB = 0.75           # applied gain must be within this of expected
+TP_TOL_DB = 0.30             # true peak may slightly exceed ceiling by this
+# Max absolute (full-scale) decode difference that still counts as pure
+# multiplicative gain. We already prove the gain amount via an independent
+# loudness re-measure (gain_matches); this is a supplementary structural
+# check. Quiet signals have small RMS, which inflates an RMS-relative metric,
+# so we compare the absolute peak error instead.
+REENCODE_ABS_TOL = 0.05
+
+HOMEBREW_PATHS = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+]
+
+# Tags that the gain tool may legitimately add/alter; never treated as loss.
+IGNORE_TAGS = {
+    "encoder",
+    "encoded_by",
+    "mp3gain_undo",
+    "mp3gain_minmax",
+    "replaygain_track_gain",
+    "replaygain_track_peak",
+    "replaygain_album_gain",
+    "replaygain_album_peak",
+    "replaygain_reference_loudness",
+}
+
+
+class ToolError(Exception):
+    """Raised when a required external tool is missing or misbehaves."""
+
+
+# ---------------------------------------------------------------------------
+# Tool discovery
+# ---------------------------------------------------------------------------
+
+def find_tools():
+    """Locate ffmpeg / ffprobe / mp3rgain.
+
+    Platform-agnostic: the system ``PATH`` is searched first (so a tool
+    installed by any package manager is found), with the common Homebrew
+    directories kept as a macOS convenience fallback. Raises ToolError if a
+    tool is missing.
+    """
+    env = dict(os.environ)
+    search_path = os.pathsep.join([env.get("PATH", "")] + HOMEBREW_PATHS)
+    env["PATH"] = search_path
+    tools = {}
+    for name in ("ffmpeg", "ffprobe", "mp3rgain"):
+        path = shutil.which(name, path=search_path)
+        if not path:
+            raise ToolError(
+                "Required tool not found: %s.\n"
+                "Install ffmpeg and mp3rgain (e.g. Homebrew on macOS, your "
+                "distribution's package manager on Linux) and ensure they "
+                "are on PATH, then retry." % name
+            )
+        tools[name] = path
+    tools["env"] = env
+    return tools
+
+
+def _run(tools, cmd, **kw):
+    return subprocess.run(
+        cmd, env=tools["env"], capture_output=True, **kw
+    )
+
+
+# ---------------------------------------------------------------------------
+# Analysis (audio is decoded to PCM only for measurement)
+# ---------------------------------------------------------------------------
+
+def measure_integrated_lufs(path, tools):
+    """Integrated loudness (LUFS) via ffmpeg's BS.1770 loudnorm (analysis)."""
+    cmd = [
+        tools["ffmpeg"], "-hide_banner", "-nostats", "-i", path,
+        "-af", "loudnorm=print_format=json", "-f", "null", "-",
+    ]
+    proc = _run(tools, cmd)
+    text = proc.stderr.decode("utf-8", "replace")
+    m = re.search(r'"input_i"\s*:\s*"([-\d.eE+inf]+)"', text, re.IGNORECASE)
+    if not m:
+        raise ToolError("loudnorm returned no integrated loudness")
+    value = m.group(1).lower()
+    if value in ("inf", "-inf", "nan"):
+        raise ToolError("integrated loudness is undefined (silence?)")
+    return float(value)
+
+
+def _probe_sample_rate(path, tools):
+    cmd = [
+        tools["ffprobe"], "-v", "error",
+        "-show_entries", "stream=sample_rate",
+        "-select_streams", "a:0", "-of", "csv=p=0", path,
+    ]
+    proc = _run(tools, cmd)
+    out = proc.stdout.decode().strip()
+    if not out:
+        raise ToolError("could not read sample rate")
+    return int(out.splitlines()[0])
+
+
+def measure_true_peak(path, tools, mult=4):
+    """Independent true-peak estimate: oversample 4x then measure peak.
+
+    This is intentionally a *different* ffmpeg code path from the loudnorm
+    integrated-loudness measurement, so the two numbers are independent.
+    """
+    sr = _probe_sample_rate(path, tools)
+    osr = sr * mult
+    cmd = [
+        tools["ffmpeg"], "-hide_banner", "-nostats", "-i", path,
+        "-af", "aresample=%d,astats=metadata=1" % osr, "-f", "null", "-",
+    ]
+    proc = _run(tools, cmd)
+    text = proc.stderr.decode("utf-8", "replace")
+    peaks = re.findall(r"Peak level dB:\s*([-\d.eE+inf]+)", text)
+    if not peaks:
+        raise ToolError("astats returned no peak level")
+    value = peaks[-1].lower()
+    if value in ("inf", "-inf", "nan"):
+        return float("-inf")
+    return float(value)
+
+
+def analyze(path, tools):
+    """Return dict: ok, integrated_lufs, true_peak_dbtp, error."""
+    try:
+        lufs = measure_integrated_lufs(path, tools)
+        tp = measure_true_peak(path, tools)
+        return {
+            "ok": True,
+            "integrated_lufs": lufs,
+            "true_peak_dbtp": tp,
+            "error": None,
+        }
+    except Exception as exc:  # noqa: BLE001 - want any analysis failure captured
+        return {
+            "ok": False,
+            "integrated_lufs": None,
+            "true_peak_dbtp": None,
+            "error": str(exc),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Gain selection
+# ---------------------------------------------------------------------------
+
+def choose_gain(integrated_lufs, true_peak_dbtp):
+    """Decide the lossless MP3 gain step.
+
+    Returns a dict with:
+        ideal_gain_db        theoretical gain to hit -14 LUFS
+        peak_limited_max_db  largest *positive* gain allowed by true-peak rule
+        steps                integer number of 1.5 dB steps (signed)
+        status               provisional status (refined by caller)
+        reason               human readable explanation
+        warnings             list of warning strings
+    """
+    ideal = TARGET_LUFS - integrated_lufs
+    peak_limited_max = PEAK_CEILING_DBTP - true_peak_dbtp
+    warnings = []
+
+    # Already close enough to target -> do not rewrite (idempotency + the
+    # "approximately -14 LUFS" tolerance from the spec).
+    if abs(ideal) <= NO_CHANGE_BAND_DB:
+        return {
+            "ideal_gain_db": ideal,
+            "peak_limited_max_db": peak_limited_max,
+            "steps": 0,
+            "status": "ALREADY_OPTIMAL",
+            "reason": "within %.1f dB of -14 LUFS target; no change needed"
+                      % NO_CHANGE_BAND_DB,
+            "warnings": warnings,
+        }
+
+    # Bound the requested gain so a pathological file cannot drive mp3rgain
+    # into clamping/wrapping surprises.
+    desired = ideal
+    if desired > MAX_STEPS * STEP_DB:
+        warnings.append("ideal boost %.1f dB exceeds cap %.1f dB"
+                        % (desired, MAX_STEPS * STEP_DB))
+        desired = MAX_STEPS * STEP_DB
+    elif desired < -MAX_STEPS * STEP_DB:
+        warnings.append("ideal attenuation %.1f dB exceeds cap"
+                        % desired)
+        desired = -MAX_STEPS * STEP_DB
+
+    plan = {
+        "ideal_gain_db": ideal,
+        "peak_limited_max_db": peak_limited_max,
+        "steps": 0,
+        "status": "ALREADY_OPTIMAL",
+        "reason": "",
+        "warnings": warnings,
+    }
+
+    if desired <= 0:
+        # Attenuation (or no change). Attenuation can never violate the peak
+        # rule, so we simply pick the 1.5 dB step closest to the target.
+        steps = round(desired / STEP_DB)
+        plan["steps"] = steps  # <= 0
+        if steps == 0:
+            plan["status"] = "ALREADY_OPTIMAL"
+            plan["reason"] = ("within %.2f dB of target; no gain step needed"
+                              % (STEP_DB / 2))
+        else:
+            plan["status"] = "NORMALIZED"
+            plan["reason"] = ("attenuate %s%.1f dB to approach -14 LUFS"
+                              % ("+" if steps * STEP_DB > 0 else "",
+                                 steps * STEP_DB))
+        return plan
+
+    # Positive gain requested -> peak safety dominates.
+    if peak_limited_max < STEP_DB:
+        # Even a single +1.5 dB step would push past the -1 dBTP ceiling.
+        plan["steps"] = 0
+        plan["status"] = "PEAK_LIMITED"
+        if peak_limited_max <= 0:
+            plan["reason"] = ("true peak %.1f dBTP already at/above ceiling; "
+                              "cannot boost safely" % true_peak_dbtp)
+        else:
+            plan["reason"] = ("max safe boost %.2f dB < 1.5 dB step; "
+                              "cannot boost safely" % peak_limited_max)
+        return plan
+
+    max_steps = int(math.floor(peak_limited_max / STEP_DB))
+    desired_steps = round(desired / STEP_DB)
+    steps = min(desired_steps, max_steps)
+
+    plan["steps"] = steps
+    if steps <= 0:
+        plan["status"] = "ALREADY_OPTIMAL"
+        plan["reason"] = "within %.2f dB of target; no gain step needed" % (STEP_DB / 2)
+    elif desired_steps > max_steps:
+        plan["status"] = "PEAK_LIMITED"
+        plan["reason"] = ("boost limited to %+.1f dB by true-peak ceiling "
+                          "(ideal %+.1f dB)" % (steps * STEP_DB, desired))
+    else:
+        plan["status"] = "NORMALIZED"
+        plan["reason"] = ("boost %+.1f dB to approach -14 LUFS" % (steps * STEP_DB))
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Lossless gain application (never re-encodes)
+# ---------------------------------------------------------------------------
+
+def apply_lossless_gain(src, dst, steps, tools):
+    """Copy src -> dst (atomic), then apply `steps` MP3 gain steps losslessly.
+
+    The source is never touched. A temporary file is used and only renamed
+    into place on success.
+    """
+    dst_dir = os.path.dirname(dst) or "."
+    os.makedirs(dst_dir, exist_ok=True)
+    tmp = dst + ".lufspot_tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    shutil.copy2(src, tmp)
+    cmd = [tools["mp3rgain"], "-g", str(int(steps)), "-p", tmp]
+    proc = _run(tools, cmd)
+    if proc.returncode != 0:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise ToolError("mp3rgain failed: "
+                        + proc.stderr.decode("utf-8", "replace")[:600])
+    if not os.path.exists(tmp):
+        raise ToolError("mp3rgain produced no output")
+    os.replace(tmp, dst)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Verification
+# ---------------------------------------------------------------------------
+
+def _probe_audio(path, tools):
+    cmd = [
+        tools["ffprobe"], "-v", "error",
+        "-show_entries", "stream=codec_name,sample_rate,bit_rate",
+        "-select_streams", "a:0", "-of", "json", path,
+    ]
+    proc = _run(tools, cmd)
+    import json
+    data = json.loads(proc.stdout.decode("utf-8", "replace"))
+    streams = data.get("streams", [])
+    if not streams:
+        return {}
+    s = streams[0]
+    return {
+        "codec": s.get("codec_name"),
+        "sample_rate": int(s["sample_rate"]) if s.get("sample_rate") else None,
+        "bit_rate": int(s["bit_rate"]) if s.get("bit_rate") else None,
+    }
+
+
+def _format_tags(path, tools):
+    cmd = [
+        tools["ffprobe"], "-v", "error",
+        "-show_format", "-of", "json", path,
+    ]
+    proc = _run(tools, cmd)
+    import json
+    data = json.loads(proc.stdout.decode("utf-8", "replace"))
+    tags = (data.get("format") or {}).get("tags") or {}
+    return {k.lower(): v for k, v in tags.items()}
+
+
+def _has_artwork(path, tools):
+    cmd = [
+        tools["ffprobe"], "-v", "error",
+        "-show_entries", "stream=codec_type",
+        "-select_streams", "v", "-of", "csv=p=0", path,
+    ]
+    proc = _run(tools, cmd)
+    return "video" in proc.stdout.decode("utf-8", "replace").split()
+
+
+def compare_metadata(original, result, tools):
+    """Return (ok, missing_tag_keys). Artwork presence must be preserved."""
+    ot = _format_tags(original, tools)
+    rt = _format_tags(result, tools)
+    missing = [
+        k for k in ot
+        if k not in IGNORE_TAGS and (k not in rt or rt[k] != ot[k])
+    ]
+    art_ok = (not _has_artwork(original, tools)) or _has_artwork(result, tools)
+    return (len(missing) == 0 and art_ok, missing)
+
+
+def _decode_floats(path, tools, rate=32000):
+    cmd = [
+        tools["ffmpeg"], "-hide_banner", "-loglevel", "error", "-i", path,
+        "-af", "aresample=%d" % rate, "-f", "f32le",
+        "-acodec", "pcm_f32le", "-",
+    ]
+    proc = _run(tools, cmd)
+    if proc.returncode != 0:
+        raise ToolError("decode failed")
+    n = len(proc.stdout) // 4
+    return struct.unpack("<%df" % n, proc.stdout)
+
+
+def no_reencode_detected(original, result, expected_gain_db, tools):
+    """Confirm the change is pure multiplicative gain, i.e. no re-encode."""
+    try:
+        a = _decode_floats(original, tools)
+        b = _decode_floats(result, tools)
+    except Exception:  # noqa: BLE001
+        return False
+    n = min(len(a), len(b))
+    if n == 0:
+        return True
+    g = 10 ** (expected_gain_db / 20.0)
+    step = max(1, n // 200000)  # sample a subset for speed
+    max_diff = 0.0
+    for i in range(0, n, step):
+        d = abs(b[i] - a[i] * g)
+        if d > max_diff:
+            max_diff = d
+    return max_diff < REENCODE_ABS_TOL
+
+
+def verify(original, result, plan, tools):
+    """Run all post-change checks. Returns (ok, checks_dict)."""
+    checks = {}
+    o_info = _probe_audio(original, tools)
+    r_info = _probe_audio(result, tools)
+
+    checks["codec_mp3"] = (r_info.get("codec") == "mp3")
+    checks["sample_rate_same"] = (
+        r_info.get("sample_rate") == o_info.get("sample_rate")
+        and r_info.get("sample_rate") is not None
+    )
+    checks["bitrate_same"] = (
+        o_info.get("bit_rate") is not None
+        and r_info.get("bit_rate") is not None
+        and abs(r_info["bit_rate"] - o_info["bit_rate"]) < 2000
+    )
+
+    a = analyze(result, tools)
+    checks["reanalyze_ok"] = a["ok"]
+    if a["ok"]:
+        expected = plan["steps"] * STEP_DB
+        actual = a["integrated_lufs"] - plan["orig_lufs"]
+        checks["gain_matches"] = abs(actual - expected) <= GAIN_TOL_DB
+        checks["true_peak_safe"] = a["true_peak_dbtp"] <= PEAK_CEILING_DBTP + TP_TOL_DB
+        checks["resulting_lufs"] = a["integrated_lufs"]
+        checks["resulting_tp"] = a["true_peak_dbtp"]
+    else:
+        checks["gain_matches"] = False
+        checks["true_peak_safe"] = False
+        checks["resulting_lufs"] = None
+        checks["resulting_tp"] = None
+
+    meta_ok, missing = compare_metadata(original, result, tools)
+    checks["metadata_ok"] = meta_ok
+    checks["metadata_missing"] = missing
+
+    checks["no_reencode"] = no_reencode_detected(
+        original, result, plan["steps"] * STEP_DB, tools
+    )
+
+    ok = all([
+        checks["codec_mp3"],
+        checks["gain_matches"],
+        checks["true_peak_safe"],
+        checks["metadata_ok"],
+        checks["no_reencode"],
+    ])
+    return ok, checks
+
+
+# ---------------------------------------------------------------------------
+# File / path orchestration
+# ---------------------------------------------------------------------------
+
+def _blank_row(input_path, output_path):
+    return {
+        "input_path": input_path,
+        "output_path": output_path if output_path else "",
+        "original_lufs": "",
+        "original_tp": "",
+        "ideal_gain_db": "",
+        "peak_limited_max_gain_db": "",
+        "actual_mp3_gain_db": "",
+        "resulting_lufs": "",
+        "resulting_tp": "",
+        "status": "",
+        "warnings": "",
+    }
+
+
+def process_file(src, dst, tools):
+    """Normalize a single file. Returns a report row dict."""
+    row = _blank_row(src, dst)
+    if not src.lower().endswith(".mp3"):
+        row["status"] = "SKIPPED"
+        row["warnings"] = "not an MP3 file"
+        return row
+    if not os.path.isfile(src):
+        row["status"] = "SKIPPED"
+        row["warnings"] = "input file not found"
+        return row
+
+    a = analyze(src, tools)
+    if not a["ok"]:
+        row["status"] = "ANALYSIS_FAILED"
+        row["warnings"] = a["error"]
+        return row
+
+    row["original_lufs"] = "%.2f" % a["integrated_lufs"]
+    row["original_tp"] = "%.2f" % a["true_peak_dbtp"]
+
+    plan = choose_gain(a["integrated_lufs"], a["true_peak_dbtp"])
+    row["ideal_gain_db"] = "%+.2f" % plan["ideal_gain_db"]
+    row["peak_limited_max_gain_db"] = "%+.2f" % plan["peak_limited_max_db"]
+    row["actual_mp3_gain_db"] = "%+.2f" % (plan["steps"] * STEP_DB)
+    warn = list(plan["warnings"])
+
+    if plan["steps"] == 0:
+        # Idempotent: do not rewrite the file unnecessarily.
+        row["status"] = plan["status"]
+        if plan["reason"]:
+            warn.append(plan["reason"])
+        row["warnings"] = "; ".join(warn)
+        return row
+
+    try:
+        apply_lossless_gain(src, dst, plan["steps"], tools)
+    except Exception as exc:  # noqa: BLE001
+        row["status"] = "PROCESSING_FAILED"
+        row["warnings"] = str(exc)
+        return row
+
+    ok, checks = verify(src, dst, {"steps": plan["steps"], "orig_lufs": a["integrated_lufs"]}, tools)
+    row["resulting_lufs"] = (
+        "%.2f" % checks["resulting_lufs"] if checks["resulting_lufs"] is not None else ""
+    )
+    row["resulting_tp"] = (
+        "%.2f" % checks["resulting_tp"] if checks["resulting_tp"] is not None else ""
+    )
+
+    if not ok:
+        row["status"] = "VERIFICATION_FAILED"
+        failed = [k for k, v in checks.items() if v is False]
+        warn.append("verification failed: " + ", ".join(failed))
+        row["warnings"] = "; ".join(warn)
+        return row
+
+    row["status"] = plan["status"]
+    if plan["status"] == "PEAK_LIMITED" and plan["reason"]:
+        warn.append(plan["reason"])
+    row["warnings"] = "; ".join(warn)
+    return row
+
+
+def _unique_path(dst, used):
+    if dst not in used and not os.path.exists(dst):
+        used.add(dst)
+        return dst
+    base, ext = os.path.splitext(dst)
+    i = 2
+    while True:
+        cand = "%s (%d)%s" % (base, i, ext)
+        if cand not in used and not os.path.exists(cand):
+            used.add(cand)
+            return cand
+        i += 1
+
+
+def process_paths(paths, tools):
+    """Process a list of dropped files/folders.
+
+    Returns (rows, output_root).
+
+    Output layout:
+      * A single dropped *folder* "Library" is mirrored under a sibling
+        `Spotify Normalized/` directory, i.e. Library/Artist/Album/Track.mp3
+        -> Spotify Normalized/Artist/Album/Track.mp3
+      * Dropped files (or multiple items) are mirrored under
+        <common parent>/Spotify Normalized/, preserving relative layout.
+    """
+    items = []          # (filepath, is_mp3, content_root)
+    roots = []
+    for p in paths:
+        p = os.path.abspath(p)
+        if os.path.isdir(p):
+            cr = p
+            roots.append(cr)
+            for root, dirs, names in os.walk(p):
+                dirs.sort()
+                names.sort()
+                for n in names:
+                    fp = os.path.join(root, n)
+                    items.append((fp, n.lower().endswith(".mp3"), cr))
+        elif os.path.isfile(p):
+            cr = os.path.dirname(p)
+            roots.append(cr)
+            items.append((p, p.lower().endswith(".mp3"), cr))
+        else:
+            cr = os.path.dirname(p) or p
+            roots.append(cr)
+            items.append((p, False, cr))
+
+    try:
+        base = os.path.commonpath(roots) if len(roots) > 1 else roots[0]
+    except ValueError:
+        base = roots[0] if roots else os.getcwd()
+
+    # Single dropped folder -> Spotify Normalized sits beside it, mirroring
+    # its contents (folder name itself is not repeated in the output tree).
+    if len(paths) == 1 and os.path.isdir(os.path.abspath(paths[0])):
+        output_root = os.path.join(
+            os.path.dirname(os.path.abspath(paths[0])), "Spotify Normalized")
+    else:
+        output_root = os.path.join(base, "Spotify Normalized")
+
+    used = set()
+    rows = []
+    for fp, is_mp3, cr in items:
+        rel = os.path.relpath(fp, cr)
+        dst = os.path.join(output_root, rel)
+        dst = _unique_path(dst, used)
+        rows.append(process_file(fp, dst, tools))
+    return rows, output_root
+
+
+# ---------------------------------------------------------------------------
+# Reporting helpers
+# ---------------------------------------------------------------------------
+
+REPORT_COLUMNS = [
+    "input_path", "output_path", "original_lufs", "original_tp",
+    "ideal_gain_db", "peak_limited_max_gain_db", "actual_mp3_gain_db",
+    "resulting_lufs", "resulting_tp", "status", "warnings",
+]
+
+
+def write_csv(report_path, rows):
+    import csv
+    os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
+    with open(report_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=REPORT_COLUMNS)
+        w.writeheader()
+        for row in rows:
+            w.writerow(row)
+
+
+def summarize(rows):
+    """Return a (counts_dict, human_summary_string) tuple."""
+    counts = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    total = len(rows)
+    normalized = counts.get("NORMALIZED", 0)
+    already = counts.get("ALREADY_OPTIMAL", 0)
+    peak_limited = counts.get("PEAK_LIMITED", 0)
+    skipped = counts.get("SKIPPED", 0)
+    # A row's `warnings` field also carries the routine "reason" for
+    # ALREADY_OPTIMAL / PEAK_LIMITED; only count genuine warnings/errors.
+    warnings = sum(1 for r in rows if r["warnings"] and r["status"] in
+                   ("NORMALIZED", "ANALYSIS_FAILED", "PROCESSING_FAILED",
+                    "VERIFICATION_FAILED"))
+    failed = (counts.get("ANALYSIS_FAILED", 0) + counts.get("PROCESSING_FAILED", 0)
+              + counts.get("VERIFICATION_FAILED", 0))
+    parts = [
+        "%d files scanned" % total,
+        "%d normalized" % normalized,
+        "%d already optimal" % already,
+        "%d peak-limited" % peak_limited,
+        "%d skipped" % skipped,
+        "%d warnings" % warnings,
+        "%d failures" % failed,
+    ]
+    return counts, " — ".join(parts)
