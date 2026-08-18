@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 import zlib
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "backend"))
@@ -245,6 +246,71 @@ class TestIntegration(unittest.TestCase):
             f.write("this is not an mp3")
         row = C.process_file(path, os.path.join(self.tmp, "o", "fake.mp3"), self.tools)
         self.assertEqual(row["status"], "FAILED")
+
+    def test_verify_exception_in_process_file_is_caught(self):
+        """A verify() exception in process_file must produce FAILED, not raise."""
+        src = self._gen("bad.mp3", "volume=0.5", br=192)
+        dst = os.path.join(self.tmp, "out", "bad.mp3")
+        original_verify = C.verify
+
+        def patched_verify(original, result, plan, tools):
+            raise C.ToolError("simulated probe failure during verify")
+
+        with patch.object(C, "verify", new=patched_verify):
+            row = C.process_file(src, dst, self.tools)
+
+        self.assertEqual(row["status"], "FAILED")
+        self.assertIn("simulated", row["warnings"])
+        # original source must be untouched
+        self.assertTrue(os.path.isfile(src))
+
+    def test_verify_exception_does_not_abort_batch(self):
+        """A file that raises during verify() must not abort the rest of the batch."""
+        src1 = self._gen("good1.mp3", "volume=0.5", br=192)
+        src2 = self._gen("bad.mp3", "volume=0.5", br=192)
+        src3 = self._gen("good2.mp3", "volume=0.5", br=192)
+
+        original_verify = C.verify
+
+        def patched_verify(original, result, plan, tools):
+            if result.endswith("bad.mp3"):
+                raise C.ToolError("simulated probe failure during verify")
+            return original_verify(original, result, plan, tools)
+
+        with patch.object(C, "verify", new=patched_verify):
+            rows, _ = C.process_paths([src1, src2, src3], self.tools, max_workers=2)
+
+        self.assertEqual(len(rows), 3)
+        bad = [r for r in rows if r["input_path"].endswith("bad.mp3")][0]
+        self.assertEqual(bad["status"], "FAILED")
+        self.assertIn("simulated", bad["warnings"])
+        for name in ("good1.mp3", "good2.mp3"):
+            r = [r for r in rows if r["input_path"].endswith(name)][0]
+            self.assertIn(r["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+
+    def test_worker_exception_does_not_abort_batch(self):
+        """An unexpected exception in a worker must not abort the batch."""
+        src1 = self._gen("good1.mp3", "volume=0.5", br=192)
+        src2 = self._gen("bad.mp3", "volume=0.5", br=192)
+        src3 = self._gen("good2.mp3", "volume=0.5", br=192)
+
+        original_process = C.process_file
+
+        def patched_process(src, dst, tools):
+            if src.endswith("bad.mp3"):
+                raise RuntimeError("simulated worker panic")
+            return original_process(src, dst, tools)
+
+        with patch.object(C, "process_file", new=patched_process):
+            rows, _ = C.process_paths([src1, src2, src3], self.tools, max_workers=2)
+
+        self.assertEqual(len(rows), 3)
+        bad = [r for r in rows if r["input_path"].endswith("bad.mp3")][0]
+        self.assertEqual(bad["status"], "FAILED")
+        self.assertIn("worker panic", bad["warnings"])
+        for name in ("good1.mp3", "good2.mp3"):
+            r = [r for r in rows if r["input_path"].endswith(name)][0]
+            self.assertIn(r["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
 
     def test_non_mp3_skipped(self):
         path = os.path.join(self.tmp, "doc.txt")

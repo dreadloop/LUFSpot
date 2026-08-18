@@ -536,11 +536,19 @@ def _blank_row(input_path, output_path):
         "ideal_gain_db": "",
         "peak_limited_max_gain_db": "",
         "actual_mp3_gain_db": "",
-        "resulting_lufs": "",
+         "resulting_lufs": "",
         "resulting_tp": "",
         "status": "",
         "warnings": "",
     }
+
+
+def _failed_row(src, dst, error):
+    """Build a report row marking a file as failed with the given error."""
+    row = _blank_row(src, dst)
+    row["status"] = "FAILED"
+    row["warnings"] = str(error)
+    return row
 
 
 def process_file(src, dst, tools):
@@ -585,7 +593,14 @@ def process_file(src, dst, tools):
         row["warnings"] = str(exc)
         return row
 
-    ok, checks = verify(src, dst, {"steps": plan["steps"], "orig_lufs": a["integrated_lufs"]}, tools)
+    try:
+        ok, checks = verify(src, dst, {"steps": plan["steps"], "orig_lufs": a["integrated_lufs"]}, tools)
+    except Exception as exc:  # noqa: BLE001 — verify must not abort the batch
+        row["status"] = "FAILED"
+        warn.append("verification error: " + str(exc))
+        row["warnings"] = "; ".join(warn)
+        return row
+
     row["resulting_lufs"] = (
         "%.2f" % checks["resulting_lufs"] if checks["resulting_lufs"] is not None else ""
     )
@@ -781,7 +796,11 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
     if max_workers <= 1 or total <= 1:
         rows = []
         for item in destinations:
-            row = _run_one(item)
+            try:
+                row = _run_one(item)
+            except Exception as exc:  # noqa: BLE001
+                fp, dst = item
+                row = _failed_row(fp, dst, "worker error: " + str(exc))
             rows.append(row)
         return rows, output_root
 
@@ -793,7 +812,11 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
         }
         for future in concurrent.futures.as_completed(future_to_idx):
             idx = future_to_idx[future]
-            rows[idx] = future.result()
+            try:
+                rows[idx] = future.result()
+            except Exception as exc:  # noqa: BLE001
+                fp, dst = destinations[idx]
+                rows[idx] = _failed_row(fp, dst, "worker error: " + str(exc))
     return rows, output_root
 
 
@@ -850,7 +873,11 @@ def process_paths(paths, tools, max_workers=None, on_progress=None):
     if max_workers <= 1 or total <= 1:
         rows = []
         for item in destinations:
-            row = _run_one(item)
+            try:
+                row = _run_one(item)
+            except Exception as exc:  # noqa: BLE001
+                fp, dst = item
+                row = _failed_row(fp, dst, "worker error: " + str(exc))
             rows.append(row)
         return rows, output_root
 
@@ -862,7 +889,11 @@ def process_paths(paths, tools, max_workers=None, on_progress=None):
         }
         for future in concurrent.futures.as_completed(future_to_idx):
             idx = future_to_idx[future]
-            rows[idx] = future.result()
+            try:
+                rows[idx] = future.result()
+            except Exception as exc:  # noqa: BLE001
+                fp, dst = destinations[idx]
+                rows[idx] = _failed_row(fp, dst, "worker error: " + str(exc))
     return rows, output_root
 
 
