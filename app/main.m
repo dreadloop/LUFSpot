@@ -107,6 +107,126 @@
 
 
 // ---------------------------------------------------------------------------
+#pragma mark - Drop overlay (subtle overlay shown over the file list on hover)
+// ---------------------------------------------------------------------------
+
+@interface DropOverlayView : NSView
+@end
+
+@implementation DropOverlayView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) { self.hidden = YES; }
+    return self;
+}
+- (BOOL)isOpaque { return NO; }
+
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    NSRect b = NSInsetRect(self.bounds, 10, 10);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b xRadius:12 yRadius:12];
+
+    // Subtle translucent fill so the list remains faintly visible underneath.
+    [[NSColor colorWithCalibratedWhite:1.0 alpha:0.82] setFill];
+    [path fill];
+
+    // Highlighted border.
+    [path setLineWidth:2.5];
+    [[NSColor colorWithCalibratedRed:0.15 green:0.55 blue:0.95 alpha:0.9] setStroke];
+    CGFloat dash[] = {7, 5};
+    [path setLineDash:dash count:2 phase:0];
+    [path stroke];
+
+    // Downward drop glyph above centered text.
+    CGFloat gw = 44, gh = 44;
+    NSRect gr = NSMakeRect(NSMidX(self.bounds) - gw/2, NSMidY(self.bounds) + 14, gw, gh);
+    CGFloat cx = NSMidX(gr);
+    CGFloat top = gr.origin.y + gr.size.height * 0.12;
+    CGFloat bot = gr.origin.y + gr.size.height * 0.88;
+    CGFloat thick = 5;
+    NSBezierPath *arrow = [NSBezierPath bezierPath];
+    [arrow appendBezierPathWithRect:NSMakeRect(cx - thick/2, top, thick, bot - top - 13)];
+    [arrow moveToPoint:NSMakePoint(cx - 13, bot - 13)];
+    [arrow lineToPoint:NSMakePoint(cx, bot)];
+    [arrow lineToPoint:NSMakePoint(cx + 13, bot - 13)];
+    [arrow closePath];
+    [[NSColor colorWithCalibratedRed:0.15 green:0.45 blue:0.9 alpha:1.0] setFill];
+    [arrow fill];
+
+    NSString *t = @"Drop to add files or folders";
+    NSDictionary *attr = @{NSFontAttributeName:[NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
+                           NSForegroundColorAttributeName:[NSColor labelColor]};
+    NSSize s = [t sizeWithAttributes:attr];
+    [t drawAtPoint:NSMakePoint(NSMidX(self.bounds) - s.width/2, gr.origin.y - s.height - 6)
+     withAttributes:attr];
+}
+@end
+
+
+// ---------------------------------------------------------------------------
+#pragma mark - Review mode view (drop target hosting the list + overlay)
+// ---------------------------------------------------------------------------
+
+@class ReviewModeView;
+
+@interface ReviewModeView : NSView
+@property (nonatomic, assign) BOOL highlight;
+@property (nonatomic, strong) DropOverlayView *dropOverlay;
+@property (nonatomic, copy) void (^onDrop)(NSArray<NSString *> *);
+@end
+
+@implementation ReviewModeView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    }
+    return self;
+}
+- (BOOL)isOpaque { return NO; }
+
+- (NSArray<NSURL *> *)fileURLsFromPasteboard:(NSPasteboard *)pb {
+    return [pb readObjectsForClasses:@[[NSURL class]]
+                             options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+}
+
+- (BOOL)hasUsableContent:(NSPasteboard *)pb {
+    for (NSURL *url in [self fileURLsFromPasteboard:pb]) {
+        NSString *path = url.path;
+        BOOL isDir = NO;
+        [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
+        if (isDir) return YES;
+        if ([[path pathExtension].lowercaseString isEqualToString:@"mp3"]) return YES;
+    }
+    return NO;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if ([self hasUsableContent:[sender draggingPasteboard]]) {
+        self.dropOverlay.hidden = NO;
+        return NSDragOperationCopy;
+    }
+    return NSDragOperationNone;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    return [self hasUsableContent:[sender draggingPasteboard]] ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (void)draggingExited:(id)sender { self.dropOverlay.hidden = YES; }
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    self.dropOverlay.hidden = YES;
+    NSArray<NSURL *> *urls = [self fileURLsFromPasteboard:[sender draggingPasteboard]];
+    if (urls.count && self.onDrop) {
+        NSMutableArray *paths = [NSMutableArray arrayWithCapacity:urls.count];
+        for (NSURL *url in urls) [paths addObject:url.path];
+        self.onDrop(paths);
+    }
+    return YES;
+}
+@end
+
+
+// ---------------------------------------------------------------------------
 #pragma mark - File entry (one per row in the table)
 // ---------------------------------------------------------------------------
 
@@ -147,7 +267,7 @@
 @property (nonatomic, strong) NSView *dropModeView;
 
 // Review mode views
-@property (nonatomic, strong) NSView *reviewModeView;
+@property (nonatomic, strong) ReviewModeView *reviewModeView;
 @property (nonatomic, strong) NSScrollView *scrollView;
 @property (nonatomic, strong) NSTableView *tableView;
 @property (nonatomic, strong) NSButton *removeBtn;
@@ -270,7 +390,7 @@
     [content addSubview:self.dropModeView];
 
     // --- Review mode view (initially hidden) ---
-    self.reviewModeView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 580, 440)];
+    self.reviewModeView = [[ReviewModeView alloc] initWithFrame:NSMakeRect(0, 0, 580, 440)];
     self.reviewModeView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.reviewModeView.hidden = YES;
 
@@ -321,6 +441,18 @@
 
     self.scrollView.documentView = self.tableView;
     [self.reviewModeView addSubview:self.scrollView];
+
+    // Subtle overlay shown over the file list when a drag is in progress.
+    self.reviewModeView.dropOverlay =
+        [[DropOverlayView alloc] initWithFrame:NSMakeRect(20, 74, 540, 340)];
+    self.reviewModeView.dropOverlay.autoresizingMask =
+        NSViewWidthSizable | NSViewHeightSizable;
+    [self.reviewModeView addSubview:self.reviewModeView.dropOverlay];
+
+    __weak typeof(self) weakSelf = self;
+    self.reviewModeView.onDrop = ^(NSArray<NSString *> *paths) {
+        [weakSelf addFiles:paths];
+    };
 
     // Buttons row
     self.removeBtn = [NSButton buttonWithTitle:@"Remove"
