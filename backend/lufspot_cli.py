@@ -100,6 +100,7 @@ def main(argv):
                 "current": current,
                 "total": total,
                 "file": os.path.basename(path),
+                "path": path,
                 "status": status,
             }), flush=True)
 
@@ -133,6 +134,7 @@ def main(argv):
             "current": current,
             "total": total,
             "file": os.path.basename(path),
+            "path": path,
             "status": status,
         }), flush=True)
 

@@ -763,10 +763,16 @@
     if (!current || !total) return;
 
     if (self.activeTaskIsDryRun) {
-        // Find matching FileEntry by filename and update status incrementally.
+        // Match the progress event to a FileEntry. Prefer the full path (sent by
+        // newer CLIs) so that files sharing a basename but living in different
+        // folders don't collide. Fall back to basename matching for older CLIs
+        // that only emit the "file" field.
+        NSString *filePath = dict[@"path"];
         for (NSUInteger i = 0; i < self.fileList.count; i++) {
             FileEntry *e = self.fileList[i];
-            if ([e.name isEqualToString:fileName]) {
+            BOOL matched = filePath ? [e.path isEqualToString:filePath]
+                                    : [e.name isEqualToString:fileName];
+            if (matched) {
                 e.status = status;
                 // The row data (lufs, tp, gain) isn't available in the progress line;
                 // it will be filled in by the result line. For now just show status.
