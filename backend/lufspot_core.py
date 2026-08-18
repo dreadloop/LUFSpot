@@ -497,7 +497,7 @@ def process_file(src, dst, tools):
 
     a = analyze(src, tools)
     if not a["ok"]:
-        row["status"] = "ANALYSIS_FAILED"
+        row["status"] = "FAILED"
         row["warnings"] = a["error"]
         return row
 
@@ -512,7 +512,7 @@ def process_file(src, dst, tools):
 
     if plan["steps"] == 0:
         # Idempotent: do not rewrite the file unnecessarily.
-        row["status"] = plan["status"]
+        row["status"] = _map_status(plan["status"], plan["steps"], dry_run=False)
         if plan["reason"]:
             warn.append(plan["reason"])
         row["warnings"] = "; ".join(warn)
@@ -521,7 +521,7 @@ def process_file(src, dst, tools):
     try:
         apply_lossless_gain(src, dst, plan["steps"], tools)
     except Exception as exc:  # noqa: BLE001
-        row["status"] = "PROCESSING_FAILED"
+        row["status"] = "FAILED"
         row["warnings"] = str(exc)
         return row
 
@@ -534,17 +534,135 @@ def process_file(src, dst, tools):
     )
 
     if not ok:
-        row["status"] = "VERIFICATION_FAILED"
+        row["status"] = "FAILED"
         failed = [k for k, v in checks.items() if v is False]
         warn.append("verification failed: " + ", ".join(failed))
         row["warnings"] = "; ".join(warn)
         return row
 
-    row["status"] = plan["status"]
+    row["status"] = _map_status(plan["status"], plan["steps"], dry_run=False)
     if plan["status"] == "PEAK_LIMITED" and plan["reason"]:
         warn.append(plan["reason"])
     row["warnings"] = "; ".join(warn)
     return row
+
+
+def _map_status(plan_status, steps, dry_run=True):
+    """Map internal choose_gain status to user-facing status code.
+
+    Statuses:
+        READY       dry-run: safe gain application will happen if applied
+        NORMAL      track doesn't need changes, or after normalization completes
+        LIMITED_INC peak limited but can still be safely partially boosted
+        LIMITED_DONE peak limited, cannot be further modified without clipping
+        FAILED      track couldn't be decoded or measured
+        SKIPPED     not an MP3 or input file not found
+    """
+    if plan_status == "ALREADY_OPTIMAL":
+        return "NORMAL"
+    if plan_status == "NORMALIZED":
+        return "READY" if dry_run else "NORMAL"
+    if plan_status == "PEAK_LIMITED":
+        return "LIMITED_INC" if steps > 0 else "LIMITED_DONE"
+    if plan_status in ("ANALYSIS_FAILED", "PROCESSING_FAILED", "VERIFICATION_FAILED"):
+        return "FAILED"
+    if plan_status == "SKIPPED":
+        return "SKIPPED"
+    return plan_status
+
+
+PREVIEW_COLUMNS = [
+    "input_path", "output_path", "original_lufs", "original_tp",
+    "ideal_gain_db", "peak_limited_max_gain_db", "actual_mp3_gain_db",
+    "status", "reason", "warnings",
+]
+
+
+def preview_file(src, dst, tools):
+    """Analyze a single file and return a plan without applying changes.
+
+    Returns a report-row-style dict with analysis results and the planned
+    gain step, but never modifies any file.
+    """
+    row = _blank_row(src, dst)
+    if not src.lower().endswith(".mp3"):
+        row["status"] = "SKIPPED"
+        row["warnings"] = "not an MP3 file"
+        return row
+    if not os.path.isfile(src):
+        row["status"] = "SKIPPED"
+        row["warnings"] = "input file not found"
+        return row
+
+    a = analyze(src, tools)
+    if not a["ok"]:
+        row["status"] = "FAILED"
+        row["warnings"] = a["error"]
+        return row
+
+    row["original_lufs"] = "%.2f" % a["integrated_lufs"]
+    row["original_tp"] = "%.2f" % a["true_peak_dbtp"]
+
+    plan = choose_gain(a["integrated_lufs"], a["true_peak_dbtp"])
+    row["ideal_gain_db"] = "%+.2f" % plan["ideal_gain_db"]
+    row["peak_limited_max_gain_db"] = "%+.2f" % plan["peak_limited_max_db"]
+    row["actual_mp3_gain_db"] = "%+.2f" % (plan["steps"] * STEP_DB)
+    row["status"] = _map_status(plan["status"], plan["steps"], dry_run=True)
+    row["reason"] = plan["reason"]
+    warn = list(plan["warnings"])
+    if plan["reason"]:
+        warn.append(plan["reason"])
+    row["warnings"] = "; ".join(warn)
+    return row
+
+
+def preview_paths(paths, tools):
+    """Analyze a list of dropped files/folders without applying changes.
+
+    Returns (preview_rows, output_root) -- same layout as process_paths()
+    but only runs analysis and gain selection (no file modification).
+    """
+    items = []
+    roots = []
+    for p in paths:
+        p = os.path.abspath(p)
+        if os.path.isdir(p):
+            cr = p
+            roots.append(cr)
+            for root, dirs, names in os.walk(p):
+                dirs.sort()
+                names.sort()
+                for n in names:
+                    fp = os.path.join(root, n)
+                    items.append((fp, n.lower().endswith(".mp3"), cr))
+        elif os.path.isfile(p):
+            cr = os.path.dirname(p)
+            roots.append(cr)
+            items.append((p, p.lower().endswith(".mp3"), cr))
+        else:
+            cr = os.path.dirname(p) or p
+            roots.append(cr)
+            items.append((p, False, cr))
+
+    try:
+        base = os.path.commonpath(roots) if len(roots) > 1 else roots[0]
+    except ValueError:
+        base = roots[0] if roots else os.getcwd()
+
+    if len(paths) == 1 and os.path.isdir(os.path.abspath(paths[0])):
+        output_root = os.path.join(
+            os.path.dirname(os.path.abspath(paths[0])), "Spotify Normalized")
+    else:
+        output_root = os.path.join(base, "Spotify Normalized")
+
+    used = set()
+    rows = []
+    for fp, is_mp3, cr in items:
+        rel = os.path.relpath(fp, cr)
+        dst = os.path.join(output_root, rel)
+        dst = _unique_path(dst, used)
+        rows.append(preview_file(fp, dst, tools))
+    return rows, output_root
 
 
 def _unique_path(dst, used):
@@ -645,24 +763,22 @@ def summarize(rows):
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     total = len(rows)
-    normalized = counts.get("NORMALIZED", 0)
-    already = counts.get("ALREADY_OPTIMAL", 0)
-    peak_limited = counts.get("PEAK_LIMITED", 0)
+    ready = counts.get("READY", 0)
+    normal = counts.get("NORMAL", 0)
+    lim_inc = counts.get("LIMITED_INC", 0)
+    lim_done = counts.get("LIMITED_DONE", 0)
     skipped = counts.get("SKIPPED", 0)
-    # A row's `warnings` field also carries the routine "reason" for
-    # ALREADY_OPTIMAL / PEAK_LIMITED; only count genuine warnings/errors.
+    failed = counts.get("FAILED", 0)
     warnings = sum(1 for r in rows if r["warnings"] and r["status"] in
-                   ("NORMALIZED", "ANALYSIS_FAILED", "PROCESSING_FAILED",
-                    "VERIFICATION_FAILED"))
-    failed = (counts.get("ANALYSIS_FAILED", 0) + counts.get("PROCESSING_FAILED", 0)
-              + counts.get("VERIFICATION_FAILED", 0))
+                   ("READY", "LIMITED_INC", "FAILED"))
     parts = [
         "%d files scanned" % total,
-        "%d normalized" % normalized,
-        "%d already optimal" % already,
-        "%d peak-limited" % peak_limited,
+        "%d ready" % ready,
+        "%d normal" % normal,
+        "%d peak-limited (partial)" % lim_inc,
+        "%d peak-limited (capped)" % lim_done,
         "%d skipped" % skipped,
         "%d warnings" % warnings,
-        "%d failures" % failed,
+        "%d failed" % failed,
     ]
     return counts, " — ".join(parts)

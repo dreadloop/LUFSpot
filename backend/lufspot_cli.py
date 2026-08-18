@@ -67,6 +67,11 @@ def main(argv):
     if "--no-notify" in args:
         no_notify = True
         args = [a for a in args if a != "--no-notify"]
+    # --dry-run: analyze only, output JSON plan to stdout (no file modification)
+    dry_run = False
+    if "--dry-run" in args:
+        dry_run = True
+        args = [a for a in args if a != "--dry-run"]
     if not args:
         _notify(
             "LUFSpot",
@@ -82,6 +87,28 @@ def main(argv):
         _notify("LUFSpot — setup needed", str(exc), alert_if_problem=True)
         return 1
 
+    if dry_run:
+        try:
+            preview_rows, output_root = C.preview_paths(args, tools)
+        except Exception as exc:  # noqa: BLE001
+            _notify("LUFSpot — error", str(exc), alert_if_problem=True)
+            return 1
+
+        counts = {}
+        for r in preview_rows:
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+        import json
+        result = {
+            "output_root": output_root,
+            "files": [
+                {k: v for k, v in r.items() if k in C.PREVIEW_COLUMNS}
+                for r in preview_rows
+            ],
+            "summary": counts,
+        }
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
     try:
         rows, output_root = C.process_paths(args, tools)
     except Exception as exc:  # noqa: BLE001
@@ -94,10 +121,9 @@ def main(argv):
     C.write_csv(report_path, rows)
 
     counts, summary = C.summarize(rows)
-    failures = (counts.get("ANALYSIS_FAILED", 0) + counts.get("PROCESSING_FAILED", 0)
-                + counts.get("VERIFICATION_FAILED", 0))
+    failures = counts.get("FAILED", 0)
     warnings = sum(1 for r in rows if r["warnings"]
-                   and r["status"] in ("NORMALIZED", "PEAK_LIMITED", "ALREADY_OPTIMAL"))
+                   and r["status"] in ("READY", "LIMITED_INC", "LIMITED_DONE"))
 
     full = "%s\n\nOutput: %s\nReport: %s" % (summary, output_root, report_path)
     if not no_notify:
