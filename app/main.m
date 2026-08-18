@@ -395,6 +395,13 @@
 #pragma mark - File management
 // ---------------------------------------------------------------------------
 
+- (BOOL)alreadyHasFile:(NSString *)path {
+    for (FileEntry *e in self.fileList) {
+        if ([e.path isEqualToString:path]) return YES;
+    }
+    return NO;
+}
+
 - (void)addFiles:(NSArray *)files {
     if (!files.count) return;
 
@@ -416,7 +423,7 @@
         [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
         if (isDir) {
             [self addFolderContents:path];
-        } else {
+        } else if (![self alreadyHasFile:path]) {
             [self.fileList addObject:[FileEntry withPath:path]];
         }
     }
@@ -437,7 +444,9 @@
         NSString *fullPath = [folderPath stringByAppendingPathComponent:fileName];
         [fm fileExistsAtPath:fullPath isDirectory:&isDir];
         if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"]) {
-            [self.fileList addObject:[FileEntry withPath:fullPath]];
+            if (![self alreadyHasFile:fullPath]) {
+                [self.fileList addObject:[FileEntry withPath:fullPath]];
+            }
         }
     }
 }
