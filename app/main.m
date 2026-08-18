@@ -737,7 +737,7 @@
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = YES;
     panel.allowsMultipleSelection = YES;
-    panel.allowedContentTypes = @[[UTType typeWithIdentifier:@"public.mp3"]];
+    panel.allowedContentTypes = @[[UTType typeWithIdentifier:@"public.mp3"], [UTType typeWithIdentifier:@"public.directory"]];
     if ([panel runModal] == NSModalResponseOK) {
         NSMutableArray *paths = [NSMutableArray array];
         for (NSURL *u in panel.URLs) [paths addObject:u.path];
