@@ -25,9 +25,11 @@ Performance notes:
 """
 
 from __future__ import annotations
-
 import concurrent.futures
+
 import math
+
+import threading
 import os
 import re
 import shutil
@@ -739,7 +741,9 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
 
     *max_workers* controls the ThreadPoolExecutor concurrency (default:
     min(cpu_count, file_count, 8)).  *on_progress(current, total, path,
-    status)* is called after each file completes.
+    status)* is called when each file starts, where *current* is the number of
+    files started so far and *status* is "processing". This lets a UI show the
+    file currently being analyzed rather than the one just finished.
     """
     items, output_root = _collect_items(paths)
 
@@ -759,17 +763,26 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
     if max_workers is None:
         max_workers = min(os.cpu_count() or 4, total, 8)
 
+    # Emit progress when a file starts so the UI can show the file currently
+    # being analyzed. A lock-protected counter tracks how many files have
+    # started, which is safe under the ThreadPoolExecutor's parallelism.
+    _started = [0]
+    _lock = threading.Lock()
+
     def _run_one(item):
         fp, dst = item
+        if on_progress:
+            with _lock:
+                _started[0] += 1
+                cur = _started[0]
+            on_progress(cur, total, fp, "processing")
         return preview_file(fp, dst, tools)
 
     if max_workers <= 1 or total <= 1:
         rows = []
-        for i, item in enumerate(destinations):
+        for item in destinations:
             row = _run_one(item)
             rows.append(row)
-            if on_progress:
-                on_progress(i + 1, total, item[0], row["status"])
         return rows, output_root
 
     rows = [None] * total
@@ -781,10 +794,6 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
         for future in concurrent.futures.as_completed(future_to_idx):
             idx = future_to_idx[future]
             rows[idx] = future.result()
-            if on_progress:
-                fp = destinations[idx][0]
-                done = sum(1 for r in rows if r is not None)
-                on_progress(done, total, fp, rows[idx]["status"])
     return rows, output_root
 
 
@@ -802,7 +811,9 @@ def process_paths(paths, tools, max_workers=None, on_progress=None):
 
     *max_workers* controls the ThreadPoolExecutor concurrency (default:
     min(cpu_count, file_count, 8)).  *on_progress(current, total, path,
-    status)* is called after each file completes.
+    status)* is called when each file starts, where *current* is the number of
+    files started so far and *status* is "processing". This lets a UI show the
+    file currently being processed rather than the one just finished.
     """
     items, output_root = _collect_items(paths)
 
@@ -821,17 +832,26 @@ def process_paths(paths, tools, max_workers=None, on_progress=None):
     if max_workers is None:
         max_workers = min(os.cpu_count() or 4, total, 8)
 
+    # Emit progress when a file starts so the UI can show the file currently
+    # being processed. A lock-protected counter tracks how many files have
+    # started, which is safe under the ThreadPoolExecutor's parallelism.
+    _started = [0]
+    _lock = threading.Lock()
+
     def _run_one(item):
         fp, dst = item
+        if on_progress:
+            with _lock:
+                _started[0] += 1
+                cur = _started[0]
+            on_progress(cur, total, fp, "processing")
         return process_file(fp, dst, tools)
 
     if max_workers <= 1 or total <= 1:
         rows = []
-        for i, item in enumerate(destinations):
+        for item in destinations:
             row = _run_one(item)
             rows.append(row)
-            if on_progress:
-                on_progress(i + 1, total, item[0], row["status"])
         return rows, output_root
 
     rows = [None] * total
@@ -843,10 +863,6 @@ def process_paths(paths, tools, max_workers=None, on_progress=None):
         for future in concurrent.futures.as_completed(future_to_idx):
             idx = future_to_idx[future]
             rows[idx] = future.result()
-            if on_progress:
-                fp = destinations[idx][0]
-                done = sum(1 for r in rows if r is not None)
-                on_progress(done, total, fp, rows[idx]["status"])
     return rows, output_root
 
 
