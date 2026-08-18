@@ -330,7 +330,7 @@
 
     self.addMoreBtn = [NSButton buttonWithTitle:@"Add More\u2026"
                                          target:self
-                                         action:@selector(switchToDropMode:)];
+                                         action:@selector(addMoreFiles:)];
     [self.addMoreBtn setFrame:NSMakeRect(120, 30, 100, 28)];
     [self.reviewModeView addSubview:self.addMoreBtn];
 
@@ -714,6 +714,19 @@
     panel.canChooseFiles = NO;
     panel.canChooseDirectories = YES;
     panel.allowsMultipleSelection = YES;
+    if ([panel runModal] == NSModalResponseOK) {
+        NSMutableArray *paths = [NSMutableArray array];
+        for (NSURL *u in panel.URLs) [paths addObject:u.path];
+        [self addFiles:paths];
+    }
+}
+
+- (void)addMoreFiles:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = YES;
+    panel.allowsMultipleSelection = YES;
+    panel.allowedContentTypes = @[[UTType typeWithIdentifier:@"public.mp3"]];
     if ([panel runModal] == NSModalResponseOK) {
         NSMutableArray *paths = [NSMutableArray array];
         for (NSURL *u in panel.URLs) [paths addObject:u.path];
