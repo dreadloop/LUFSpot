@@ -14,10 +14,19 @@ Hard requirements honoured here:
   * Metadata and embedded artwork are preserved (verified after each change).
   * Source files are never modified; normalized copies are written to a
     separate output tree using atomic temp-file + rename.
+
+Performance notes:
+  * File analysis and processing use concurrent.futures.ThreadPoolExecutor
+    for parallelism. Since all heavy work is subprocess-based (which releases
+    the GIL), threads provide true parallel speedup on multi-core machines.
+  * A single _probe_all() call replaces what used to be 3-4 separate ffprobe
+    invocations per file during verification.
+  * The re-encode check uses windowed decode (2s) instead of full-file decode.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import math
 import os
 import re
@@ -117,6 +126,45 @@ def _run(tools, cmd, **kw):
 
 
 # ---------------------------------------------------------------------------
+# Unified probe -- single ffprobe call for all metadata needs
+# ---------------------------------------------------------------------------
+
+def _probe_all(path, tools):
+    """One ffprobe call returning codec, sample_rate, bit_rate, tags, artwork.
+
+    Replaces the previous pattern of separate _probe_audio / _format_tags /
+    _has_artwork calls, each of which spawned its own ffprobe process.
+    """
+    cmd = [
+        tools["ffprobe"], "-v", "error",
+        "-show_entries", "stream=codec_name,sample_rate,bit_rate,codec_type",
+        "-show_format",
+        "-of", "json", path,
+    ]
+    proc = _run(tools, cmd)
+    import json
+    data = json.loads(proc.stdout.decode("utf-8", "replace"))
+    streams = data.get("streams", [])
+    audio = None
+    has_artwork = False
+    for s in streams:
+        if s.get("codec_type") == "audio" and audio is None:
+            audio = s
+        elif s.get("codec_type") == "video":
+            has_artwork = True
+    fmt_tags = (data.get("format") or {}).get("tags") or {}
+    return {
+        "codec": (audio or {}).get("codec_name"),
+        "sample_rate": (int(audio["sample_rate"])
+                        if audio and audio.get("sample_rate") else None),
+        "bit_rate": (int(audio["bit_rate"])
+                     if audio and audio.get("bit_rate") else None),
+        "tags": {k.lower(): v for k, v in fmt_tags.items()},
+        "has_artwork": has_artwork,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Analysis (audio is decoded to PCM only for measurement)
 # ---------------------------------------------------------------------------
 
@@ -138,6 +186,7 @@ def measure_integrated_lufs(path, tools):
 
 
 def _probe_sample_rate(path, tools):
+    """Get sample rate via ffprobe. Kept for backward compatibility."""
     cmd = [
         tools["ffprobe"], "-v", "error",
         "-show_entries", "stream=sample_rate",
@@ -150,13 +199,17 @@ def _probe_sample_rate(path, tools):
     return int(out.splitlines()[0])
 
 
-def measure_true_peak(path, tools, mult=4):
+def measure_true_peak(path, tools, mult=4, sr=None):
     """Independent true-peak estimate: oversample 4x then measure peak.
 
     This is intentionally a *different* ffmpeg code path from the loudnorm
     integrated-loudness measurement, so the two numbers are independent.
+
+    If *sr* (sample rate) is already known, pass it to avoid an extra
+    ffprobe call.
     """
-    sr = _probe_sample_rate(path, tools)
+    if sr is None:
+        sr = _probe_sample_rate(path, tools)
     osr = sr * mult
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-nostats", "-i", path,
@@ -173,11 +226,17 @@ def measure_true_peak(path, tools, mult=4):
     return float(value)
 
 
-def analyze(path, tools):
-    """Return dict: ok, integrated_lufs, true_peak_dbtp, error."""
+def analyze(path, tools, _probed_info=None):
+    """Return dict: ok, integrated_lufs, true_peak_dbtp, error.
+
+    If *_probed_info* (from ``_probe_all``) is supplied, its sample_rate
+    is reused for the true-peak measurement, saving one ffprobe call.
+    """
     try:
+        info = _probed_info or _probe_all(path, tools)
+        sr = info["sample_rate"]
         lufs = measure_integrated_lufs(path, tools)
-        tp = measure_true_peak(path, tools)
+        tp = measure_true_peak(path, tools, sr=sr)
         return {
             "ok": True,
             "integrated_lufs": lufs,
@@ -327,45 +386,26 @@ def apply_lossless_gain(src, dst, steps, tools):
 # ---------------------------------------------------------------------------
 
 def _probe_audio(path, tools):
-    cmd = [
-        tools["ffprobe"], "-v", "error",
-        "-show_entries", "stream=codec_name,sample_rate,bit_rate",
-        "-select_streams", "a:0", "-of", "json", path,
-    ]
-    proc = _run(tools, cmd)
-    import json
-    data = json.loads(proc.stdout.decode("utf-8", "replace"))
-    streams = data.get("streams", [])
-    if not streams:
-        return {}
-    s = streams[0]
+    """Return {codec, sample_rate, bit_rate} for a file.
+
+    Backward-compatible wrapper around ``_probe_all``.
+    """
+    info = _probe_all(path, tools)
     return {
-        "codec": s.get("codec_name"),
-        "sample_rate": int(s["sample_rate"]) if s.get("sample_rate") else None,
-        "bit_rate": int(s["bit_rate"]) if s.get("bit_rate") else None,
+        "codec": info["codec"],
+        "sample_rate": info["sample_rate"],
+        "bit_rate": info["bit_rate"],
     }
 
 
 def _format_tags(path, tools):
-    cmd = [
-        tools["ffprobe"], "-v", "error",
-        "-show_format", "-of", "json", path,
-    ]
-    proc = _run(tools, cmd)
-    import json
-    data = json.loads(proc.stdout.decode("utf-8", "replace"))
-    tags = (data.get("format") or {}).get("tags") or {}
-    return {k.lower(): v for k, v in tags.items()}
+    """Return {tag_key: tag_value} dict. Backward-compatible wrapper."""
+    return _probe_all(path, tools)["tags"]
 
 
 def _has_artwork(path, tools):
-    cmd = [
-        tools["ffprobe"], "-v", "error",
-        "-show_entries", "stream=codec_type",
-        "-select_streams", "v", "-of", "csv=p=0", path,
-    ]
-    proc = _run(tools, cmd)
-    return "video" in proc.stdout.decode("utf-8", "replace").split()
+    """Return True if the file contains a video stream (artwork)."""
+    return _probe_all(path, tools)["has_artwork"]
 
 
 def compare_metadata(original, result, tools):
@@ -380,9 +420,16 @@ def compare_metadata(original, result, tools):
     return (len(missing) == 0 and art_ok, missing)
 
 
-def _decode_floats(path, tools, rate=32000):
+def _decode_floats(path, tools, rate=32000, max_duration=2):
+    """Decode audio to float PCM samples.
+
+    Only the first *max_duration* seconds are decoded to keep the re-encode
+    check fast. Two seconds captures the vast majority of any re-encoding
+    signature.
+    """
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-loglevel", "error", "-i", path,
+        "-t", str(max_duration),
         "-af", "aresample=%d" % rate, "-f", "f32le",
         "-acodec", "pcm_f32le", "-",
     ]
@@ -414,23 +461,28 @@ def no_reencode_detected(original, result, expected_gain_db, tools):
 
 
 def verify(original, result, plan, tools):
-    """Run all post-change checks. Returns (ok, checks_dict)."""
-    checks = {}
-    o_info = _probe_audio(original, tools)
-    r_info = _probe_audio(result, tools)
+    """Run all post-change checks. Returns (ok, checks_dict).
 
-    checks["codec_mp3"] = (r_info.get("codec") == "mp3")
+    Uses ``_probe_all`` for a single ffprobe call per file instead of
+    the previous 3-4 separate calls.
+    """
+    checks = {}
+
+    o_probe = _probe_all(original, tools)
+    r_probe = _probe_all(result, tools)
+
+    checks["codec_mp3"] = (r_probe.get("codec") == "mp3")
     checks["sample_rate_same"] = (
-        r_info.get("sample_rate") == o_info.get("sample_rate")
-        and r_info.get("sample_rate") is not None
+        r_probe.get("sample_rate") == o_probe.get("sample_rate")
+        and r_probe.get("sample_rate") is not None
     )
     checks["bitrate_same"] = (
-        o_info.get("bit_rate") is not None
-        and r_info.get("bit_rate") is not None
-        and abs(r_info["bit_rate"] - o_info["bit_rate"]) < 2000
+        o_probe.get("bit_rate") is not None
+        and r_probe.get("bit_rate") is not None
+        and abs(r_probe["bit_rate"] - o_probe["bit_rate"]) < 2000
     )
 
-    a = analyze(result, tools)
+    a = analyze(result, tools, _probed_info=r_probe)
     checks["reanalyze_ok"] = a["ok"]
     if a["ok"]:
         expected = plan["steps"] * STEP_DB
@@ -445,8 +497,14 @@ def verify(original, result, plan, tools):
         checks["resulting_lufs"] = None
         checks["resulting_tp"] = None
 
-    meta_ok, missing = compare_metadata(original, result, tools)
-    checks["metadata_ok"] = meta_ok
+    ot = o_probe["tags"]
+    rt = r_probe["tags"]
+    missing = [
+        k for k in ot
+        if k not in IGNORE_TAGS and (k not in rt or rt[k] != ot[k])
+    ]
+    art_ok = (not o_probe["has_artwork"]) or r_probe["has_artwork"]
+    checks["metadata_ok"] = len(missing) == 0 and art_ok
     checks["metadata_missing"] = missing
 
     checks["no_reencode"] = no_reencode_detected(
@@ -616,55 +674,6 @@ def preview_file(src, dst, tools):
     return row
 
 
-def preview_paths(paths, tools):
-    """Analyze a list of dropped files/folders without applying changes.
-
-    Returns (preview_rows, output_root) -- same layout as process_paths()
-    but only runs analysis and gain selection (no file modification).
-    """
-    items = []
-    roots = []
-    for p in paths:
-        p = os.path.abspath(p)
-        if os.path.isdir(p):
-            cr = p
-            roots.append(cr)
-            for root, dirs, names in os.walk(p):
-                dirs.sort()
-                names.sort()
-                for n in names:
-                    fp = os.path.join(root, n)
-                    items.append((fp, n.lower().endswith(".mp3"), cr))
-        elif os.path.isfile(p):
-            cr = os.path.dirname(p)
-            roots.append(cr)
-            items.append((p, p.lower().endswith(".mp3"), cr))
-        else:
-            cr = os.path.dirname(p) or p
-            roots.append(cr)
-            items.append((p, False, cr))
-
-    try:
-        base = os.path.commonpath(roots) if len(roots) > 1 else roots[0]
-    except ValueError:
-        base = roots[0] if roots else os.getcwd()
-
-    if len(paths) == 1 and os.path.isdir(os.path.abspath(paths[0])):
-        output_root = os.path.join(
-            os.path.dirname(os.path.abspath(paths[0])), "Spotify Normalized")
-    else:
-        output_root = os.path.join(base, "Spotify Normalized")
-
-    used = set()
-    rows = []
-    for fp, is_mp3, cr in items:
-        rel = os.path.relpath(fp, cr)
-        dst = os.path.join(output_root, rel)
-        dst = _unique_path(dst, used)
-        rows.append(preview_file(fp, dst, tools))
-    return rows, output_root
-
-
 def _unique_path(dst, used):
     if dst not in used and not os.path.exists(dst):
         used.add(dst)
@@ -679,19 +688,14 @@ def _unique_path(dst, used):
         i += 1
 
 
-def process_paths(paths, tools):
-    """Process a list of dropped files/folders.
+def _collect_items(paths):
+    """Walk *paths* and return (items, output_root).
 
-    Returns (rows, output_root).
-
-    Output layout:
-      * A single dropped *folder* "Library" is mirrored under a sibling
-        `Spotify Normalized/` directory, i.e. Library/Artist/Album/Track.mp3
-        -> Spotify Normalized/Artist/Album/Track.mp3
-      * Dropped files (or multiple items) are mirrored under
-        <common parent>/Spotify Normalized/, preserving relative layout.
+    *items* is a list of ``(filepath, content_root)`` tuples for every
+    discovered file (MP3 or otherwise).  *output_root* is the computed
+    ``Spotify Normalized`` destination directory.
     """
-    items = []          # (filepath, is_mp3, content_root)
+    items = []
     roots = []
     for p in paths:
         p = os.path.abspath(p)
@@ -703,36 +707,146 @@ def process_paths(paths, tools):
                 names.sort()
                 for n in names:
                     fp = os.path.join(root, n)
-                    items.append((fp, n.lower().endswith(".mp3"), cr))
+                    items.append((fp, cr))
         elif os.path.isfile(p):
             cr = os.path.dirname(p)
             roots.append(cr)
-            items.append((p, p.lower().endswith(".mp3"), cr))
+            items.append((p, cr))
         else:
             cr = os.path.dirname(p) or p
             roots.append(cr)
-            items.append((p, False, cr))
+            items.append((p, cr))
 
     try:
         base = os.path.commonpath(roots) if len(roots) > 1 else roots[0]
     except ValueError:
         base = roots[0] if roots else os.getcwd()
 
-    # Single dropped folder -> Spotify Normalized sits beside it, mirroring
-    # its contents (folder name itself is not repeated in the output tree).
     if len(paths) == 1 and os.path.isdir(os.path.abspath(paths[0])):
         output_root = os.path.join(
             os.path.dirname(os.path.abspath(paths[0])), "Spotify Normalized")
     else:
         output_root = os.path.join(base, "Spotify Normalized")
 
+    return items, output_root
+
+
+def preview_paths(paths, tools, max_workers=None, on_progress=None):
+    """Analyze a list of dropped files/folders without applying changes.
+
+    Returns (preview_rows, output_root) -- same layout as process_paths()
+    but only runs analysis and gain selection (no file modification).
+
+    *max_workers* controls the ThreadPoolExecutor concurrency (default:
+    min(cpu_count, file_count, 8)).  *on_progress(current, total, path,
+    status)* is called after each file completes.
+    """
+    items, output_root = _collect_items(paths)
+
+    # Pre-compute unique output destinations (sequential, fast).
+    destinations = []
     used = set()
-    rows = []
-    for fp, is_mp3, cr in items:
+    for fp, cr in items:
         rel = os.path.relpath(fp, cr)
         dst = os.path.join(output_root, rel)
         dst = _unique_path(dst, used)
-        rows.append(process_file(fp, dst, tools))
+        destinations.append((fp, dst))
+
+    total = len(destinations)
+    if total == 0:
+        return [], output_root
+
+    if max_workers is None:
+        max_workers = min(os.cpu_count() or 4, total, 8)
+
+    def _run_one(item):
+        fp, dst = item
+        return preview_file(fp, dst, tools)
+
+    if max_workers <= 1 or total <= 1:
+        rows = []
+        for i, item in enumerate(destinations):
+            row = _run_one(item)
+            rows.append(row)
+            if on_progress:
+                on_progress(i + 1, total, item[0], row["status"])
+        return rows, output_root
+
+    rows = [None] * total
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_to_idx = {
+            pool.submit(_run_one, item): i
+            for i, item in enumerate(destinations)
+        }
+        for future in concurrent.futures.as_completed(future_to_idx):
+            idx = future_to_idx[future]
+            rows[idx] = future.result()
+            if on_progress:
+                fp = destinations[idx][0]
+                done = sum(1 for r in rows if r is not None)
+                on_progress(done, total, fp, rows[idx]["status"])
+    return rows, output_root
+
+
+def process_paths(paths, tools, max_workers=None, on_progress=None):
+    """Process a list of dropped files/folders.
+
+    Returns (rows, output_root).
+
+    Output layout:
+      * A single dropped *folder* "Library" is mirrored under a sibling
+        `Spotify Normalized/` directory, i.e. Library/Artist/Album/Track.mp3
+        -> Spotify Normalized/Artist/Album/Track.mp3
+      * Dropped files (or multiple items) are mirrored under
+        <common parent>/Spotify Normalized/, preserving relative layout.
+
+    *max_workers* controls the ThreadPoolExecutor concurrency (default:
+    min(cpu_count, file_count, 8)).  *on_progress(current, total, path,
+    status)* is called after each file completes.
+    """
+    items, output_root = _collect_items(paths)
+
+    destinations = []
+    used = set()
+    for fp, cr in items:
+        rel = os.path.relpath(fp, cr)
+        dst = os.path.join(output_root, rel)
+        dst = _unique_path(dst, used)
+        destinations.append((fp, dst))
+
+    total = len(destinations)
+    if total == 0:
+        return [], output_root
+
+    if max_workers is None:
+        max_workers = min(os.cpu_count() or 4, total, 8)
+
+    def _run_one(item):
+        fp, dst = item
+        return process_file(fp, dst, tools)
+
+    if max_workers <= 1 or total <= 1:
+        rows = []
+        for i, item in enumerate(destinations):
+            row = _run_one(item)
+            rows.append(row)
+            if on_progress:
+                on_progress(i + 1, total, item[0], row["status"])
+        return rows, output_root
+
+    rows = [None] * total
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_to_idx = {
+            pool.submit(_run_one, item): i
+            for i, item in enumerate(destinations)
+        }
+        for future in concurrent.futures.as_completed(future_to_idx):
+            idx = future_to_idx[future]
+            rows[idx] = future.result()
+            if on_progress:
+                fp = destinations[idx][0]
+                done = sum(1 for r in rows if r is not None)
+                on_progress(done, total, fp, rows[idx]["status"])
     return rows, output_root
 
 

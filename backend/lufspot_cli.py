@@ -12,6 +12,7 @@ No Terminal interaction is required for normal use.
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import subprocess
 import sys
@@ -72,6 +73,11 @@ def main(argv):
     if "--dry-run" in args:
         dry_run = True
         args = [a for a in args if a != "--dry-run"]
+    # --progress: emit streaming JSON Lines per file (for GUI progress)
+    progress = False
+    if "--progress" in args:
+        progress = True
+        args = [a for a in args if a != "--progress"]
     if not args:
         _notify(
             "LUFSpot",
@@ -88,8 +94,20 @@ def main(argv):
         return 1
 
     if dry_run:
+        def _emit_progress(current, total, path, status):
+            print(json.dumps({
+                "type": "progress",
+                "current": current,
+                "total": total,
+                "file": os.path.basename(path),
+                "status": status,
+            }), flush=True)
+
         try:
-            preview_rows, output_root = C.preview_paths(args, tools)
+            preview_rows, output_root = C.preview_paths(
+                args, tools,
+                on_progress=_emit_progress if progress else None,
+            )
         except Exception as exc:  # noqa: BLE001
             _notify("LUFSpot — error", str(exc), alert_if_problem=True)
             return 1
@@ -97,8 +115,8 @@ def main(argv):
         counts = {}
         for r in preview_rows:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
-        import json
         result = {
+            "type": "result",
             "output_root": output_root,
             "files": [
                 {k: v for k, v in r.items() if k in C.PREVIEW_COLUMNS}
@@ -109,8 +127,20 @@ def main(argv):
         print(json.dumps(result, ensure_ascii=False))
         return 0
 
+    def _emit_progress(current, total, path, status):
+        print(json.dumps({
+            "type": "progress",
+            "current": current,
+            "total": total,
+            "file": os.path.basename(path),
+            "status": status,
+        }), flush=True)
+
     try:
-        rows, output_root = C.process_paths(args, tools)
+        rows, output_root = C.process_paths(
+            args, tools,
+            on_progress=_emit_progress if progress else None,
+        )
     except Exception as exc:  # noqa: BLE001
         _notify("LUFSpot — error", str(exc), alert_if_problem=True)
         return 1
@@ -125,12 +155,19 @@ def main(argv):
     warnings = sum(1 for r in rows if r["warnings"]
                    and r["status"] in ("READY", "LIMITED_INC", "LIMITED_DONE"))
 
+    result_line = json.dumps({
+        "type": "result",
+        "summary": summary,
+        "output_path": output_root,
+        "report_path": report_path,
+        "counts": counts,
+    }, ensure_ascii=False)
+    print(result_line)
+
     full = "%s\n\nOutput: %s\nReport: %s" % (summary, output_root, report_path)
     if not no_notify:
         _notify("LUFSpot", summary, alert_if_problem=(failures > 0 or warnings > 0))
 
-    # Echo to stdout for Terminal / debugging use (and for a GUI host).
-    print(full)
     return 0
 
 

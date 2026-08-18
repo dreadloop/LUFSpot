@@ -159,6 +159,14 @@
 @property (nonatomic, strong) NSMutableArray<FileEntry *> *fileList;
 @property (nonatomic, assign) BOOL dryRunDone;
 @property (nonatomic, assign) NSString *outputRoot;
+
+// Streaming task support
+@property (nonatomic, strong) NSTask *activeTask;
+@property (nonatomic, strong) NSMutableData *taskOutputBuffer;
+@property (nonatomic, assign) BOOL activeTaskIsDryRun;
+@property (nonatomic, copy) NSString *applySummary;
+@property (nonatomic, copy) NSString *applyOutputPath;
+@property (nonatomic, copy) NSString *applyReportPath;
 @end
 
 @implementation AppDelegate
@@ -494,6 +502,177 @@
 }
 
 // ---------------------------------------------------------------------------
+#pragma mark - Streaming task management
+// ---------------------------------------------------------------------------
+
+- (void)launchStreamingTask:(NSArray *)args isDryRun:(BOOL)isDryRun {
+    NSString *py = [self findPython];
+    NSString *backend = [self backendScript];
+
+    NSMutableArray *fullArgs = [NSMutableArray arrayWithObjects:backend, @"--no-notify", @"--progress", nil];
+    if (isDryRun) [fullArgs addObject:@"--dry-run"];
+    [fullArgs addObjectsFromArray:args];
+
+    self.taskOutputBuffer = [NSMutableData data];
+    self.activeTaskIsDryRun = isDryRun;
+
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:py];
+    task.arguments = fullArgs;
+    task.standardOutput = [NSPipe pipe];
+    task.standardError = [NSPipe pipe];
+
+    NSFileHandle *fh = [task.standardOutput fileHandleForReading];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(taskReadAvailableData:)
+                                                 name:NSFileHandleReadCompletionNotification
+                                               object:fh];
+
+    self.activeTask = task;
+
+    __weak typeof(self) weakSelf = self;
+    task.terminationHandler = ^(NSTask *t) {
+        NSData *errData = [[t.standardError fileHandleForReading] readDataToEndOfFile];
+        [fh readInBackgroundAndNotify];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf taskDidTerminate:t stderrData:errData];
+        });
+    };
+
+    [task launchAndReturnError:nil];
+    [fh readInBackgroundAndNotify];
+}
+
+- (void)taskReadAvailableData:(NSNotification *)notification {
+    NSData *data = notification.userInfo[NSFileHandleNotificationDataItem];
+    if (data.length == 0) return; // EOF, handled by terminationHandler
+    [self.taskOutputBuffer appendData:data];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self processBufferedOutput];
+    });
+    [notification.object readInBackgroundAndNotify];
+}
+
+- (void)processBufferedOutput {
+    NSString *bufferStr = [[NSString alloc] initWithData:self.taskOutputBuffer
+                                               encoding:NSUTF8StringEncoding];
+    if (!bufferStr) return;
+
+    // Find the last complete newline to know what's fully received.
+    NSRange lastNewline = [bufferStr rangeOfString:@"\n" options:NSBackwardsSearch];
+    if (lastNewline.location == NSNotFound) return;
+
+    NSString *completePortion = [bufferStr substringToIndex:lastNewline.location + 1];
+    NSUInteger consumed = [completePortion lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (consumed < self.taskOutputBuffer.length) {
+        // Keep the incomplete tail.
+        self.taskOutputBuffer = [[self.taskOutputBuffer subdataWithRange:
+                                  NSMakeRange(consumed, self.taskOutputBuffer.length - consumed)]
+                                 mutableCopy];
+    } else {
+        [self.taskOutputBuffer setLength:0];
+    }
+
+    NSArray *lines = [completePortion componentsSeparatedByString:@"\n"];
+    for (NSString *line in lines) {
+        if (line.length == 0) continue;
+        NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (!lineData) continue;
+        NSError *err = nil;
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:&err];
+        if (err || ![obj isKindOfClass:[NSDictionary class]]) continue;
+
+        NSString *type = obj[@"type"];
+        if ([type isEqualToString:@"progress"]) {
+            [self handleProgressLine:obj];
+        } else if ([type isEqualToString:@"result"]) {
+            if (self.activeTaskIsDryRun) {
+                [self handleDryRunResultFromDict:obj];
+            } else {
+                // Capture apply-mode result; the line is consumed from the
+                // buffer here, so stash it for taskDidTerminate.
+                self.applySummary = obj[@"summary"];
+                self.applyOutputPath = obj[@"output_path"];
+                self.applyReportPath = obj[@"report_path"];
+            }
+        }
+    }
+}
+
+- (void)handleProgressLine:(NSDictionary *)dict {
+    NSNumber *current = dict[@"current"];
+    NSNumber *total = dict[@"total"];
+    NSString *fileName = dict[@"file"];
+    NSString *status = dict[@"status"];
+
+    if (!current || !total) return;
+
+    if (self.activeTaskIsDryRun) {
+        // Find matching FileEntry by filename and update status incrementally.
+        for (NSUInteger i = 0; i < self.fileList.count; i++) {
+            FileEntry *e = self.fileList[i];
+            if ([e.name isEqualToString:fileName]) {
+                e.status = status;
+                // The row data (lufs, tp, gain) isn't available in the progress line;
+                // it will be filled in by the result line. For now just show status.
+                break;
+            }
+        }
+        // Refresh the table to show the updated status.
+        [self.tableView reloadData];
+    }
+
+    // Update the progress label.
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Processing %@ / %@ \u2014 %@",
+                                    current, total, fileName];
+}
+
+- (void)taskDidTerminate:(NSTask *)t stderrData:(NSData *)errData {
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:NSFileHandleReadCompletionNotification
+                                                  object:nil];
+    self.activeTask = nil;
+
+    // Final synchronous read of any remaining stdout data. The async
+    // readInBackgroundAndNotify in the terminationHandler may not deliver
+    // its notification when called from a thread without a run loop.
+    if (self.taskOutputBuffer) {
+        NSData *remaining = [[t.standardOutput fileHandleForReading] readDataToEndOfFile];
+        if (remaining.length > 0) {
+            [self.taskOutputBuffer appendData:remaining];
+        }
+    }
+
+    [self processBufferedOutput];
+
+    if (!self.activeTaskIsDryRun) {
+        // Build the completion message from the captured result line.
+        NSString *outStr = nil;
+        if (self.applySummary.length) {
+            outStr = [NSString stringWithFormat:@"%@\n\nOutput: %@\nReport: %@",
+                      self.applySummary,
+                      self.applyOutputPath ?: @"",
+                      self.applyReportPath ?: @""];
+        }
+        if (!outStr.length) {
+            outStr = [[NSString alloc] initWithData:self.taskOutputBuffer
+                                           encoding:NSUTF8StringEncoding];
+            if (!outStr.length && errData) {
+                outStr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self setBusy:NO];
+            [self showResult:outStr ? outStr : @"(no output)"];
+        });
+    }
+    self.taskOutputBuffer = nil;
+    self.applySummary = nil;
+    self.applyOutputPath = nil;
+    self.applyReportPath = nil;
+}
+
+// ---------------------------------------------------------------------------
 #pragma mark - NSTableViewDataSource
 // ---------------------------------------------------------------------------
 
@@ -549,10 +728,7 @@
 - (void)performDryRun:(id)sender {
     if (!self.fileList.count) return;
 
-    NSString *py = [self findPython];
-    NSString *backend = [self backendScript];
-
-    NSMutableArray *args = [NSMutableArray arrayWithObjects:backend, @"--no-notify", @"--dry-run", nil];
+    NSMutableArray *args = [NSMutableArray array];
     for (FileEntry *e in self.fileList) {
         [args addObject:e.path];
     }
@@ -560,46 +736,10 @@
     [self setBusy:YES];
     self.statusLabel.stringValue = @"Analyzing files\u2026";
 
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:py];
-    task.arguments = args;
-    task.standardOutput = [NSPipe pipe];
-    task.standardError = [NSPipe pipe];
-
-    __weak typeof(self) weakSelf = self;
-    task.terminationHandler = ^(NSTask *t) {
-        NSData *outData = [[t.standardOutput fileHandleForReading] readDataToEndOfFile];
-        NSData *errData = [[t.standardError fileHandleForReading] readDataToEndOfFile];
-        NSString *outStr = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding];
-        if (!outStr.length)
-            outStr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf handleDryRunResult:outStr];
-        });
-    };
-
-    [task launchAndReturnError:nil];
+    [self launchStreamingTask:args isDryRun:YES];
 }
 
-- (void)handleDryRunResult:(NSString *)jsonStr {
-    if (!jsonStr.length) {
-        [self setBusy:NO];
-        [self alertWithTitle:@"LUFSpot \u2014 dry run failed"
-                      message:@"No output from backend."];
-        return;
-    }
-
-    NSError *jsonErr = nil;
-    NSData *jsonData = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
-    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:&jsonErr];
-    if (!dict || jsonErr) {
-        [self setBusy:NO];
-        [self alertWithTitle:@"LUFSpot \u2014 dry run failed"
-                      message:[NSString stringWithFormat:@"Could not parse backend output:\n%@",
-                               jsonStr]];
-        return;
-    }
-
+- (void)handleDryRunResultFromDict:(NSDictionary *)dict {
     NSArray *files = dict[@"files"];
     self.outputRoot = dict[@"output_root"];
 
@@ -632,10 +772,7 @@
 - (void)performApply:(id)sender {
     if (!self.fileList.count) return;
 
-    NSString *py = [self findPython];
-    NSString *backend = [self backendScript];
-
-    NSMutableArray *args = [NSMutableArray arrayWithObjects:backend, @"--no-notify", nil];
+    NSMutableArray *args = [NSMutableArray array];
     for (FileEntry *e in self.fileList) {
         [args addObject:e.path];
     }
@@ -643,26 +780,7 @@
     [self setBusy:YES];
     self.statusLabel.stringValue = @"Applying changes\u2026";
 
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:py];
-    task.arguments = args;
-    task.standardOutput = [NSPipe pipe];
-    task.standardError = [NSPipe pipe];
-
-    __weak typeof(self) weakSelf = self;
-    task.terminationHandler = ^(NSTask *t) {
-        NSData *outData = [[t.standardOutput fileHandleForReading] readDataToEndOfFile];
-        NSData *errData = [[t.standardError fileHandleForReading] readDataToEndOfFile];
-        NSString *outStr = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding];
-        if (!outStr.length)
-            outStr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf setBusy:NO];
-            [weakSelf showResult:outStr ? outStr : @"(no output)"];
-        });
-    };
-
-    [task launchAndReturnError:nil];
+    [self launchStreamingTask:args isDryRun:NO];
 }
 
 - (void)showResult:(NSString *)outStr {
