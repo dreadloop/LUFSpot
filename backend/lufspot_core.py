@@ -932,6 +932,7 @@ def summarize(rows):
     failed = counts.get("FAILED", 0)
     warnings = sum(1 for r in rows if r["warnings"] and r["status"] in
                    ("READY", "LIMITED_INC", "FAILED"))
+    counts["warnings"] = warnings
     parts = [
         "%d files scanned" % total,
         "%d ready" % ready,

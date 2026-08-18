@@ -152,8 +152,7 @@ def main(argv):
 
     counts, summary = C.summarize(rows)
     failures = counts.get("FAILED", 0)
-    warnings = sum(1 for r in rows if r["warnings"]
-                   and r["status"] in ("READY", "LIMITED_INC", "LIMITED_DONE"))
+    warnings = counts.get("warnings", 0)
 
     result_line = json.dumps({
         "type": "result",
