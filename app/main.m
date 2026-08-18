@@ -111,54 +111,65 @@
 // ---------------------------------------------------------------------------
 
 @interface DropOverlayView : NSView
+@property (nonatomic, strong) NSVisualEffectView *effect;
+@property (nonatomic, strong) NSImageView *glyph;
+@property (nonatomic, strong) NSTextField *label;
 @end
 
 @implementation DropOverlayView
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
-    if (self) { self.hidden = YES; }
+    if (self) {
+        self.hidden = YES;
+        self.wantsLayer = YES;
+
+        // Blurred, rounded background — no opaque fill, so the list stays
+        // faintly visible and it reads well in light and dark mode.
+        _effect = [[NSVisualEffectView alloc] initWithFrame:self.bounds];
+        _effect.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        _effect.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        _effect.material = NSVisualEffectMaterialPopover;
+        _effect.state = NSVisualEffectStateActive;
+        _effect.wantsLayer = YES;
+        _effect.layer.cornerRadius = 14;
+        _effect.layer.masksToBounds = YES;
+        _effect.layer.borderWidth = 2.0;
+        _effect.layer.borderColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.9].CGColor;
+        [self addSubview:_effect];
+
+        // Classic dropzone glyph: a tray with a downward arrow.
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"tray.and.arrow.down.fill"
+                                 accessibilityDescription:nil];
+        _glyph = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        _glyph.image = img;
+        _glyph.imageScaling = NSImageScaleProportionallyUpOrDown;
+        if (@available(macOS 11.0, *)) {
+            _glyph.contentTintColor = [NSColor controlAccentColor];
+        }
+        [_effect addSubview:_glyph];
+
+        _label = [NSTextField labelWithString:@"Drop to add files or folders"];
+        [_label setFont:[NSFont systemFontOfSize:15 weight:NSFontWeightMedium]];
+        [_label setTextColor:[NSColor labelColor]];
+        [_label setAlignment:NSTextAlignmentCenter];
+        [_label setBordered:NO];
+        [_label setDrawsBackground:NO];
+        [_effect addSubview:_label];
+    }
     return self;
 }
 - (BOOL)isOpaque { return NO; }
 
-- (void)drawRect:(NSRect)dirty {
-    [super drawRect:dirty];
-    NSRect b = NSInsetRect(self.bounds, 10, 10);
-    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b xRadius:12 yRadius:12];
-
-    // Subtle translucent fill so the list remains faintly visible underneath.
-    [[NSColor colorWithCalibratedWhite:1.0 alpha:0.82] setFill];
-    [path fill];
-
-    // Highlighted border.
-    [path setLineWidth:2.5];
-    [[NSColor colorWithCalibratedRed:0.15 green:0.55 blue:0.95 alpha:0.9] setStroke];
-    CGFloat dash[] = {7, 5};
-    [path setLineDash:dash count:2 phase:0];
-    [path stroke];
-
-    // Downward drop glyph above centered text.
-    CGFloat gw = 44, gh = 44;
-    NSRect gr = NSMakeRect(NSMidX(self.bounds) - gw/2, NSMidY(self.bounds) + 14, gw, gh);
-    CGFloat cx = NSMidX(gr);
-    CGFloat top = gr.origin.y + gr.size.height * 0.12;
-    CGFloat bot = gr.origin.y + gr.size.height * 0.88;
-    CGFloat thick = 5;
-    NSBezierPath *arrow = [NSBezierPath bezierPath];
-    [arrow appendBezierPathWithRect:NSMakeRect(cx - thick/2, top, thick, bot - top - 13)];
-    [arrow moveToPoint:NSMakePoint(cx - 13, bot - 13)];
-    [arrow lineToPoint:NSMakePoint(cx, bot)];
-    [arrow lineToPoint:NSMakePoint(cx + 13, bot - 13)];
-    [arrow closePath];
-    [[NSColor colorWithCalibratedRed:0.15 green:0.45 blue:0.9 alpha:1.0] setFill];
-    [arrow fill];
-
-    NSString *t = @"Drop to add files or folders";
-    NSDictionary *attr = @{NSFontAttributeName:[NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
-                           NSForegroundColorAttributeName:[NSColor labelColor]};
-    NSSize s = [t sizeWithAttributes:attr];
-    [t drawAtPoint:NSMakePoint(NSMidX(self.bounds) - s.width/2, gr.origin.y - s.height - 6)
-     withAttributes:attr];
+- (void)layout {
+    [super layout];
+    [_label sizeToFit];
+    CGFloat glyphSize = 56, gap = 12;
+    CGFloat totalH = glyphSize + gap + _label.frame.size.height;
+    CGFloat cx = NSMidX(self.bounds);
+    CGFloat top = NSMidY(self.bounds) + totalH/2 - glyphSize;
+    _glyph.frame = NSMakeRect(cx - glyphSize/2, top, glyphSize, glyphSize);
+    CGFloat lw = MIN(_label.frame.size.width, self.bounds.size.width - 24);
+    _label.frame = NSMakeRect(cx - lw/2, top - gap - _label.frame.size.height, lw, _label.frame.size.height);
 }
 @end
 
