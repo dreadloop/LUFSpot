@@ -574,6 +574,7 @@
     self.dryRunDone = NO;
     self.outputRoot = nil;
     [self.applyBtn setEnabled:NO];
+    [self.removeBtn setEnabled:self.fileList.count > 0];
     [self updateStatusForCount];
     [self switchToReviewMode];
 }
