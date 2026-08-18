@@ -26,15 +26,15 @@ Performance notes:
 
 from __future__ import annotations
 import concurrent.futures
-
+import csv
+import json
 import math
-
-import threading
 import os
 import re
 import shutil
 import struct
 import subprocess
+import threading
 
 # ---------------------------------------------------------------------------
 # Policy constants (hard-coded on purpose: this utility has exactly one job)
@@ -144,7 +144,6 @@ def _probe_all(path, tools):
         "-of", "json", path,
     ]
     proc = _run(tools, cmd)
-    import json
     data = json.loads(proc.stdout.decode("utf-8", "replace"))
     streams = data.get("streams", [])
     audio = None
@@ -286,7 +285,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
             "warnings": warnings,
         }
 
-    # Bound the requested gain so a pathological file cannot drive mp3rgain
+     # Bound the requested gain so a pathological file cannot drive mp3rgain
     # into clamping/wrapping surprises.
     desired = ideal
     if desired > MAX_STEPS * STEP_DB:
@@ -301,15 +300,15 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
     plan = {
         "ideal_gain_db": ideal,
         "peak_limited_max_db": peak_limited_max,
-        "steps": 0,
-        "status": "ALREADY_OPTIMAL",
-        "reason": "",
         "warnings": warnings,
     }
 
     if desired <= 0:
         # Attenuation (or no change). Attenuation can never violate the peak
         # rule, so we simply pick the 1.5 dB step closest to the target.
+        # NOTE: round() uses banker's rounding (round-half-to-even), which is
+        # acceptable here because STEP_DB (1.5) rarely lands exactly on 0.5
+        # boundaries and the resulting 1-step difference is within tolerance.
         steps = round(desired / STEP_DB)
         plan["steps"] = steps  # <= 0
         if steps == 0:
@@ -565,7 +564,7 @@ def process_file(src, dst, tools):
 
     a = analyze(src, tools)
     if not a["ok"]:
-        row["status"] = "FAILED"
+        row["status"] = _map_status("ANALYSIS_FAILED", 0, dry_run=False)
         row["warnings"] = a["error"]
         return row
 
@@ -589,14 +588,14 @@ def process_file(src, dst, tools):
     try:
         apply_lossless_gain(src, dst, plan["steps"], tools)
     except Exception as exc:  # noqa: BLE001
-        row["status"] = "FAILED"
+        row["status"] = _map_status("PROCESSING_FAILED", 0, dry_run=False)
         row["warnings"] = str(exc)
         return row
 
     try:
         ok, checks = verify(src, dst, {"steps": plan["steps"], "orig_lufs": a["integrated_lufs"]}, tools)
     except Exception as exc:  # noqa: BLE001 — verify must not abort the batch
-        row["status"] = "FAILED"
+        row["status"] = _map_status("VERIFICATION_FAILED", 0, dry_run=False)
         warn.append("verification error: " + str(exc))
         row["warnings"] = "; ".join(warn)
         return row
@@ -609,7 +608,7 @@ def process_file(src, dst, tools):
     )
 
     if not ok:
-        row["status"] = "FAILED"
+        row["status"] = _map_status("VERIFICATION_FAILED", 0, dry_run=False)
         failed = [k for k, v in checks.items() if v is False]
         warn.append("verification failed: " + ", ".join(failed))
         row["warnings"] = "; ".join(warn)
@@ -909,7 +908,6 @@ REPORT_COLUMNS = [
 
 
 def write_csv(report_path, rows):
-    import csv
     os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
     with open(report_path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=REPORT_COLUMNS)
@@ -931,7 +929,7 @@ def summarize(rows):
     skipped = counts.get("SKIPPED", 0)
     failed = counts.get("FAILED", 0)
     warnings = sum(1 for r in rows if r["warnings"] and r["status"] in
-                   ("READY", "LIMITED_INC", "FAILED"))
+                   ("READY", "NORMAL", "LIMITED_INC", "FAILED"))
     counts["warnings"] = warnings
     parts = [
         "%d files scanned" % total,

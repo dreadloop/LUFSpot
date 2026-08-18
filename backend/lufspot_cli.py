@@ -63,21 +63,24 @@ def _notify(title, message, alert_if_problem=False):
 
 def main(argv):
     args = _decode_drop_args(argv[1:])
-    # --no-notify: suppress the macOS notification (used when a GUI owns UI)
+    # Separate known CLI flags from positional file/folder paths in a single
+    # pass.  This avoids the earlier pattern of `in`-checks + list rebuilds,
+    # which would also strip a file whose literal name happens to be e.g.
+    # "--dry-run".  Known flags must start with "--" and match exactly.
     no_notify = False
-    if "--no-notify" in args:
-        no_notify = True
-        args = [a for a in args if a != "--no-notify"]
-    # --dry-run: analyze only, output JSON plan to stdout (no file modification)
     dry_run = False
-    if "--dry-run" in args:
-        dry_run = True
-        args = [a for a in args if a != "--dry-run"]
-    # --progress: emit streaming JSON Lines per file (for GUI progress)
     progress = False
-    if "--progress" in args:
-        progress = True
-        args = [a for a in args if a != "--progress"]
+    paths = []
+    for a in args:
+        if a == "--no-notify":
+            no_notify = True
+        elif a == "--dry-run":
+            dry_run = True
+        elif a == "--progress":
+            progress = True
+        else:
+            paths.append(a)
+    args = paths
     if not args:
         _notify(
             "LUFSpot",
@@ -111,6 +114,10 @@ def main(argv):
             )
         except Exception as exc:  # noqa: BLE001
             _notify("LUFSpot — error", str(exc), alert_if_problem=True)
+            print(json.dumps({
+                "type": "error",
+                "error": str(exc),
+            }, ensure_ascii=False))
             return 1
 
         counts = {}
