@@ -117,6 +117,7 @@
 @property (nonatomic, copy) NSString *truePeak;
 @property (nonatomic, copy) NSString *gain;
 @property (nonatomic, copy) NSString *status;
+@property (nonatomic, assign) BOOL analyzed;
 @end
 
 @implementation FileEntry
@@ -128,6 +129,7 @@
     e.truePeak = @"";
     e.gain = @"";
     e.status = @"";
+    e.analyzed = NO;
     return e;
 }
 @end
@@ -741,13 +743,30 @@
 - (void)performDryRun:(id)sender {
     if (!self.fileList.count) return;
 
+    // Only analyze files that haven't been analyzed yet. Files already in the
+    // list keep their previous results, so adding a new file doesn't re-run
+    // analysis on the whole batch.
     NSMutableArray *args = [NSMutableArray array];
     for (FileEntry *e in self.fileList) {
-        [args addObject:e.path];
+        if (!e.analyzed) [args addObject:e.path];
+    }
+
+    if (!args.count) {
+        // Everything currently in the list has already been analyzed, so the
+        // preview is up to date and Apply can proceed.
+        self.dryRunDone = YES;
+        [self updateStatusForCount];
+        self.statusLabel.stringValue = @"All files already analyzed — click Apply to write changes";
+        [self.applyBtn setEnabled:YES];
+        return;
     }
 
     [self setBusy:YES];
-    self.statusLabel.stringValue = @"Analyzing files\u2026";
+    if (args.count == self.fileList.count)
+        self.statusLabel.stringValue = @"Analyzing files\u2026";
+    else
+        self.statusLabel.stringValue = [NSString stringWithFormat:
+            @"Analyzing %lu new file(s)\u2026", (unsigned long)args.count];
 
     [self launchStreamingTask:args isDryRun:YES];
 }
@@ -769,6 +788,7 @@
             e.truePeak = info[@"original_tp"] ?: @"";
             e.gain = info[@"actual_mp3_gain_db"] ?: @"";
             e.status = info[@"status"] ?: @"";
+            e.analyzed = YES;
         }
     }
 
