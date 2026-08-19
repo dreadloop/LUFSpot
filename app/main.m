@@ -214,8 +214,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, strong) ReviewModeView *reviewModeView;
 @property (nonatomic, strong) NSScrollView *scrollView;
 @property (nonatomic, strong) NSTableView *tableView;
-@property (nonatomic, strong) NSButton *removeBtn;
-@property (nonatomic, strong) NSButton *addMoreBtn;
+@property (nonatomic, strong) NSButton *settingsBtn;
+    @property (nonatomic, strong) NSButton *removeBtn;
+    @property (nonatomic, strong) NSButton *addMoreBtn;
 @property (nonatomic, strong) NSButton *dryRunBtn;
 @property (nonatomic, strong) NSButton *applyBtn;
 @property (nonatomic, strong) NSButton *cancelBtn;
@@ -537,7 +538,30 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         [weakSelf addFiles:paths];
     };
 
-    // Buttons row
+// Buttons row
+    NSImage *gearImage = [NSImage imageWithSystemSymbolName:@"gearshape"
+                                                        accessibilityDescription:nil];
+    gearImage = [gearImage copy];
+    [gearImage setTemplate:YES];
+    NSImage *resizedGear = [[NSImage alloc] initWithSize:NSMakeSize(14, 14)];
+    [resizedGear lockFocus];
+    [gearImage drawInRect:NSMakeRect(0, 0, 14, 14)
+                   fromRect:NSZeroRect
+                  operation:NSCompositingOperationSourceOver
+                   fraction:1.0];
+    [resizedGear unlockFocus];
+    [resizedGear setTemplate:YES];
+    self.settingsBtn = [NSButton buttonWithImage:resizedGear
+                                           target:self
+                                           action:@selector(showSettings:)];
+    self.settingsBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.settingsBtn.toolTip = @"Open settings";
+    self.settingsBtn.bezelStyle = NSBezelStyleInline;
+    self.settingsBtn.imagePosition = NSImageOnly;
+    [self.settingsBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.settingsBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+    [self.reviewModeView addSubview:self.settingsBtn];
+
     self.removeBtn = [NSButton buttonWithTitle:@"Remove"
                                         target:self
                                         action:@selector(removeSelected:)];
@@ -646,6 +670,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSDictionary *rv = @{
         @"scroll": self.scrollView,
         @"overlay": self.reviewModeView.dropOverlay,
+        @"settings": self.settingsBtn,
         @"remove": self.removeBtn,
         @"add": self.addMoreBtn,
         @"dry": self.dryRunBtn,
@@ -673,8 +698,23 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                                 options:0 metrics:nil views:rv]];
 
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[remove]-[add]-[dry]-[apply]-20-|"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[settings]-[remove]-[add]-[dry]-[apply]-20-|"
                                                 options:0 metrics:nil views:rv]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.settingsBtn attribute:NSLayoutAttributeCenterY
+                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
+                                     attribute:NSLayoutAttributeCenterY
+                                    multiplier:1.0 constant:0]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.settingsBtn attribute:NSLayoutAttributeHeight
+                                     relatedBy:NSLayoutRelationEqual toItem:nil
+                                     attribute:NSLayoutAttributeNotAnAttribute
+                                    multiplier:1.0 constant:28]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.settingsBtn attribute:NSLayoutAttributeWidth
+                                     relatedBy:NSLayoutRelationEqual toItem:self.settingsBtn
+                                     attribute:NSLayoutAttributeHeight
+                                    multiplier:1.0 constant:0]];
     [self.reviewModeView addConstraint:
         [NSLayoutConstraint constraintWithItem:self.addMoreBtn attribute:NSLayoutAttributeTop
                                      relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
