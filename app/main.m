@@ -21,6 +21,10 @@
 
 @interface DropView : NSView
 @property (nonatomic, assign) BOOL highlight;
+@property (nonatomic, assign) BOOL cachedDragResult;
+@property (nonatomic, assign) NSSize cachedS1;
+@property (nonatomic, assign) NSSize cachedS2;
+@property (nonatomic, assign) BOOL textLayoutValid;
 @end
 
 @implementation DropView
@@ -52,18 +56,21 @@
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     if ([self hasUsableContent:[sender draggingPasteboard]]) {
         self.highlight = YES;
+        self.cachedDragResult = YES;
         [self setNeedsDisplay:YES];
         return NSDragOperationCopy;
     }
+    self.cachedDragResult = NO;
     return NSDragOperationNone;
 }
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
-    return [self hasUsableContent:[sender draggingPasteboard]] ? NSDragOperationCopy : NSDragOperationNone;
+    return self.cachedDragResult ? NSDragOperationCopy : NSDragOperationNone;
 }
-- (void)draggingExited:(id)sender { self.highlight = NO; [self setNeedsDisplay:YES]; }
+- (void)draggingExited:(id)sender { self.highlight = NO; self.cachedDragResult = NO; [self setNeedsDisplay:YES]; }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     self.highlight = NO;
+    self.cachedDragResult = NO;
     [self setNeedsDisplay:YES];
     NSArray<NSURL *> *urls = [self fileURLsFromPasteboard:[sender draggingPasteboard]];
     if (urls.count) {
@@ -75,6 +82,9 @@
     }
     return YES;
 }
+
+- (void)invalidateTextLayout { self.textLayoutValid = NO; }
+- (void)setFrameSize:(NSSize)newSize { [super setFrameSize:newSize]; [self invalidateTextLayout]; }
 
 - (void)drawRect:(NSRect)dirty {
     [super drawRect:dirty];
@@ -95,8 +105,13 @@
                         NSForegroundColorAttributeName:[NSColor labelColor]};
     NSDictionary *b2 = @{NSFontAttributeName:[NSFont systemFontOfSize:11],
                          NSForegroundColorAttributeName:[NSColor secondaryLabelColor]};
-    NSSize s1 = [t1 sizeWithAttributes:a];
-    NSSize s2 = [t2 sizeWithAttributes:b2];
+    if (!self.textLayoutValid) {
+        self.cachedS1 = [t1 sizeWithAttributes:a];
+        self.cachedS2 = [t2 sizeWithAttributes:b2];
+        self.textLayoutValid = YES;
+    }
+    NSSize s1 = self.cachedS1;
+    NSSize s2 = self.cachedS2;
     CGFloat gap = 8;
     CGFloat totalH = s1.height + gap + s2.height;
     CGFloat cx = NSMidX(self.bounds);
@@ -183,6 +198,7 @@
 
 @interface ReviewModeView : NSView
 @property (nonatomic, assign) BOOL highlight;
+@property (nonatomic, assign) BOOL cachedDragResult;
 @property (nonatomic, strong) DropOverlayView *dropOverlay;
 @property (nonatomic, copy) void (^onDrop)(NSArray<NSString *> *);
 @end
@@ -215,17 +231,20 @@
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     if ([self hasUsableContent:[sender draggingPasteboard]]) {
+        self.cachedDragResult = YES;
         self.dropOverlay.hidden = NO;
         return NSDragOperationCopy;
     }
+    self.cachedDragResult = NO;
     return NSDragOperationNone;
 }
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
-    return [self hasUsableContent:[sender draggingPasteboard]] ? NSDragOperationCopy : NSDragOperationNone;
+    return self.cachedDragResult ? NSDragOperationCopy : NSDragOperationNone;
 }
-- (void)draggingExited:(id)sender { self.dropOverlay.hidden = YES; }
+- (void)draggingExited:(id)sender { self.cachedDragResult = NO; self.dropOverlay.hidden = YES; }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    self.cachedDragResult = NO;
     self.dropOverlay.hidden = YES;
     NSArray<NSURL *> *urls = [self fileURLsFromPasteboard:[sender draggingPasteboard]];
     if (urls.count && self.onDrop) {
@@ -292,6 +311,9 @@
 
 // Data
 @property (nonatomic, strong) NSMutableArray<FileEntry *> *fileList;
+@property (nonatomic, strong) NSMutableSet<NSString *> *pathSet;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *pathIndex;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *nameIndex;
 @property (nonatomic, assign) BOOL dryRunDone;
 @property (nonatomic, copy) NSString *outputRoot;
 
@@ -380,6 +402,8 @@
     NSView *content = self.window.contentView;
 
     self.fileList = [NSMutableArray array];
+    self.pathSet = [NSMutableSet set];
+    self.pathIndex = [NSMutableDictionary dictionary];
     self.dryRunDone = NO;
 
     // --- Drop mode view ---
@@ -666,10 +690,19 @@
 // ---------------------------------------------------------------------------
 
 - (BOOL)alreadyHasFile:(NSString *)path {
-    for (FileEntry *e in self.fileList) {
-        if ([e.path isEqualToString:path]) return YES;
+    return [self.pathSet containsObject:path];
+}
+
+- (void)rebuildPathIndex {
+    NSMutableDictionary *pIdx = [NSMutableDictionary dictionaryWithCapacity:self.fileList.count];
+    NSMutableDictionary *nIdx = [NSMutableDictionary dictionaryWithCapacity:self.fileList.count];
+    for (NSUInteger i = 0; i < self.fileList.count; i++) {
+        FileEntry *e = self.fileList[i];
+        pIdx[e.path] = @(i);
+        if (!nIdx[e.name]) nIdx[e.name] = @(i);
     }
-    return NO;
+    self.pathIndex = pIdx;
+    self.nameIndex = nIdx;
 }
 
 - (void)addFiles:(NSArray *)files {
@@ -688,6 +721,8 @@
         return;
     }
 
+    if (!self.pathSet) self.pathSet = [NSMutableSet set];
+
     for (NSString *path in files) {
         BOOL isDir = NO;
         [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
@@ -695,9 +730,11 @@
             [self addFolderContents:path];
         } else if (![self alreadyHasFile:path]) {
             [self.fileList addObject:[FileEntry withPath:path]];
+            [self.pathSet addObject:path];
         }
     }
 
+    [self rebuildPathIndex];
     self.dryRunDone = NO;
     self.outputRoot = nil;
     [self.applyBtn setEnabled:NO];
@@ -707,26 +744,45 @@
 }
 
 - (void)addFolderContents:(NSString *)folderPath {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:folderPath];
-    NSString *fileName;
-    while ((fileName = [enumerator nextObject])) {
-        BOOL isDir = NO;
-        NSString *fullPath = [folderPath stringByAppendingPathComponent:fileName];
-        [fm fileExistsAtPath:fullPath isDirectory:&isDir];
-        if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"]) {
-            if (![self alreadyHasFile:fullPath]) {
-                [self.fileList addObject:[FileEntry withPath:fullPath]];
+    NSString *fp = folderPath;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:fp];
+        NSMutableArray *found = [NSMutableArray array];
+        NSString *fileName;
+        while ((fileName = [enumerator nextObject])) {
+            BOOL isDir = NO;
+            NSString *fullPath = [fp stringByAppendingPathComponent:fileName];
+            [fm fileExistsAtPath:fullPath isDirectory:&isDir];
+            if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"]) {
+                [found addObject:fullPath];
             }
         }
-    }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (NSString *path in found) {
+                if (![self alreadyHasFile:path]) {
+                    [self.fileList addObject:[FileEntry withPath:path]];
+                    [self.pathSet addObject:path];
+                }
+            }
+            [self rebuildPathIndex];
+            [self.tableView reloadData];
+            [self removeBtn].enabled = self.fileList.count > 0;
+            [self updateStatusForCount];
+            [self switchToReviewMode];
+        });
+    });
 }
 
 - (void)removeSelected:(id)sender {
     NSIndexSet *selected = [self.tableView selectedRowIndexes];
     if (!selected.count) return;
 
+    [selected enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+        [self.pathSet removeObject:self.fileList[idx].path];
+    }];
     [self.fileList removeObjectsAtIndexes:selected];
+    [self rebuildPathIndex];
     [self.tableView reloadData];
 
     self.dryRunDone = NO;
@@ -924,17 +980,14 @@
         // folders don't collide. Fall back to basename matching for older CLIs
         // that only emit the "file" field.
         NSString *filePath = dict[@"path"];
-        for (NSUInteger i = 0; i < self.fileList.count; i++) {
-            FileEntry *e = self.fileList[i];
-            BOOL matched = filePath ? [e.path isEqualToString:filePath]
-                                    : [e.name isEqualToString:fileName];
-            if (matched) {
-                e.status = status;
-                break;
-            }
+        NSNumber *rowNum = filePath ? self.pathIndex[filePath] : self.nameIndex[fileName];
+        if (rowNum) {
+            NSUInteger i = rowNum.unsignedIntegerValue;
+            self.fileList[i].status = status;
+            NSIndexSet *rows = [NSIndexSet indexSetWithIndex:i];
+            [self.tableView reloadDataForRowIndexes:rows
+                                      columnIndexes:[NSIndexSet indexSetWithIndex:0]];
         }
-        // Refresh the table to show the updated status.
-        [self.tableView reloadData];
     }
 
     // Update the progress label.
@@ -1205,6 +1258,8 @@
 
     // Reset to drop mode for next batch
     [self.fileList removeAllObjects];
+    [self.pathSet removeAllObjects];
+    [self.pathIndex removeAllObjects];
     self.dryRunDone = NO;
     self.outputRoot = nil;
     [self switchToDropMode:nil];

@@ -36,6 +36,8 @@ import struct
 import subprocess
 import threading
 
+import numpy as np
+
 # ---------------------------------------------------------------------------
 # Policy constants (hard-coded on purpose: this utility has exactly one job)
 # ---------------------------------------------------------------------------
@@ -430,13 +432,8 @@ def compare_metadata(original, result, tools):
     return (len(missing) == 0 and art_ok, missing)
 
 
-def _decode_floats(path, tools, rate=32000, max_duration=2):
-    """Decode audio to float PCM samples.
-
-    Only the first *max_duration* seconds are decoded to keep the re-encode
-    check fast. Two seconds captures the vast majority of any re-encoding
-    signature.
-    """
+def _decode_raw(path, tools, rate=32000, max_duration=2):
+    """Decode audio to raw float32 PCM bytes."""
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-loglevel", "error", "-i", path,
         "-t", str(max_duration),
@@ -446,8 +443,14 @@ def _decode_floats(path, tools, rate=32000, max_duration=2):
     proc = _run(tools, cmd)
     if proc.returncode != 0:
         raise ToolError("decode failed")
-    n = len(proc.stdout) // 4
-    return struct.unpack("<%df" % n, proc.stdout)
+    return proc.stdout
+
+
+def _decode_floats(path, tools, rate=32000, max_duration=2):
+    """Decode audio to float PCM samples (tuple of floats)."""
+    raw = _decode_raw(path, tools, rate=rate, max_duration=max_duration)
+    n = len(raw) // 4
+    return struct.unpack("<%df" % n, raw)
 
 
 def no_reencode_detected(original, result, expected_gain_db, tools):
@@ -457,20 +460,18 @@ def no_reencode_detected(original, result, expected_gain_db, tools):
     or None if the check could not be completed (e.g. I/O error).
     """
     try:
-        a = _decode_floats(original, tools)
-        b = _decode_floats(result, tools)
+        a_raw = _decode_raw(original, tools)
+        b_raw = _decode_raw(result, tools)
     except Exception:  # noqa: BLE001
         return None
-    n = min(len(a), len(b))
+    n = min(len(a_raw) // 4, len(b_raw) // 4)
     if n == 0:
         return True
     g = 10 ** (expected_gain_db / 20.0)
-    step = max(1, n // 200000)  # sample a subset for speed
-    max_diff = 0.0
-    for i in range(0, n, step):
-        d = abs(b[i] - a[i] * g)
-        if d > max_diff:
-            max_diff = d
+    step = max(1, n // 200000)
+    a_arr = np.frombuffer(a_raw[:n * 4], dtype=np.float32)[::step]
+    b_arr = np.frombuffer(b_raw[:n * 4], dtype=np.float32)[::step]
+    max_diff = float(np.max(np.abs(b_arr - a_arr * g)))
     return max_diff < REENCODE_ABS_TOL
 
 
