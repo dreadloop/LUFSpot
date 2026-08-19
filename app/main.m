@@ -285,6 +285,7 @@
 @property (nonatomic, strong) NSButton *addMoreBtn;
 @property (nonatomic, strong) NSButton *dryRunBtn;
 @property (nonatomic, strong) NSButton *applyBtn;
+@property (nonatomic, strong) NSButton *cancelBtn;
 @property (nonatomic, strong) NSProgressIndicator *spinner;
 @property (nonatomic, strong) NSTextField *statusLabel;
 
@@ -300,6 +301,7 @@
 @property (nonatomic, copy) NSString *applySummary;
 @property (nonatomic, copy) NSString *applyOutputPath;
 @property (nonatomic, copy) NSString *applyReportPath;
+@property (nonatomic, assign) NSInteger dryRunAnalyzedOffset;
 @end
 
 @implementation AppDelegate
@@ -381,28 +383,53 @@
 
     // --- Drop mode view ---
     self.dropModeView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 580, 440)];
-    self.dropModeView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.dropModeView.translatesAutoresizingMaskIntoConstraints = NO;
 
     DropView *dv = [[DropView alloc] initWithFrame:NSMakeRect(20, 80, 540, 320)];
-    dv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    dv.translatesAutoresizingMaskIntoConstraints = NO;
     [self.dropModeView addSubview:dv];
 
     NSButton *filesBtn = [NSButton buttonWithTitle:@"Open Files\u2026"
                                             target:self
                                             action:@selector(openFiles:)];
     NSButton *folderBtn = [NSButton buttonWithTitle:@"Open Folder\u2026"
-                                             target:self
-                                             action:@selector(openFolder:)];
-    [filesBtn setFrame:NSMakeRect(110, 34, 160, 32)];
-    [folderBtn setFrame:NSMakeRect(310, 34, 160, 32)];
+                                              target:self
+                                              action:@selector(openFolder:)];
+    filesBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    folderBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [self.dropModeView addSubview:filesBtn];
     [self.dropModeView addSubview:folderBtn];
 
     [content addSubview:self.dropModeView];
 
+    // Drop mode layout: dashed zone fills, buttons pinned to the bottom, centered.
+    [self.dropModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[dv]-20-|"
+                                                options:0 metrics:nil
+                                                  views:@{@"dv": dv}]];
+    [self.dropModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[dv]-16-[filesBtn]-12-|"
+                                                options:0 metrics:nil
+                                                  views:@{@"dv": dv, @"filesBtn": filesBtn}]];
+    [self.dropModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:folderBtn attribute:NSLayoutAttributeBottom
+                                     relatedBy:NSLayoutRelationEqual toItem:filesBtn
+                                     attribute:NSLayoutAttributeBottom
+                                    multiplier:1.0 constant:0]];
+    [self.dropModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:filesBtn attribute:NSLayoutAttributeCenterX
+                                     relatedBy:NSLayoutRelationEqual toItem:self.dropModeView
+                                     attribute:NSLayoutAttributeCenterX
+                                    multiplier:1.0 constant:0]];
+    [self.dropModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:folderBtn attribute:NSLayoutAttributeLeading
+                                     relatedBy:NSLayoutRelationEqual toItem:filesBtn
+                                     attribute:NSLayoutAttributeTrailing
+                                    multiplier:1.0 constant:10]];
+
     // --- Review mode view (initially hidden) ---
     self.reviewModeView = [[ReviewModeView alloc] initWithFrame:NSMakeRect(0, 0, 580, 440)];
-    self.reviewModeView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.reviewModeView.translatesAutoresizingMaskIntoConstraints = NO;
     self.reviewModeView.hidden = YES;
 
     // Table with scroll
@@ -410,8 +437,8 @@
     self.scrollView.hasVerticalScroller = YES;
     self.scrollView.hasHorizontalScroller = NO;
     self.scrollView.autohidesScrollers = YES;
-    self.scrollView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.scrollView.borderType = NSBezelBorder;
+    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
 
     self.tableView = [[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 536, 340)];
     self.tableView.allowsMultipleSelection = YES;
@@ -419,11 +446,13 @@
     self.tableView.rowHeight = 22;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
+    self.tableView.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
 
     NSTableColumn *colName = [[NSTableColumn alloc] initWithIdentifier:@"name"];
     colName.title = @"File";
     colName.width = 200;
     colName.minWidth = 120;
+    colName.resizingMask = NSTableColumnAutoresizingMask | NSTableColumnUserResizingMask;
     [self.tableView addTableColumn:colName];
 
     NSTableColumn *colLufs = [[NSTableColumn alloc] initWithIdentifier:@"lufs"];
@@ -456,8 +485,7 @@
     // Subtle overlay shown over the file list when a drag is in progress.
     self.reviewModeView.dropOverlay =
         [[DropOverlayView alloc] initWithFrame:NSMakeRect(20, 74, 540, 340)];
-    self.reviewModeView.dropOverlay.autoresizingMask =
-        NSViewWidthSizable | NSViewHeightSizable;
+    self.reviewModeView.dropOverlay.translatesAutoresizingMaskIntoConstraints = NO;
     [self.reviewModeView addSubview:self.reviewModeView.dropOverlay];
 
     __weak typeof(self) weakSelf = self;
@@ -469,20 +497,20 @@
     self.removeBtn = [NSButton buttonWithTitle:@"Remove"
                                         target:self
                                         action:@selector(removeSelected:)];
-    [self.removeBtn setFrame:NSMakeRect(20, 30, 90, 28)];
+    self.removeBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [self.removeBtn setEnabled:NO];
     [self.reviewModeView addSubview:self.removeBtn];
 
     self.addMoreBtn = [NSButton buttonWithTitle:@"Add More\u2026"
                                          target:self
                                          action:@selector(addMoreFiles:)];
-    [self.addMoreBtn setFrame:NSMakeRect(120, 30, 100, 28)];
+    self.addMoreBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [self.reviewModeView addSubview:self.addMoreBtn];
 
     self.dryRunBtn = [NSButton buttonWithTitle:@"Dry Run"
                                         target:self
                                         action:@selector(performDryRun:)];
-    [self.dryRunBtn setFrame:NSMakeRect(340, 30, 90, 28)];
+    self.dryRunBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [self.dryRunBtn setKeyEquivalent:@"r"];
     [self.dryRunBtn setKeyEquivalentModifierMask:NSEventModifierFlagCommand];
     [self.reviewModeView addSubview:self.dryRunBtn];
@@ -490,16 +518,26 @@
     self.applyBtn = [NSButton buttonWithTitle:@"Apply"
                                        target:self
                                        action:@selector(performApply:)];
-    [self.applyBtn setFrame:NSMakeRect(440, 30, 90, 28)];
+    self.applyBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [self.applyBtn setKeyEquivalent:@"\r"];
     [self.applyBtn setEnabled:NO];
     [self.reviewModeView addSubview:self.applyBtn];
 
+    // Cancel button (visible only while a dry-run / apply is running, in the
+    // same spot as Apply so the interface doesn't jump around).
+    self.cancelBtn = [NSButton buttonWithTitle:@"Cancel"
+                                         target:self
+                                         action:@selector(cancelTask:)];
+    self.cancelBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.cancelBtn setHidden:YES];
+    [self.reviewModeView addSubview:self.cancelBtn];
+
     // Status label
     self.statusLabel = [NSTextField labelWithString:@""];
-    [self.statusLabel setFrame:NSMakeRect(20, 6, 400, 20)];
+    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.statusLabel setFont:[NSFont systemFontOfSize:11]];
     [self.statusLabel setTextColor:[NSColor secondaryLabelColor]];
+    [self.statusLabel setLineBreakMode:NSLineBreakByTruncatingTail];
     [self.reviewModeView addSubview:self.statusLabel];
 
     // Spinner
@@ -507,14 +545,102 @@
     self.spinner.style = NSProgressIndicatorStyleSpinning;
     self.spinner.controlSize = NSControlSizeSmall;
     self.spinner.displayedWhenStopped = NO;
+    self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
     [self.reviewModeView addSubview:self.spinner];
 
     [content addSubview:self.reviewModeView];
+
+    [self applyLayoutConstraints:content];
 
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }
+
+- (void)applyLayoutConstraints:(NSView *)content {
+    for (NSView *v in @[self.dropModeView, self.reviewModeView]) {
+        [content addConstraints:
+            [NSLayoutConstraint constraintsWithVisualFormat:@"H:|[v]|"
+                                                    options:0 metrics:nil
+                                                      views:@{@"v": v}]];
+        [content addConstraints:
+            [NSLayoutConstraint constraintsWithVisualFormat:@"V:|[v]|"
+                                                    options:0 metrics:nil
+                                                      views:@{@"v": v}]];
+    }
+
+    NSDictionary *rv = @{
+        @"scroll": self.scrollView,
+        @"overlay": self.reviewModeView.dropOverlay,
+        @"remove": self.removeBtn,
+        @"add": self.addMoreBtn,
+        @"dry": self.dryRunBtn,
+        @"apply": self.applyBtn,
+        @"status": self.statusLabel,
+        @"spin": self.spinner,
+    };
+
+    [self.reviewModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[scroll]-20-|"
+                                                options:0 metrics:nil views:rv]];
+    [self.reviewModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[scroll]-12-[remove(28)]-8-[status]-10-|"
+                                                options:0 metrics:nil views:rv]];
+
+    [self.reviewModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[overlay]-20-|"
+                                                options:0 metrics:nil views:rv]];
+    [self.reviewModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[overlay]-12-[remove(28)]"
+                                                options:0 metrics:nil views:rv]];
+
+    [self.reviewModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[remove]-[add]-[dry]-[apply]-20-|"
+                                                options:0 metrics:nil views:rv]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.addMoreBtn attribute:NSLayoutAttributeTop
+                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
+                                     attribute:NSLayoutAttributeTop
+                                    multiplier:1.0 constant:0]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.dryRunBtn attribute:NSLayoutAttributeTop
+                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
+                                     attribute:NSLayoutAttributeTop
+                                    multiplier:1.0 constant:0]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.applyBtn attribute:NSLayoutAttributeTop
+                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
+                                     attribute:NSLayoutAttributeTop
+                                    multiplier:1.0 constant:0]];
+
+    // Cancel button overlays Apply while a task is running.
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.cancelBtn attribute:NSLayoutAttributeTop
+                                     relatedBy:NSLayoutRelationEqual toItem:self.applyBtn
+                                     attribute:NSLayoutAttributeTop
+                                    multiplier:1.0 constant:0]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.cancelBtn attribute:NSLayoutAttributeLeading
+                                     relatedBy:NSLayoutRelationEqual toItem:self.applyBtn
+                                     attribute:NSLayoutAttributeLeading
+                                    multiplier:1.0 constant:0]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.cancelBtn attribute:NSLayoutAttributeTrailing
+                                     relatedBy:NSLayoutRelationEqual toItem:self.applyBtn
+                                     attribute:NSLayoutAttributeTrailing
+                                    multiplier:1.0 constant:0]];
+
+    [self.reviewModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[status]->=4-[spin]-20-|"
+                                                options:0 metrics:nil views:rv]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.spinner attribute:NSLayoutAttributeCenterY
+                                     relatedBy:NSLayoutRelationEqual toItem:self.statusLabel
+                                     attribute:NSLayoutAttributeCenterY
+                                    multiplier:1.0 constant:0]];
+}
+
+
 
 // ---------------------------------------------------------------------------
 #pragma mark - Mode switching
@@ -644,15 +770,24 @@
     if (busy) {
         [self.spinner startAnimation:nil];
         [self.dryRunBtn setEnabled:NO];
-        [self.applyBtn setEnabled:NO];
+        [self.applyBtn setHidden:YES];
         [self.removeBtn setEnabled:NO];
         [self.addMoreBtn setEnabled:NO];
+        [self.cancelBtn setHidden:NO];
     } else {
         [self.spinner stopAnimation:nil];
+        [self.cancelBtn setHidden:YES];
+        [self.applyBtn setHidden:NO];
         [self.removeBtn setEnabled:YES];
         [self.addMoreBtn setEnabled:YES];
         [self.dryRunBtn setEnabled:YES];
         [self.applyBtn setEnabled:self.dryRunDone];
+    }
+}
+
+- (void)cancelTask:(id)sender {
+    if (self.activeTask && [self.activeTask isRunning]) {
+        [self.activeTask terminate];
     }
 }
 
@@ -762,6 +897,13 @@
 
     if (!current || !total) return;
 
+    // During a partial dry-run (only unanalyzed files are sent to the CLI),
+    // shift the CLI's current/total by the number already analyzed so the
+    // label reflects the full list rather than just the subset.
+    NSInteger offset = self.activeTaskIsDryRun ? self.dryRunAnalyzedOffset : 0;
+    unsigned long shownCurrent = current.unsignedIntegerValue + offset;
+    unsigned long shownTotal = total.unsignedIntegerValue + offset;
+
     if (self.activeTaskIsDryRun) {
         // Match the progress event to a FileEntry. Prefer the full path (sent by
         // newer CLIs) so that files sharing a basename but living in different
@@ -774,8 +916,6 @@
                                     : [e.name isEqualToString:fileName];
             if (matched) {
                 e.status = status;
-                // The row data (lufs, tp, gain) isn't available in the progress line;
-                // it will be filled in by the result line. For now just show status.
                 break;
             }
         }
@@ -784,8 +924,8 @@
     }
 
     // Update the progress label.
-    self.statusLabel.stringValue = [NSString stringWithFormat:@"Processing %@ / %@ \u2014 %@",
-                                    current, total, fileName];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Processing %lu / %lu \u2014 %@",
+                                    shownCurrent, shownTotal, fileName];
 }
 
 - (void)taskDidTerminate:(NSTask *)t stderrData:(NSData *)errData {
@@ -815,7 +955,9 @@
                       self.applyOutputPath ?: @"",
                       self.applyReportPath ?: @""];
         }
-        if (!outStr.length) {
+        BOOL cancelled = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal
+                          && t.terminationStatus == SIGTERM);
+        if (!outStr.length && !cancelled) {
             outStr = [[NSString alloc] initWithData:self.taskOutputBuffer
                                            encoding:NSUTF8StringEncoding];
             if (!outStr.length && errData) {
@@ -824,13 +966,32 @@
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             [self setBusy:NO];
-            [self showResult:outStr ? outStr : @"(no output)"];
+            if (cancelled) {
+                [self cancelCompleted];
+            } else {
+                [self showResult:outStr ? outStr : @"(no output)"];
+            }
+        });
+    } else {
+        // Dry run: normally the result handler clears busy, but a cancelled
+        // (terminated) dry run never emits a result, so reset state here.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self setBusy:NO];
+            [self updateStatusForCount];
         });
     }
     self.taskOutputBuffer = nil;
     self.applySummary = nil;
     self.applyOutputPath = nil;
     self.applyReportPath = nil;
+}
+
+- (void)cancelCompleted {
+    // The user aborted a running apply. Keep the file list intact so they can
+    // review what was (not) done, rather than resetting to drop mode.
+    self.statusLabel.stringValue = @"Cancelled \u2014 apply interrupted";
+    self.dryRunDone = NO;
+    [self.applyBtn setEnabled:NO];
 }
 
 // ---------------------------------------------------------------------------
@@ -851,6 +1012,34 @@
     if ([ident isEqualToString:@"gain"]) return e.gain;
     if ([ident isEqualToString:@"status"]) return e.status;
     return @"";
+}
+
+- (void)tableView:(NSTableView *)tableView
+  willDisplayCell:(id)cell
+   forTableColumn:(NSTableColumn *)tableColumn
+              row:(NSInteger)row {
+    if (![tableColumn.identifier isEqualToString:@"status"]) return;
+    if (row < 0 || row >= (NSInteger)self.fileList.count) return;
+
+    NSTextFieldCell *c = (NSTextFieldCell *)cell;
+    NSString *status = self.fileList[row].status;
+
+    NSColor *color = [NSColor labelColor];
+    if ([status isEqualToString:@"FAILED"] ||
+        [status isEqualToString:@"ANALYSIS_FAILED"] ||
+        [status isEqualToString:@"PROCESSING_FAILED"] ||
+        [status isEqualToString:@"VERIFICATION_FAILED"]) {
+        color = [NSColor systemRedColor];
+    } else if ([status isEqualToString:@"LIMITED_INC"] ||
+               [status isEqualToString:@"LIMITED_DONE"]) {
+        color = [NSColor systemYellowColor];
+    } else if ([status isEqualToString:@"NORMAL"]) {
+        color = [NSColor systemGreenColor];
+    } else if ([status isEqualToString:@"READY"]) {
+        color = [NSColor systemBlueColor];
+    }
+    [c setTextColor:color];
+    [c setFont:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium]];
 }
 
 // ---------------------------------------------------------------------------
@@ -921,6 +1110,7 @@
     }
 
     [self setBusy:YES];
+    self.dryRunAnalyzedOffset = self.fileList.count - args.count;
     if (args.count == self.fileList.count)
         self.statusLabel.stringValue = @"Analyzing files\u2026";
     else
@@ -986,16 +1176,16 @@
     alert.informativeText = outStr;
     alert.alertStyle = NSAlertStyleInformational;
 
-    NSInteger openAction = -1;
-    if (outPath) { [alert addButtonWithTitle:@"Open Output Folder"]; openAction = 1000; }
-    else if (repPath) { [alert addButtonWithTitle:@"Open Report"]; openAction = 1001; }
+    NSButton *openFolderBtn = nil, *openReportBtn = nil;
+    if (outPath.length) openFolderBtn = [alert addButtonWithTitle:@"Open Output Folder"];
+    if (repPath.length) openReportBtn = [alert addButtonWithTitle:@"Open Report"];
     [alert addButtonWithTitle:@"OK"];
 
     NSModalResponse resp = [alert runModal];
-    if (resp == NSAlertFirstButtonReturn) {
-        NSString *target = (openAction == 1000) ? outPath : repPath;
-        if (target)
-            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:target]];
+    if (openReportBtn && resp == NSAlertFirstButtonReturn + 1) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:repPath]];
+    } else if (openFolderBtn && resp == NSAlertFirstButtonReturn) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
     }
 
     // Reset to drop mode for next batch
