@@ -34,14 +34,19 @@ def _decode_drop_args(args):
     return out
 
 
+def _escape_applescript(s):
+    """Escape a string for embedding in an AppleScript quoted string."""
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+
+
 def _notify(title, message, alert_if_problem=False):
     """Show a completion notification, best-effort and platform-aware.
 
     macOS: osascript notification (+ alert dialog on problems).
     Linux: notify-send. Other platforms: no-op. Never raises.
     """
-    safe_msg = message.replace('"', "'")
-    safe_title = title.replace('"', "'")
+    safe_msg = _escape_applescript(message)
+    safe_title = _escape_applescript(title)
     try:
         if sys.platform == "darwin":
             subprocess.run(

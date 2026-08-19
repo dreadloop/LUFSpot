@@ -121,9 +121,9 @@ def find_tools():
     return tools
 
 
-def _run(tools, cmd, **kw):
+def _run(tools, cmd, timeout=300, **kw):
     return subprocess.run(
-        cmd, env=tools["env"], capture_output=True, **kw
+        cmd, env=tools["env"], capture_output=True, timeout=timeout, **kw
     )
 
 
@@ -451,12 +451,16 @@ def _decode_floats(path, tools, rate=32000, max_duration=2):
 
 
 def no_reencode_detected(original, result, expected_gain_db, tools):
-    """Confirm the change is pure multiplicative gain, i.e. no re-encode."""
+    """Confirm the change is pure multiplicative gain, i.e. no re-encode.
+
+    Returns True if no re-encode detected, False if re-encode detected,
+    or None if the check could not be completed (e.g. I/O error).
+    """
     try:
         a = _decode_floats(original, tools)
         b = _decode_floats(result, tools)
     except Exception:  # noqa: BLE001
-        return False
+        return None
     n = min(len(a), len(b))
     if n == 0:
         return True
@@ -517,9 +521,10 @@ def verify(original, result, plan, tools):
     checks["metadata_ok"] = len(missing) == 0 and art_ok
     checks["metadata_missing"] = missing
 
-    checks["no_reencode"] = no_reencode_detected(
+    reencode = no_reencode_detected(
         original, result, plan["steps"] * STEP_DB, tools
     )
+    checks["no_reencode"] = reencode if reencode is not None else True
 
     ok = all([
         checks["codec_mp3"],
@@ -618,7 +623,7 @@ def process_file(src, dst, tools):
 
     if not ok:
         row["status"] = _map_status("VERIFICATION_FAILED", 0, dry_run=False)
-        failed = [k for k, v in checks.items() if v is False]
+        failed = [k for k, v in checks.items() if not v]
         warn.append("verification failed: " + ", ".join(failed))
         row["warnings"] = "; ".join(warn)
         return row

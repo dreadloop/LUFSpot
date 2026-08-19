@@ -11,6 +11,7 @@
 //  No Electron, no web view, no extra framework beyond AppKit.
 //
 #import <Cocoa/Cocoa.h>
+#import <signal.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 @class AppDelegate;
@@ -292,7 +293,7 @@
 // Data
 @property (nonatomic, strong) NSMutableArray<FileEntry *> *fileList;
 @property (nonatomic, assign) BOOL dryRunDone;
-@property (nonatomic, assign) NSString *outputRoot;
+@property (nonatomic, copy) NSString *outputRoot;
 
 // Streaming task support
 @property (nonatomic, strong) NSTask *activeTask;
@@ -829,7 +830,20 @@
         });
     };
 
-    [task launchAndReturnError:nil];
+    NSError *launchError = nil;
+    if (![task launchAndReturnError:&launchError]) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                        name:NSFileHandleReadCompletionNotification
+                                                      object:fh];
+        self.activeTask = nil;
+        self.taskOutputBuffer = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf setBusy:NO];
+            [weakSelf alertWithTitle:@"LUFSpot — error"
+                             message:launchError.localizedDescription ?: @"Failed to launch backend"];
+        });
+        return;
+    }
     [fh readInBackgroundAndNotify];
 }
 
@@ -929,9 +943,10 @@
 }
 
 - (void)taskDidTerminate:(NSTask *)t stderrData:(NSData *)errData {
+    NSFileHandle *fh = [t.standardOutput fileHandleForReading];
     [[NSNotificationCenter defaultCenter] removeObserver:self
                                                     name:NSFileHandleReadCompletionNotification
-                                                  object:nil];
+                                                  object:fh];
     self.activeTask = nil;
 
     // Final synchronous read of any remaining stdout data. The async
