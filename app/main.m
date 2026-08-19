@@ -540,12 +540,14 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.scrollView.hasHorizontalScroller = NO;
     self.scrollView.autohidesScrollers = YES;
     self.scrollView.borderType = NSBezelBorder;
+    self.scrollView.focusRingType = NSFocusRingTypeNone;
     self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
 
     self.tableView = [[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 536, 340)];
     self.tableView.allowsMultipleSelection = YES;
     self.tableView.usesAlternatingRowBackgroundColors = YES;
     self.tableView.rowHeight = ceil([NSFont systemFontOfSize:12].capHeight) + 10;
+    self.tableView.focusRingType = NSFocusRingTypeNone;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
