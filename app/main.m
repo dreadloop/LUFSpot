@@ -706,8 +706,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[scroll]-20-|"
                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[scroll]-12-[remove(28)]-8-[status]-4-[progress(==spinner)]-6-|"
-                                                options:0 metrics:nil views:rv]];
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[scroll]-12-[remove(28)]-8-[status]-4-[progress(==spin)]-6-|"
+                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[progress]-20-|"
                                                 options:0 metrics:nil views:rv]];
