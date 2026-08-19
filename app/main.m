@@ -244,6 +244,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     // Streaming task support
     @property (nonatomic, strong) NSTask *activeTask;
     @property (nonatomic, strong) NSMutableData *taskOutputBuffer;
+    @property (nonatomic, strong) NSMutableData *taskErrorBuffer;
     @property (nonatomic, assign) BOOL activeTaskIsDryRun;
     @property (nonatomic, copy) NSString *applySummary;
     @property (nonatomic, copy) NSString *applyOutputPath;
@@ -366,38 +367,6 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [fileMenu addItemWithTitle:@"Close Window"
                          action:@selector(performClose:)
                   keyEquivalent:@"w"];
-
-    // --- Edit menu ---
-    NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
-    [mainMenu addItem:editMenuItem];
-    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
-    [editMenuItem setSubmenu:editMenu];
-    [editMenu addItemWithTitle:@"Undo"
-                         action:@selector(undo:)
-                  keyEquivalent:@"z"];
-    [editMenu addItemWithTitle:@"Redo"
-                         action:@selector(redo:)
-                  keyEquivalent:@"Z"];
-    [editMenu addItem:[NSMenuItem separatorItem]];
-    [editMenu addItemWithTitle:@"Cut"
-                         action:@selector(cut:)
-                  keyEquivalent:@"x"];
-    [editMenu addItemWithTitle:@"Copy"
-                         action:@selector(copy:)
-                  keyEquivalent:@"c"];
-    [editMenu addItemWithTitle:@"Paste"
-                         action:@selector(paste:)
-                  keyEquivalent:@"v"];
-    [editMenu addItemWithTitle:@"Select All"
-                         action:@selector(selectAll:)
-                  keyEquivalent:@"a"];
-    [editMenu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *removeItem = [[NSMenuItem alloc]
-        initWithTitle:@"Remove Selected"
-               action:@selector(removeSelected:)
-        keyEquivalent:@"\uF728"];
-    removeItem.keyEquivalentModifierMask = 0;
-    [editMenu addItem:removeItem];
 
     // --- Window menu ---
     NSMenuItem *windowMenuItem = [[NSMenuItem alloc] init];
@@ -995,6 +964,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [fullArgs addObjectsFromArray:args];
 
     self.taskOutputBuffer = [NSMutableData data];
+    self.taskErrorBuffer = [NSMutableData data];
     self.activeTaskIsDryRun = isDryRun;
 
     NSTask *task = [[NSTask alloc] init];
@@ -1003,38 +973,48 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     task.standardOutput = [NSPipe pipe];
     task.standardError = [NSPipe pipe];
 
-    NSFileHandle *fh = [task.standardOutput fileHandleForReading];
+    NSFileHandle *stdoutHandle = [task.standardOutput fileHandleForReading];
+    NSFileHandle *stderrHandle = [task.standardError fileHandleForReading];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(taskReadAvailableData:)
                                                  name:NSFileHandleReadCompletionNotification
-                                               object:fh];
+                                               object:stdoutHandle];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(taskReadErrorData:)
+                                                 name:NSFileHandleReadCompletionNotification
+                                               object:stderrHandle];
 
     self.activeTask = task;
 
     __weak typeof(self) weakSelf = self;
     task.terminationHandler = ^(NSTask *t) {
-        NSData *errData = [[t.standardError fileHandleForReading] readDataToEndOfFile];
-        [fh readInBackgroundAndNotify];
+        [stdoutHandle readInBackgroundAndNotify];
+        [stderrHandle readInBackgroundAndNotify];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf taskDidTerminate:t stderrData:errData];
+            [weakSelf taskDidTerminate:t];
         });
     };
 
     NSError *launchError = nil;
     if (![task launchAndReturnError:&launchError]) {
         [[NSNotificationCenter defaultCenter] removeObserver:self
-                                                        name:NSFileHandleReadCompletionNotification
-                                                      object:fh];
+                                                    name:NSFileHandleReadCompletionNotification
+                                                  object:stdoutHandle];
+        [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:NSFileHandleReadCompletionNotification
+                                                  object:stderrHandle];
         self.activeTask = nil;
         self.taskOutputBuffer = nil;
+        self.taskErrorBuffer = nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf setBusy:NO];
-            [weakSelf alertWithTitle:@"LUFSpot — error"
+            [weakSelf alertWithTitle:@"LUFSpot \u2014 error"
                              message:launchError.localizedDescription ?: @"Failed to launch backend"];
         });
         return;
     }
-    [fh readInBackgroundAndNotify];
+    [stdoutHandle readInBackgroundAndNotify];
+    [stderrHandle readInBackgroundAndNotify];
 }
 
 - (void)taskReadAvailableData:(NSNotification *)notification {
@@ -1047,21 +1027,30 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [notification.object readInBackgroundAndNotify];
 }
 
-- (void)processBufferedOutput {
+- (void)taskReadErrorData:(NSNotification *)notification {
+    NSData *data = notification.userInfo[NSFileHandleNotificationDataItem];
+    if (data.length == 0) return; // EOF, handled by terminationHandler
+    [self.taskErrorBuffer appendData:data];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self processBufferedErrorOutput];
+    });
+    [notification.object readInBackgroundAndNotify];
+}
+
+- (void)processBufferedErrorOutput {
     // Scan only newly appended bytes for complete lines, avoiding an O(n^2)
     // full-buffer re-decode on every read notification.
     while (YES) {
-        // Find the first newline in the buffer — marks one complete JSON line.
-        NSRange nl = [self.taskOutputBuffer rangeOfData:
+        NSRange nl = [self.taskErrorBuffer rangeOfData:
                       [@"\n" dataUsingEncoding:NSUTF8StringEncoding]
                                               options:0
-                                                range:NSMakeRange(0, self.taskOutputBuffer.length)];
+                                                range:NSMakeRange(0, self.taskErrorBuffer.length)];
         if (nl.location == NSNotFound) break;
 
-        NSData *lineData = [self.taskOutputBuffer subdataWithRange:
+        NSData *lineData = [self.taskErrorBuffer subdataWithRange:
                             NSMakeRange(0, nl.location)];
         // Shift buffer: discard the consumed line + newline.
-        [self.taskOutputBuffer replaceBytesInRange:NSMakeRange(0, nl.location + 1)
+        [self.taskErrorBuffer replaceBytesInRange:NSMakeRange(0, nl.location + 1)
                                          withBytes:NULL length:0];
 
         NSString *line = [[NSString alloc] initWithData:lineData
@@ -1078,7 +1067,41 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             [self handleProgressLine:obj];
         } else if ([type isEqualToString:@"file_done"]) {
             [self handleFileDone:obj];
-        } else if ([type isEqualToString:@"result"]) {
+        } else if ([type isEqualToString:@"error"]) {
+            // Error from CLI (e.g., dry-run failure) - log for debugging
+            NSLog(@"LUFSpot CLI error: %@", obj[@"error"]);
+        }
+    }
+}
+
+- (void)processBufferedOutput {
+    // Scan only newly appended bytes for complete lines, avoiding an O(n^2)
+    // full-buffer re-decode on every read notification.
+    // This now only handles "result" and "error" from stdout.
+    // "progress" and "file_done" are handled from stderr via processBufferedErrorOutput.
+    while (YES) {
+        NSRange nl = [self.taskOutputBuffer rangeOfData:
+                      [@"\n" dataUsingEncoding:NSUTF8StringEncoding]
+                                              options:0
+                                                range:NSMakeRange(0, self.taskOutputBuffer.length)];
+        if (nl.location == NSNotFound) break;
+
+        NSData *lineData = [self.taskOutputBuffer subdataWithRange:
+                            NSMakeRange(0, nl.location)];
+        [self.taskOutputBuffer replaceBytesInRange:NSMakeRange(0, nl.location + 1)
+                                         withBytes:NULL length:0];
+
+        NSString *line = [[NSString alloc] initWithData:lineData
+                                               encoding:NSUTF8StringEncoding];
+        if (line.length == 0) continue;
+        NSData *lineUtf8 = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (!lineUtf8) continue;
+        NSError *err = nil;
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineUtf8 options:0 error:&err];
+        if (err || ![obj isKindOfClass:[NSDictionary class]]) continue;
+
+        NSString *type = obj[@"type"];
+        if ([type isEqualToString:@"result"]) {
             if (self.activeTaskIsDryRun) {
                 [self handleDryRunResultFromDict:obj];
             } else {
@@ -1086,6 +1109,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                 self.applyOutputPath = obj[@"output_path"];
                 self.applyReportPath = obj[@"report_path"];
             }
+        } else if ([type isEqualToString:@"error"]) {
+            // Error from CLI (e.g., apply failure) - log for debugging
+            NSLog(@"LUFSpot CLI error: %@", obj[@"error"]);
         }
     }
 }
@@ -1172,25 +1198,36 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     }
 }
 
-- (void)taskDidTerminate:(NSTask *)t stderrData:(NSData *)errData {
+- (void)taskDidTerminate:(NSTask *)t {
     __weak typeof(self) weakSelf = self;
-    NSFileHandle *fh = [t.standardOutput fileHandleForReading];
+    NSFileHandle *stdoutHandle = [t.standardOutput fileHandleForReading];
+    NSFileHandle *stderrHandle = [t.standardError fileHandleForReading];
     [[NSNotificationCenter defaultCenter] removeObserver:self
-                                                    name:NSFileHandleReadCompletionNotification
-                                                  object:fh];
+                                                name:NSFileHandleReadCompletionNotification
+                                              object:stdoutHandle];
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                name:NSFileHandleReadCompletionNotification
+                                              object:stderrHandle];
     self.activeTask = nil;
 
-    // Final synchronous read of any remaining stdout data. The async
-    // readInBackgroundAndNotify in the terminationHandler may not deliver
+    // Final synchronous read of any remaining stdout/stderr data.
+    // The async readInBackgroundAndNotify in the terminationHandler may not deliver
     // its notification when called from a thread without a run loop.
     if (self.taskOutputBuffer) {
-        NSData *remaining = [[t.standardOutput fileHandleForReading] readDataToEndOfFile];
+        NSData *remaining = [stdoutHandle readDataToEndOfFile];
         if (remaining.length > 0) {
             [self.taskOutputBuffer appendData:remaining];
         }
     }
+    if (self.taskErrorBuffer) {
+        NSData *remaining = [stderrHandle readDataToEndOfFile];
+        if (remaining.length > 0) {
+            [self.taskErrorBuffer appendData:remaining];
+        }
+    }
 
     [self processBufferedOutput];
+    [self processBufferedErrorOutput];
 
     if (!self.activeTaskIsDryRun) {
         // Build the completion message from the captured result line.
@@ -1207,8 +1244,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         if (!outStr.length && !cancelled) {
             outStr = [[NSString alloc] initWithData:self.taskOutputBuffer
                                            encoding:NSUTF8StringEncoding];
-            if (!outStr.length && errData) {
-                outStr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
+            if (!outStr.length && self.taskErrorBuffer && self.taskErrorBuffer.length) {
+                outStr = [[NSString alloc] initWithData:self.taskErrorBuffer encoding:NSUTF8StringEncoding];
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1228,6 +1265,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         });
     }
     self.taskOutputBuffer = nil;
+    self.taskErrorBuffer = nil;
     self.applySummary = nil;
     self.applyOutputPath = nil;
     self.applyReportPath = nil;

@@ -23,6 +23,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lufspot_core as C  # noqa: E402
 
 APP_NAME = "LUFSpot"
+VERSION = "1.0"
+
+
+def _print_usage(file=sys.stdout):
+    print(f"""Usage: {APP_NAME.lower()}_cli.py [OPTIONS] <paths...>
+
+Options:
+  --dry-run          Preview changes without modifying files
+  --progress         Stream progress as JSON lines (to stderr)
+  --no-notify        Suppress macOS/Linux notifications
+  --cache-json PATH  Path to analysis cache JSON (apply only)
+  --output-dir PATH  Output directory for normalized files
+  -h, --help         Show this help message and exit
+  --version          Show version and exit""", file=file)
 
 
 def _decode_drop_args(args):
@@ -88,6 +102,8 @@ def main(argv):
     progress = False
     cache_json = None
     output_dir = None
+    show_help = False
+    show_version = False
     paths = []
     i = 0
     while i < len(args):
@@ -104,18 +120,25 @@ def main(argv):
         elif a == "--output-dir" and i + 1 < len(args):
             output_dir = args[i + 1]
             i += 1
+        elif a in ("-h", "--help"):
+            show_help = True
+        elif a == "--version":
+            show_version = True
         else:
             paths.append(a)
         i += 1
+
+    if show_help:
+        _print_usage(sys.stdout)
+        return 0
+    if show_version:
+        print(f"{APP_NAME} {VERSION}")
+        return 0
+
     args = paths
     if not args:
-        _notify(
-            APP_NAME,
-            f"Drop MP3 files or folders onto the {APP_NAME} icon to normalize "
-            "them for Spotify Local Files.",
-            alert_if_problem=True,
-        )
-        return 0
+        _print_usage(sys.stderr)
+        return 1
 
     try:
         tools = C.find_tools()
@@ -139,7 +162,7 @@ def main(argv):
             "file": os.path.basename(path),
             "path": path,
             "status": status,
-        }), flush=True)
+        }), flush=True, file=sys.stderr)
 
     def _emit_file_done(row, current, total):
         cols = C.PREVIEW_COLUMNS if dry_run else C.REPORT_COLUMNS
@@ -148,7 +171,7 @@ def main(argv):
             "current": current,
             "total": total,
             "row": {k: v for k, v in row.items() if k in cols},
-        }, ensure_ascii=False), flush=True)
+        }, ensure_ascii=False), flush=True, file=sys.stderr)
 
     if dry_run:
         try:
@@ -163,7 +186,7 @@ def main(argv):
             print(json.dumps({
                 "type": "error",
                 "error": str(exc),
-            }, ensure_ascii=False))
+            }, ensure_ascii=False), file=sys.stderr)
             return 1
 
         counts = {}
