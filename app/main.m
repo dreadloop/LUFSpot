@@ -228,6 +228,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *pathIndex;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *nameIndex;
 @property (nonatomic, assign) BOOL dryRunDone;
+@property (nonatomic, assign) BOOL applyDone;
+@property (nonatomic, copy) NSString *lastApplySummary;
 @property (nonatomic, copy) NSString *outputRoot;
 
 // Streaming task support
@@ -407,6 +409,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.pathSet = [NSMutableSet set];
     self.pathIndex = [NSMutableDictionary dictionary];
     self.dryRunDone = NO;
+    self.applyDone = NO;
+    self.lastApplySummary = nil;
 
     // --- Review mode view (always visible; drop overlay doubles as empty state) ---
     self.reviewModeView = [[ReviewModeView alloc] initWithFrame:NSMakeRect(0, 0, 580, 440)];
@@ -765,6 +769,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                 }
                 [self rebuildPathIndex];
                 self.dryRunDone = NO;
+                self.applyDone = NO;
+                self.lastApplySummary = nil;
                 self.outputRoot = nil;
                 [self.applyBtn setEnabled:NO];
                 [self.removeBtn setEnabled:self.fileList.count > 0];
@@ -787,6 +793,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [self.tableView reloadData];
 
     self.dryRunDone = NO;
+    self.applyDone = NO;
+    self.lastApplySummary = nil;
     self.outputRoot = nil;
     [self.applyBtn setEnabled:NO];
 
@@ -803,7 +811,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
 - (void)updateStatusForCount {
     NSUInteger total = self.fileList.count;
-    if (self.dryRunDone) {
+    if (self.applyDone) {
+        self.statusLabel.stringValue = [NSString stringWithFormat:
+            @"Apply complete \u2014 %@", self.lastApplySummary ?: @"done"];
+    } else if (self.dryRunDone) {
         // Compute from actual data
         NSUInteger ready = 0, normal = 0, limInc = 0, limDone = 0, skipped = 0, failed = 0;
         for (FileEntry *e in self.fileList) {
@@ -1076,6 +1087,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                       self.applyOutputPath ?: @"",
                       self.applyReportPath ?: @""];
         }
+        NSString *applySummaryCopy = [self.applySummary copy];
         BOOL cancelled = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal
                           && t.terminationStatus == SIGTERM);
         if (!outStr.length && !cancelled) {
@@ -1090,6 +1102,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             if (cancelled) {
                 [weakSelf cancelCompleted];
             } else {
+                weakSelf.lastApplySummary = applySummaryCopy;
                 [weakSelf showResult:outStr ? outStr : @"(no output)"];
             }
         });
@@ -1132,6 +1145,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     }
     self.statusLabel.stringValue = @"Cancelled \u2014 apply interrupted";
     self.dryRunDone = NO;
+    self.applyDone = NO;
+    self.lastApplySummary = nil;
     [self.applyBtn setEnabled:NO];
 }
 
@@ -1145,6 +1160,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     }
     [self.tableView reloadData];
     if (allAnalyzed && self.fileList.count) {
+        self.applyDone = NO;
+        self.lastApplySummary = nil;
         self.dryRunDone = YES;
         [self.applyBtn setEnabled:YES];
         [self updateStatusForCount];
@@ -1255,6 +1272,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     if (!args.count) {
         // Everything currently in the list has already been analyzed, so the
         // preview is up to date and Apply can proceed.
+        self.applyDone = NO;
+        self.lastApplySummary = nil;
         self.dryRunDone = YES;
         [self updateStatusForCount];
         self.statusLabel.stringValue = @"All files already analyzed — click Apply to write changes";
@@ -1294,6 +1313,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         }
     }
 
+    self.applyDone = NO;
+    self.lastApplySummary = nil;
     self.dryRunDone = YES;
     [self.tableView reloadData];
     [self updateStatusForCount];
@@ -1374,6 +1395,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     }
 
     // Keep the file list intact so the user can review results or re-apply.
+    self.applyDone = YES;
     self.dryRunDone = NO;
     [self.tableView reloadData];
     [self updateStatusForCount];
