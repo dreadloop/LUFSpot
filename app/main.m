@@ -292,9 +292,13 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         title:@"Open Report" options:UNNotificationActionOptionForeground];
     UNNotificationAction *showAppAction = [UNNotificationAction actionWithIdentifier:@"SHOW_APP"
         title:@"Show App" options:UNNotificationActionOptionForeground];
-    UNNotificationCategory *category = [UNNotificationCategory categoryWithIdentifier:@"APPLY_COMPLETE"
+    UNNotificationAction *applyAction = [UNNotificationAction actionWithIdentifier:@"DO_APPLY"
+        title:@"Apply" options:UNNotificationActionOptionForeground];
+    UNNotificationCategory *applyCategory = [UNNotificationCategory categoryWithIdentifier:@"APPLY_COMPLETE"
         actions:@[showAppAction, openFolderAction, openReportAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
-    [center setNotificationCategories:[NSSet setWithObject:category]];
+    UNNotificationCategory *dryRunCategory = [UNNotificationCategory categoryWithIdentifier:@"DRY_RUN_COMPLETE"
+        actions:@[showAppAction, applyAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
+    [center setNotificationCategories:[NSSet setWithObjects:applyCategory, dryRunCategory, nil]];
 }
 
 - (void)buildMenu {
@@ -1367,6 +1371,29 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [self.tableView reloadData];
     [self updateStatusForCount];
     [self setBusy:NO];
+
+    // Post dry run completion notification
+    NSMutableDictionary *statusCounts = [NSMutableDictionary dictionary];
+    for (FileEntry *e in self.fileList) {
+        NSString *status = e.status ?: @"unknown";
+        statusCounts[status] = @([statusCounts[status] integerValue] + 1);
+    }
+
+    NSMutableArray *summaryParts = [NSMutableArray array];
+    for (NSString *status in statusCounts) {
+        [summaryParts addObject:[NSString stringWithFormat:@"%@ %@", statusCounts[status], status]];
+    }
+    NSString *summaryBody = [summaryParts componentsJoinedByString:@", "];
+
+    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+    content.title = @"LUFSpot \u2014 Dry run complete";
+    content.body = [NSString stringWithFormat:@"%lu file(s): %@", (unsigned long)self.fileList.count, summaryBody];
+    content.sound = [UNNotificationSound defaultSound];
+    content.categoryIdentifier = @"DRY_RUN_COMPLETE";
+
+    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
+        content:content trigger:nil];
+    [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
 }
 
 // ---------------------------------------------------------------------------
@@ -1465,6 +1492,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     if ([action isEqualToString:@"SHOW_APP"] || [action isEqualToString:UNNotificationDefaultActionIdentifier]) {
         [NSApp activateIgnoringOtherApps:YES];
         [self.window makeKeyAndOrderFront:nil];
+    } else if ([action isEqualToString:@"DO_APPLY"]) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [self performApply:nil];
     } else if ([action isEqualToString:@"OPEN_FOLDER"] && outPath.length) {
         [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
     } else if ([action isEqualToString:@"OPEN_REPORT"] && repPath.length) {
