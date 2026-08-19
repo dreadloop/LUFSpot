@@ -144,6 +144,15 @@ def _run(tools, cmd, timeout=300, **kw):
 # Unified probe -- single ffprobe call for all metadata needs
 # ---------------------------------------------------------------------------
 
+def _safe_int(val):
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
+
+
 def _probe_all(path, tools):
     """One ffprobe call returning codec, sample_rate, bit_rate, tags, artwork.
 
@@ -157,7 +166,10 @@ def _probe_all(path, tools):
         "-of", "json", path,
     ]
     proc = _run(tools, cmd)
-    data = json.loads(proc.stdout.decode("utf-8", "replace"))
+    try:
+        data = json.loads(proc.stdout.decode("utf-8", "replace"))
+    except json.JSONDecodeError as exc:
+        raise ToolError("ffprobe returned invalid JSON: %s" % exc) from exc
     streams = data.get("streams", [])
     audio = None
     has_artwork = False
@@ -169,10 +181,8 @@ def _probe_all(path, tools):
     fmt_tags = (data.get("format") or {}).get("tags") or {}
     return {
         "codec": (audio or {}).get("codec_name"),
-        "sample_rate": (int(audio["sample_rate"])
-                        if audio and audio.get("sample_rate") else None),
-        "bit_rate": (int(audio["bit_rate"])
-                     if audio and audio.get("bit_rate") else None),
+        "sample_rate": _safe_int(audio.get("sample_rate")) if audio else None,
+        "bit_rate": _safe_int(audio.get("bit_rate")) if audio else None,
         "tags": {k.lower(): v for k, v in fmt_tags.items()},
         "has_artwork": has_artwork,
     }
@@ -189,6 +199,11 @@ def measure_integrated_lufs(path, tools):
         "-af", "loudnorm=print_format=json", "-f", "null", "-",
     ]
     proc = _run(tools, cmd)
+    if proc.returncode != 0:
+        snippet = proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+        raise ToolError(
+            "ffmpeg loudnorm failed (rc=%d): %s" % (proc.returncode, snippet)
+        )
     text = proc.stderr.decode("utf-8", "replace")
     m = re.search(r'"input_i"\s*:\s*"([-\d.eE+inf]+)"', text, re.IGNORECASE)
     if not m:
