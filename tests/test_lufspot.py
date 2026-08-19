@@ -258,7 +258,7 @@ class TestIntegration(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "bad.mp3")
         original_verify = C.verify
 
-        def patched_verify(original, result, plan, tools):
+        def patched_verify(original, result, plan, tools, original_probe=None):
             raise C.ToolError("simulated probe failure during verify")
 
         with patch.object(C, "verify", new=patched_verify):
@@ -277,10 +277,11 @@ class TestIntegration(LUFSpotTestCase):
 
         original_verify = C.verify
 
-        def patched_verify(original, result, plan, tools):
+        def patched_verify(original, result, plan, tools, original_probe=None):
             if result.endswith("bad.mp3"):
                 raise C.ToolError("simulated probe failure during verify")
-            return original_verify(original, result, plan, tools)
+            return original_verify(original, result, plan, tools,
+                                   original_probe=original_probe)
 
         with patch.object(C, "verify", new=patched_verify):
             rows, _ = C.process_paths([src1, src2, src3], self.tools, max_workers=2)
@@ -301,10 +302,10 @@ class TestIntegration(LUFSpotTestCase):
 
         original_process = C.process_file
 
-        def patched_process(src, dst, tools):
+        def patched_process(src, dst, tools, **kwargs):
             if src.endswith("bad.mp3"):
                 raise RuntimeError("simulated worker panic")
-            return original_process(src, dst, tools)
+            return original_process(src, dst, tools, **kwargs)
 
         with patch.object(C, "process_file", new=patched_process):
             rows, _ = C.process_paths([src1, src2, src3], self.tools, max_workers=2)

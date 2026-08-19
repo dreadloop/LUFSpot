@@ -78,16 +78,23 @@ def main(argv):
     no_notify = False
     dry_run = False
     progress = False
+    cache_json = None
     paths = []
-    for a in args:
+    i = 0
+    while i < len(args):
+        a = args[i]
         if a == "--no-notify":
             no_notify = True
         elif a == "--dry-run":
             dry_run = True
         elif a == "--progress":
             progress = True
+        elif a == "--cache-json" and i + 1 < len(args):
+            cache_json = args[i + 1]
+            i += 1
         else:
             paths.append(a)
+        i += 1
     args = paths
     if not args:
         _notify(
@@ -103,6 +110,14 @@ def main(argv):
     except C.ToolError as exc:
         _notify(f"{APP_NAME} \u2014 setup needed", str(exc), alert_if_problem=True)
         return 1
+
+    analysis_cache = None
+    if cache_json and not dry_run:
+        try:
+            with open(cache_json, "r", encoding="utf-8") as f:
+                analysis_cache = json.load(f)
+        except Exception:  # noqa: BLE001
+            analysis_cache = None
 
     def _emit_progress(current, total, path, status):
         print(json.dumps({
@@ -147,6 +162,7 @@ def main(argv):
         rows, output_root = C.process_paths(
             args, tools,
             on_progress=_emit_progress if progress else None,
+            analysis_cache=analysis_cache,
         )
     except Exception as exc:  # noqa: BLE001
         _notify(f"{APP_NAME} \u2014 error", str(exc), alert_if_problem=True)

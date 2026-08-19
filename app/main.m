@@ -311,6 +311,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, copy) NSString *applyOutputPath;
 @property (nonatomic, copy) NSString *applyReportPath;
 @property (nonatomic, assign) NSInteger dryRunAnalyzedOffset;
+@property (nonatomic, copy) NSString *analysisCachePath;
 @end
 
 @implementation AppDelegate
@@ -827,52 +828,65 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
     if (!self.pathSet) self.pathSet = [NSMutableSet set];
 
-    for (NSString *path in files) {
-        BOOL isDir = NO;
-        [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
-        if (isDir) {
-            [self addFolderContents:path];
-        } else if (![self alreadyHasFile:path]) {
-            [self.fileList addObject:[FileEntry withPath:path]];
-            [self.pathSet addObject:path];
-        }
-    }
-
-    [self rebuildPathIndex];
-    self.dryRunDone = NO;
-    self.outputRoot = nil;
-    [self.applyBtn setEnabled:NO];
-    [self.removeBtn setEnabled:self.fileList.count > 0];
-    [self updateStatusForCount];
-    [self switchToReviewMode];
-}
-
-- (void)addFolderContents:(NSString *)folderPath {
-    NSString *fp = folderPath;
+    // Dispatch file validation to a background queue to avoid stalling the
+    // main thread on large drops (each fileExistsAtPath: is a stat syscall).
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @autoreleasepool {
             NSFileManager *fm = [NSFileManager defaultManager];
-            NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:fp];
-            NSMutableArray *found = [NSMutableArray array];
-            NSString *fileName;
-            while ((fileName = [enumerator nextObject])) {
+            NSMutableArray *filePaths = [NSMutableArray array];
+            NSMutableArray *dirPaths = [NSMutableArray array];
+
+            for (NSString *path in files) {
                 BOOL isDir = NO;
-                NSString *fullPath = [fp stringByAppendingPathComponent:fileName];
-                [fm fileExistsAtPath:fullPath isDirectory:&isDir];
-                if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"]) {
-                    [found addObject:fullPath];
+                [fm fileExistsAtPath:path isDirectory:&isDir];
+                if (isDir) {
+                    [dirPaths addObject:path];
+                } else {
+                    [filePaths addObject:path];
                 }
             }
+
+            // Collect MP3s from individual files (filter by extension).
+            NSMutableArray *mp3Files = [NSMutableArray array];
+            for (NSString *path in filePaths) {
+                if ([[path pathExtension].lowercaseString isEqualToString:@"mp3"]) {
+                    [mp3Files addObject:path];
+                }
+            }
+
+            // Enumerate folder contents in background (same as addFolderContents:).
+            NSMutableArray *folderMP3s = [NSMutableArray array];
+            for (NSString *folderPath in dirPaths) {
+                NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:folderPath];
+                NSString *fileName;
+                while ((fileName = [enumerator nextObject])) {
+                    BOOL isDir = NO;
+                    NSString *fullPath = [folderPath stringByAppendingPathComponent:fileName];
+                    [fm fileExistsAtPath:fullPath isDirectory:&isDir];
+                    if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"]) {
+                        [folderMP3s addObject:fullPath];
+                    }
+                }
+            }
+
             dispatch_async(dispatch_get_main_queue(), ^{
-                for (NSString *path in found) {
+                for (NSString *path in mp3Files) {
+                    if (![self alreadyHasFile:path]) {
+                        [self.fileList addObject:[FileEntry withPath:path]];
+                        [self.pathSet addObject:path];
+                    }
+                }
+                for (NSString *path in folderMP3s) {
                     if (![self alreadyHasFile:path]) {
                         [self.fileList addObject:[FileEntry withPath:path]];
                         [self.pathSet addObject:path];
                     }
                 }
                 [self rebuildPathIndex];
-                [self.tableView reloadData];
-                [self removeBtn].enabled = self.fileList.count > 0;
+                self.dryRunDone = NO;
+                self.outputRoot = nil;
+                [self.applyBtn setEnabled:NO];
+                [self.removeBtn setEnabled:self.fileList.count > 0];
                 [self updateStatusForCount];
                 [self switchToReviewMode];
             });
@@ -1023,32 +1037,29 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (void)processBufferedOutput {
-    NSString *bufferStr = [[NSString alloc] initWithData:self.taskOutputBuffer
+    // Scan only newly appended bytes for complete lines, avoiding an O(n^2)
+    // full-buffer re-decode on every read notification.
+    while (YES) {
+        // Find the first newline in the buffer — marks one complete JSON line.
+        NSRange nl = [self.taskOutputBuffer rangeOfData:
+                      [@"\n" dataUsingEncoding:NSUTF8StringEncoding]
+                                              options:0
+                                                range:NSMakeRange(0, self.taskOutputBuffer.length)];
+        if (nl.location == NSNotFound) break;
+
+        NSData *lineData = [self.taskOutputBuffer subdataWithRange:
+                            NSMakeRange(0, nl.location)];
+        // Shift buffer: discard the consumed line + newline.
+        [self.taskOutputBuffer replaceBytesInRange:NSMakeRange(0, nl.location + 1)
+                                         withBytes:NULL length:0];
+
+        NSString *line = [[NSString alloc] initWithData:lineData
                                                encoding:NSUTF8StringEncoding];
-    if (!bufferStr) return;
-
-    // Find the last complete newline to know what's fully received.
-    NSRange lastNewline = [bufferStr rangeOfString:@"\n" options:NSBackwardsSearch];
-    if (lastNewline.location == NSNotFound) return;
-
-    NSString *completePortion = [bufferStr substringToIndex:lastNewline.location + 1];
-    NSUInteger consumed = [completePortion lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-    if (consumed < self.taskOutputBuffer.length) {
-        // Keep the incomplete tail.
-        self.taskOutputBuffer = [[self.taskOutputBuffer subdataWithRange:
-                                  NSMakeRange(consumed, self.taskOutputBuffer.length - consumed)]
-                                 mutableCopy];
-    } else {
-        [self.taskOutputBuffer setLength:0];
-    }
-
-    NSArray *lines = [completePortion componentsSeparatedByString:@"\n"];
-    for (NSString *line in lines) {
         if (line.length == 0) continue;
-        NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
-        if (!lineData) continue;
+        NSData *lineUtf8 = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (!lineUtf8) continue;
         NSError *err = nil;
-        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:&err];
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineUtf8 options:0 error:&err];
         if (err || ![obj isKindOfClass:[NSDictionary class]]) continue;
 
         NSString *type = obj[@"type"];
@@ -1058,8 +1069,6 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             if (self.activeTaskIsDryRun) {
                 [self handleDryRunResultFromDict:obj];
             } else {
-                // Capture apply-mode result; the line is consumed from the
-                // buffer here, so stash it for taskDidTerminate.
                 self.applySummary = obj[@"summary"];
                 self.applyOutputPath = obj[@"output_path"];
                 self.applyReportPath = obj[@"report_path"];
@@ -1167,6 +1176,12 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.applySummary = nil;
     self.applyOutputPath = nil;
     self.applyReportPath = nil;
+
+    // Clean up the analysis cache file if we wrote one.
+    if (self.analysisCachePath) {
+        [[NSFileManager defaultManager] removeItemAtPath:self.analysisCachePath error:nil];
+        self.analysisCachePath = nil;
+    }
 }
 
 - (void)cancelCompleted {
@@ -1334,6 +1349,32 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     if (!self.fileList.count) return;
 
     NSMutableArray *args = [NSMutableArray array];
+
+    // Build analysis cache from dry-run results so the backend can skip
+    // re-analysing files that were already analysed.
+    NSMutableDictionary *cache = [NSMutableDictionary dictionary];
+    for (FileEntry *e in self.fileList) {
+        if (e.analyzed && e.lufs.length) {
+            cache[e.path] = @{
+                @"ok": @YES,
+                @"integrated_lufs": @(e.lufs.doubleValue),
+                @"true_peak_dbtp": @(e.truePeak.doubleValue),
+            };
+        }
+    }
+
+    if (cache.count) {
+        NSString *tmpDir = NSTemporaryDirectory();
+        NSString *cachePath = [tmpDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"lufspot_cache_%d.json",
+                (int)[[NSProcessInfo processInfo] processIdentifier]]];
+        self.analysisCachePath = cachePath;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:cache options:0 error:nil];
+        [jsonData writeToFile:cachePath atomically:YES];
+        [args addObject:@"--cache-json"];
+        [args addObject:cachePath];
+    }
+
     for (FileEntry *e in self.fileList) {
         [args addObject:e.path];
     }

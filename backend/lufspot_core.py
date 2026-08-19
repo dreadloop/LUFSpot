@@ -37,8 +37,6 @@ import subprocess
 import tempfile
 import threading
 
-import numpy as np
-
 # ---------------------------------------------------------------------------
 # Policy constants (hard-coded on purpose: this utility has exactly one job)
 # ---------------------------------------------------------------------------
@@ -247,7 +245,7 @@ def measure_true_peak(path, tools, mult=2, sr=None):
 
 
 def analyze(path, tools, _probed_info=None):
-    """Return dict: ok, integrated_lufs, true_peak_dbtp, error.
+    """Return dict: ok, integrated_lufs, true_peak_dbtp, error, probe_info.
 
     If *_probed_info* (from ``_probe_all``) is supplied, its sample_rate
     is reused for the true-peak measurement, saving one ffprobe call.
@@ -262,6 +260,7 @@ def analyze(path, tools, _probed_info=None):
             "integrated_lufs": lufs,
             "true_peak_dbtp": tp,
             "error": None,
+            "probe_info": info,
         }
     except Exception as exc:  # noqa: BLE001 - want any analysis failure captured
         return {
@@ -269,6 +268,7 @@ def analyze(path, tools, _probed_info=None):
             "integrated_lufs": None,
             "true_peak_dbtp": None,
             "error": str(exc),
+            "probe_info": None,
         }
 
 
@@ -426,13 +426,6 @@ def _decode_raw(path, tools, rate=32000, max_duration=2):
     return proc.stdout
 
 
-def _decode_floats(path, tools, rate=32000, max_duration=2):
-    """Decode audio to float PCM samples (tuple of floats)."""
-    raw = _decode_raw(path, tools, rate=rate, max_duration=max_duration)
-    n = len(raw) // 4
-    return struct.unpack("<%df" % n, raw)
-
-
 def no_reencode_detected(original, result, expected_gain_db, tools):
     """Confirm the change is pure multiplicative gain, i.e. no re-encode.
 
@@ -449,21 +442,22 @@ def no_reencode_detected(original, result, expected_gain_db, tools):
         return True
     g = 10 ** (expected_gain_db / 20.0)
     step = max(1, n // REENCODE_SAMPLE_STEP)
-    a_arr = np.frombuffer(a_raw[:n * 4], dtype=np.float32)[::step]
-    b_arr = np.frombuffer(b_raw[:n * 4], dtype=np.float32)[::step]
-    max_diff = float(np.max(np.abs(b_arr - a_arr * g)))
+    a_floats = struct.unpack("<%df" % n, a_raw[:n * 4])[::step]
+    b_floats = struct.unpack("<%df" % n, b_raw[:n * 4])[::step]
+    max_diff = max(abs(b - a * g) for a, b in zip(a_floats, b_floats))
     return max_diff < REENCODE_ABS_TOL
 
 
-def verify(original, result, plan, tools):
+def verify(original, result, plan, tools, original_probe=None):
     """Run all post-change checks. Returns (ok, checks_dict).
 
     Uses ``_probe_all`` for a single ffprobe call per file instead of
-    the previous 3-4 separate calls.
+    the previous 3-4 separate calls.  If *original_probe* is provided (from
+    an earlier ``analyze()`` call), re-probing the original is skipped.
     """
     checks = {}
 
-    o_probe = _probe_all(original, tools)
+    o_probe = original_probe or _probe_all(original, tools)
     r_probe = _probe_all(result, tools)
 
     checks["codec_mp3"] = (r_probe.get("codec") == "mp3")
@@ -545,13 +539,17 @@ def _failed_row(src, dst, error):
     return row
 
 
-def _validate_and_plan(src, dst, tools):
+def _validate_and_plan(src, dst, tools, analysis_cache=None):
     """Shared validation, analysis, and gain planning for process/preview.
 
     Returns ``(row, analysis, plan, warn)`` on success where *row* has the
     common fields filled in.  On early failure (non-MP3, missing file,
     analysis error) returns ``(row, None, None, None)`` with *row*'s status
     already set.
+
+    If *analysis_cache* is a dict mapping input paths to pre-computed analysis
+    dicts (with keys ``integrated_lufs``, ``true_peak_dbtp``, ``probe_info``),
+    those values are reused instead of re-analysing with ffmpeg.
     """
     row = _blank_row(src, dst)
     if not src.lower().endswith(".mp3"):
@@ -563,7 +561,11 @@ def _validate_and_plan(src, dst, tools):
         row["warnings"] = "input file not found"
         return row, None, None, None
 
-    a = analyze(src, tools)
+    cached = (analysis_cache or {}).get(src)
+    if cached and cached.get("ok"):
+        a = cached
+    else:
+        a = analyze(src, tools)
     if not a["ok"]:
         row["status"] = "FAILED"
         row["warnings"] = a["error"]
@@ -580,9 +582,9 @@ def _validate_and_plan(src, dst, tools):
     return row, a, plan, warn
 
 
-def process_file(src, dst, tools):
+def process_file(src, dst, tools, analysis_cache=None):
     """Normalize a single file. Returns a report row dict."""
-    row, a, plan, warn = _validate_and_plan(src, dst, tools)
+    row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache)
     if a is None:
         return row
 
@@ -602,7 +604,7 @@ def process_file(src, dst, tools):
         return row
 
     try:
-        ok, checks = verify(src, dst, {"steps": plan["steps"], "orig_lufs": a["integrated_lufs"]}, tools)
+        ok, checks = verify(src, dst, {"steps": plan["steps"], "orig_lufs": a["integrated_lufs"]}, tools, original_probe=a.get("probe_info"))
     except Exception as exc:  # noqa: BLE001 — verify must not abort the batch
         row["status"] = _map_status("VERIFICATION_FAILED", 0, dry_run=False)
         warn.append("verification error: " + str(exc))
@@ -661,7 +663,7 @@ PREVIEW_COLUMNS = [
 ]
 
 
-def preview_file(src, dst, tools):
+def preview_file(src, dst, tools, analysis_cache=None):
     """Analyze a single file and return a plan without applying changes.
 
     Returns a report-row-style dict with analysis results and the planned
@@ -736,7 +738,8 @@ def _collect_items(paths):
     return items, output_root
 
 
-def _run_batch(destinations, tools, worker_fn, max_workers, on_progress):
+def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
+               analysis_cache=None):
     """Run *worker_fn* over *destinations* with optional parallelism.
 
     *destinations* is a list of ``(src, dst)`` tuples.  Returns a list of
@@ -759,7 +762,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress):
                 _started[0] += 1
                 cur = _started[0]
             on_progress(cur, total, fp, "processing")
-        return worker_fn(fp, dst, tools)
+        return worker_fn(fp, dst, tools, analysis_cache=analysis_cache)
 
     if max_workers <= 1 or total <= 1:
         rows = []
@@ -817,7 +820,8 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
     return rows, output_root
 
 
-def process_paths(paths, tools, max_workers=None, on_progress=None):
+def process_paths(paths, tools, max_workers=None, on_progress=None,
+                   analysis_cache=None):
     """Process a list of dropped files/folders.
 
     Returns (rows, output_root).
@@ -828,10 +832,14 @@ def process_paths(paths, tools, max_workers=None, on_progress=None):
         -> Spotify Normalized/Artist/Album/Track.mp3
       * Dropped files (or multiple items) are mirrored under
         <common parent>/Spotify Normalized/, preserving relative layout.
+
+    If *analysis_cache* is provided (a dict mapping input paths to
+    pre-computed analysis results from a prior dry-run), the expensive
+    ffmpeg analysis phase is skipped for cached files.
     """
     destinations, output_root = _build_destinations(paths)
     rows = _run_batch(destinations, tools, process_file, max_workers,
-                      on_progress)
+                      on_progress, analysis_cache=analysis_cache)
     return rows, output_root
 
 
