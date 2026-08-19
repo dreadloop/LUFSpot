@@ -91,7 +91,9 @@ class TestGainSelection(unittest.TestCase):
 
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
-class TestIntegration(unittest.TestCase):
+class LUFSpotTestCase(unittest.TestCase):
+    """Shared setUp / tearDown / helpers for integration and preview tests."""
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="lufspot_test_")
         self.tools = C.find_tools()
@@ -125,6 +127,9 @@ class TestIntegration(unittest.TestCase):
             h.update(f.read())
         return h.hexdigest()
 
+
+@unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
+class TestIntegration(LUFSpotTestCase):
     def test_process_moves_loudness_by_step(self):
         src = self._gen("loud.mp3", "volume=0.9", br=192)
         before = self._md5(src)
@@ -354,24 +359,8 @@ class TestIntegration(unittest.TestCase):
 
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
-class TestPreview(unittest.TestCase):
+class TestPreview(LUFSpotTestCase):
     """Tests for the dry-run preview functions."""
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="lufspot_test_")
-        self.tools = C.find_tools()
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _gen(self, name, src_filter, dur=4, rate=44100, br=192):
-        path = os.path.join(self.tmp, name)
-        cmd = [self.tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
-               "-f", "lavfi", "-i", "sine=frequency=440:duration=%d:sample_rate=%d"
-               % (dur, rate),
-               "-af", src_filter, "-c:a", "libmp3lame", "-b:a", "%dk" % br, path]
-        subprocess.run(cmd, check=True, env=self.tools["env"])
-        return path
 
     def test_preview_file_returns_plan_without_modifying(self):
         src = self._gen("prev.mp3", "volume=0.3", br=192)
@@ -437,13 +426,6 @@ class TestPreview(unittest.TestCase):
         self.assertEqual(preview_row["actual_mp3_gain_db"], actual_row["actual_mp3_gain_db"])
         self.assertEqual(preview_row["original_lufs"], actual_row["original_lufs"])
         self.assertEqual(preview_row["original_tp"], actual_row["original_tp"])
-
-    def _md5(self, path):
-        import hashlib
-        h = hashlib.md5()
-        with open(path, "rb") as f:
-            h.update(f.read())
-        return h.hexdigest()
 
 
 if __name__ == "__main__":

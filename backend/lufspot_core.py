@@ -528,23 +528,29 @@ def _failed_row(src, dst, error):
     return row
 
 
-def process_file(src, dst, tools):
-    """Normalize a single file. Returns a report row dict."""
+def _validate_and_plan(src, dst, tools):
+    """Shared validation, analysis, and gain planning for process/preview.
+
+    Returns ``(row, analysis, plan, warn)`` on success where *row* has the
+    common fields filled in.  On early failure (non-MP3, missing file,
+    analysis error) returns ``(row, None, None, None)`` with *row*'s status
+    already set.
+    """
     row = _blank_row(src, dst)
     if not src.lower().endswith(".mp3"):
         row["status"] = "SKIPPED"
         row["warnings"] = "not an MP3 file"
-        return row
+        return row, None, None, None
     if not os.path.isfile(src):
         row["status"] = "SKIPPED"
         row["warnings"] = "input file not found"
-        return row
+        return row, None, None, None
 
     a = analyze(src, tools)
     if not a["ok"]:
-        row["status"] = _map_status("ANALYSIS_FAILED", 0, dry_run=False)
+        row["status"] = "FAILED"
         row["warnings"] = a["error"]
-        return row
+        return row, None, None, None
 
     row["original_lufs"] = "%.2f" % a["integrated_lufs"]
     row["original_tp"] = "%.2f" % a["true_peak_dbtp"]
@@ -554,6 +560,14 @@ def process_file(src, dst, tools):
     row["peak_limited_max_gain_db"] = "%+.2f" % plan["peak_limited_max_db"]
     row["actual_mp3_gain_db"] = "%+.2f" % (plan["steps"] * STEP_DB)
     warn = list(plan["warnings"])
+    return row, a, plan, warn
+
+
+def process_file(src, dst, tools):
+    """Normalize a single file. Returns a report row dict."""
+    row, a, plan, warn = _validate_and_plan(src, dst, tools)
+    if a is None:
+        return row
 
     if plan["steps"] == 0:
         # Idempotent: do not rewrite the file unnecessarily.
@@ -636,32 +650,12 @@ def preview_file(src, dst, tools):
     Returns a report-row-style dict with analysis results and the planned
     gain step, but never modifies any file.
     """
-    row = _blank_row(src, dst)
-    if not src.lower().endswith(".mp3"):
-        row["status"] = "SKIPPED"
-        row["warnings"] = "not an MP3 file"
-        return row
-    if not os.path.isfile(src):
-        row["status"] = "SKIPPED"
-        row["warnings"] = "input file not found"
+    row, a, plan, warn = _validate_and_plan(src, dst, tools)
+    if a is None:
         return row
 
-    a = analyze(src, tools)
-    if not a["ok"]:
-        row["status"] = "FAILED"
-        row["warnings"] = a["error"]
-        return row
-
-    row["original_lufs"] = "%.2f" % a["integrated_lufs"]
-    row["original_tp"] = "%.2f" % a["true_peak_dbtp"]
-
-    plan = choose_gain(a["integrated_lufs"], a["true_peak_dbtp"])
-    row["ideal_gain_db"] = "%+.2f" % plan["ideal_gain_db"]
-    row["peak_limited_max_gain_db"] = "%+.2f" % plan["peak_limited_max_db"]
-    row["actual_mp3_gain_db"] = "%+.2f" % (plan["steps"] * STEP_DB)
     row["status"] = _map_status(plan["status"], plan["steps"], dry_run=True)
     row["reason"] = plan["reason"]
-    warn = list(plan["warnings"])
     if plan["reason"]:
         warn.append(plan["reason"])
     row["warnings"] = "; ".join(warn)
@@ -725,39 +719,19 @@ def _collect_items(paths):
     return items, output_root
 
 
-def preview_paths(paths, tools, max_workers=None, on_progress=None):
-    """Analyze a list of dropped files/folders without applying changes.
+def _run_batch(destinations, tools, worker_fn, max_workers, on_progress):
+    """Run *worker_fn* over *destinations* with optional parallelism.
 
-    Returns (preview_rows, output_root) -- same layout as process_paths()
-    but only runs analysis and gain selection (no file modification).
-
-    *max_workers* controls the ThreadPoolExecutor concurrency (default:
-    min(cpu_count, file_count, 8)).  *on_progress(current, total, path,
-    status)* is called when each file starts, where *current* is the number of
-    files started so far and *status* is "processing". This lets a UI show the
-    file currently being analyzed rather than the one just finished.
+    *destinations* is a list of ``(src, dst)`` tuples.  Returns a list of
+    report-row dicts in the same order.
     """
-    items, output_root = _collect_items(paths)
-
-    # Pre-compute unique output destinations (sequential, fast).
-    destinations = []
-    used = set()
-    for fp, cr in items:
-        rel = os.path.relpath(fp, cr)
-        dst = os.path.join(output_root, rel)
-        dst = _unique_path(dst, used)
-        destinations.append((fp, dst))
-
     total = len(destinations)
     if total == 0:
-        return [], output_root
+        return []
 
     if max_workers is None:
         max_workers = min(os.cpu_count() or 4, total, 8)
 
-    # Emit progress when a file starts so the UI can show the file currently
-    # being analyzed. A lock-protected counter tracks how many files have
-    # started, which is safe under the ThreadPoolExecutor's parallelism.
     _started = [0]
     _lock = threading.Lock()
 
@@ -768,7 +742,7 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
                 _started[0] += 1
                 cur = _started[0]
             on_progress(cur, total, fp, "processing")
-        return preview_file(fp, dst, tools)
+        return worker_fn(fp, dst, tools)
 
     if max_workers <= 1 or total <= 1:
         rows = []
@@ -779,7 +753,7 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
                 fp, dst = item
                 row = _failed_row(fp, dst, "worker error: " + str(exc))
             rows.append(row)
-        return rows, output_root
+        return rows
 
     rows = [None] * total
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -794,6 +768,35 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
             except Exception as exc:  # noqa: BLE001
                 fp, dst = destinations[idx]
                 rows[idx] = _failed_row(fp, dst, "worker error: " + str(exc))
+    return rows
+
+
+def _build_destinations(paths):
+    """Collect items from *paths* and return (destinations, output_root).
+
+    *destinations* is a list of ``(src, dst)`` tuples with unique output
+    paths.
+    """
+    items, output_root = _collect_items(paths)
+    destinations = []
+    used = set()
+    for fp, cr in items:
+        rel = os.path.relpath(fp, cr)
+        dst = os.path.join(output_root, rel)
+        dst = _unique_path(dst, used)
+        destinations.append((fp, dst))
+    return destinations, output_root
+
+
+def preview_paths(paths, tools, max_workers=None, on_progress=None):
+    """Analyze a list of dropped files/folders without applying changes.
+
+    Returns (preview_rows, output_root) -- same layout as process_paths()
+    but only runs analysis and gain selection (no file modification).
+    """
+    destinations, output_root = _build_destinations(paths)
+    rows = _run_batch(destinations, tools, preview_file, max_workers,
+                      on_progress)
     return rows, output_root
 
 
@@ -808,69 +811,10 @@ def process_paths(paths, tools, max_workers=None, on_progress=None):
         -> Spotify Normalized/Artist/Album/Track.mp3
       * Dropped files (or multiple items) are mirrored under
         <common parent>/Spotify Normalized/, preserving relative layout.
-
-    *max_workers* controls the ThreadPoolExecutor concurrency (default:
-    min(cpu_count, file_count, 8)).  *on_progress(current, total, path,
-    status)* is called when each file starts, where *current* is the number of
-    files started so far and *status* is "processing". This lets a UI show the
-    file currently being processed rather than the one just finished.
     """
-    items, output_root = _collect_items(paths)
-
-    destinations = []
-    used = set()
-    for fp, cr in items:
-        rel = os.path.relpath(fp, cr)
-        dst = os.path.join(output_root, rel)
-        dst = _unique_path(dst, used)
-        destinations.append((fp, dst))
-
-    total = len(destinations)
-    if total == 0:
-        return [], output_root
-
-    if max_workers is None:
-        max_workers = min(os.cpu_count() or 4, total, 8)
-
-    # Emit progress when a file starts so the UI can show the file currently
-    # being processed. A lock-protected counter tracks how many files have
-    # started, which is safe under the ThreadPoolExecutor's parallelism.
-    _started = [0]
-    _lock = threading.Lock()
-
-    def _run_one(item):
-        fp, dst = item
-        if on_progress:
-            with _lock:
-                _started[0] += 1
-                cur = _started[0]
-            on_progress(cur, total, fp, "processing")
-        return process_file(fp, dst, tools)
-
-    if max_workers <= 1 or total <= 1:
-        rows = []
-        for item in destinations:
-            try:
-                row = _run_one(item)
-            except Exception as exc:  # noqa: BLE001
-                fp, dst = item
-                row = _failed_row(fp, dst, "worker error: " + str(exc))
-            rows.append(row)
-        return rows, output_root
-
-    rows = [None] * total
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        future_to_idx = {
-            pool.submit(_run_one, item): i
-            for i, item in enumerate(destinations)
-        }
-        for future in concurrent.futures.as_completed(future_to_idx):
-            idx = future_to_idx[future]
-            try:
-                rows[idx] = future.result()
-            except Exception as exc:  # noqa: BLE001
-                fp, dst = destinations[idx]
-                rows[idx] = _failed_row(fp, dst, "worker error: " + str(exc))
+    destinations, output_root = _build_destinations(paths)
+    rows = _run_batch(destinations, tools, process_file, max_workers,
+                      on_progress)
     return rows, output_root
 
 

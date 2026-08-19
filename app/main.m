@@ -14,6 +14,26 @@
 #import <signal.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+// ---------------------------------------------------------------------------
+#pragma mark - Shared pasteboard helpers
+// ---------------------------------------------------------------------------
+
+static inline NSArray<NSURL *> *LUFSpotFileURLsFromPasteboard(NSPasteboard *pb) {
+    return [pb readObjectsForClasses:@[[NSURL class]]
+                            options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+}
+
+static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
+    for (NSURL *url in LUFSpotFileURLsFromPasteboard(pb)) {
+        NSString *path = url.path;
+        BOOL isDir = NO;
+        [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
+        if (isDir) return YES;
+        if ([[path pathExtension].lowercaseString isEqualToString:@"mp3"]) return YES;
+    }
+    return NO;
+}
+
 @class AppDelegate;
 
 #pragma clang diagnostic push
@@ -37,24 +57,8 @@
 }
 - (BOOL)isOpaque { return NO; }
 
-- (NSArray<NSURL *> *)fileURLsFromPasteboard:(NSPasteboard *)pb {
-    return [pb readObjectsForClasses:@[[NSURL class]]
-                            options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
-}
-
-- (BOOL)hasUsableContent:(NSPasteboard *)pb {
-    for (NSURL *url in [self fileURLsFromPasteboard:pb]) {
-        NSString *path = url.path;
-        BOOL isDir = NO;
-        [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
-        if (isDir) return YES;
-        if ([[path pathExtension].lowercaseString isEqualToString:@"mp3"]) return YES;
-    }
-    return NO;
-}
-
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    if ([self hasUsableContent:[sender draggingPasteboard]]) {
+    if (LUFSpotHasUsableContent([sender draggingPasteboard])) {
         self.highlight = YES;
         self.cachedDragResult = YES;
         [self setNeedsDisplay:YES];
@@ -72,7 +76,7 @@
     self.highlight = NO;
     self.cachedDragResult = NO;
     [self setNeedsDisplay:YES];
-    NSArray<NSURL *> *urls = [self fileURLsFromPasteboard:[sender draggingPasteboard]];
+    NSArray<NSURL *> *urls = LUFSpotFileURLsFromPasteboard([sender draggingPasteboard]);
     if (urls.count) {
         NSMutableArray *paths = [NSMutableArray arrayWithCapacity:urls.count];
         for (NSURL *url in urls) [paths addObject:url.path];
@@ -213,24 +217,8 @@
 }
 - (BOOL)isOpaque { return NO; }
 
-- (NSArray<NSURL *> *)fileURLsFromPasteboard:(NSPasteboard *)pb {
-    return [pb readObjectsForClasses:@[[NSURL class]]
-                             options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
-}
-
-- (BOOL)hasUsableContent:(NSPasteboard *)pb {
-    for (NSURL *url in [self fileURLsFromPasteboard:pb]) {
-        NSString *path = url.path;
-        BOOL isDir = NO;
-        [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
-        if (isDir) return YES;
-        if ([[path pathExtension].lowercaseString isEqualToString:@"mp3"]) return YES;
-    }
-    return NO;
-}
-
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    if ([self hasUsableContent:[sender draggingPasteboard]]) {
+    if (LUFSpotHasUsableContent([sender draggingPasteboard])) {
         self.cachedDragResult = YES;
         self.dropOverlay.hidden = NO;
         return NSDragOperationCopy;
@@ -246,7 +234,7 @@
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     self.cachedDragResult = NO;
     self.dropOverlay.hidden = YES;
-    NSArray<NSURL *> *urls = [self fileURLsFromPasteboard:[sender draggingPasteboard]];
+    NSArray<NSURL *> *urls = LUFSpotFileURLsFromPasteboard([sender draggingPasteboard]);
     if (urls.count && self.onDrop) {
         NSMutableArray *paths = [NSMutableArray arrayWithCapacity:urls.count];
         for (NSURL *url in urls) [paths addObject:url.path];
@@ -1114,42 +1102,38 @@
 #pragma mark - Open panels
 // ---------------------------------------------------------------------------
 
-- (void)openFiles:(id)sender {
+- (void)showOpenPanelChooseFiles:(BOOL)files
+               chooseDirectories:(BOOL)dirs
+                    allowedTypes:(nullable NSArray<UTType *> *)types {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.canChooseFiles = YES;
-    panel.canChooseDirectories = NO;
+    panel.canChooseFiles = files;
+    panel.canChooseDirectories = dirs;
     panel.allowsMultipleSelection = YES;
-    panel.allowedContentTypes = @[[UTType typeWithIdentifier:@"public.mp3"]];
+    if (types) panel.allowedContentTypes = types;
     if ([panel runModal] == NSModalResponseOK) {
         NSMutableArray *paths = [NSMutableArray array];
         for (NSURL *u in panel.URLs) [paths addObject:u.path];
         [self addFiles:paths];
     }
+}
+
+- (void)openFiles:(id)sender {
+    [self showOpenPanelChooseFiles:YES
+                 chooseDirectories:NO
+                      allowedTypes:@[[UTType typeWithIdentifier:@"public.mp3"]]];
 }
 
 - (void)openFolder:(id)sender {
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.canChooseFiles = NO;
-    panel.canChooseDirectories = YES;
-    panel.allowsMultipleSelection = YES;
-    if ([panel runModal] == NSModalResponseOK) {
-        NSMutableArray *paths = [NSMutableArray array];
-        for (NSURL *u in panel.URLs) [paths addObject:u.path];
-        [self addFiles:paths];
-    }
+    [self showOpenPanelChooseFiles:NO
+                 chooseDirectories:YES
+                      allowedTypes:nil];
 }
 
 - (void)addMoreFiles:(id)sender {
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.canChooseFiles = YES;
-    panel.canChooseDirectories = YES;
-    panel.allowsMultipleSelection = YES;
-    panel.allowedContentTypes = @[[UTType typeWithIdentifier:@"public.mp3"], [UTType typeWithIdentifier:@"public.directory"]];
-    if ([panel runModal] == NSModalResponseOK) {
-        NSMutableArray *paths = [NSMutableArray array];
-        for (NSURL *u in panel.URLs) [paths addObject:u.path];
-        [self addFiles:paths];
-    }
+    [self showOpenPanelChooseFiles:YES
+                 chooseDirectories:YES
+                      allowedTypes:@[[UTType typeWithIdentifier:@"public.mp3"],
+                                     [UTType typeWithIdentifier:@"public.directory"]]];
 }
 
 // ---------------------------------------------------------------------------

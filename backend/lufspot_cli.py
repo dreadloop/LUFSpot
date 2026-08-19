@@ -101,17 +101,17 @@ def main(argv):
         _notify("LUFSpot — setup needed", str(exc), alert_if_problem=True)
         return 1
 
-    if dry_run:
-        def _emit_progress(current, total, path, status):
-            print(json.dumps({
-                "type": "progress",
-                "current": current,
-                "total": total,
-                "file": os.path.basename(path),
-                "path": path,
-                "status": status,
-            }), flush=True)
+    def _emit_progress(current, total, path, status):
+        print(json.dumps({
+            "type": "progress",
+            "current": current,
+            "total": total,
+            "file": os.path.basename(path),
+            "path": path,
+            "status": status,
+        }), flush=True)
 
+    if dry_run:
         try:
             preview_rows, output_root = C.preview_paths(
                 args, tools,
@@ -139,16 +139,6 @@ def main(argv):
         }
         print(json.dumps(result, ensure_ascii=False))
         return 0
-
-    def _emit_progress(current, total, path, status):
-        print(json.dumps({
-            "type": "progress",
-            "current": current,
-            "total": total,
-            "file": os.path.basename(path),
-            "path": path,
-            "status": status,
-        }), flush=True)
 
     try:
         rows, output_root = C.process_paths(
