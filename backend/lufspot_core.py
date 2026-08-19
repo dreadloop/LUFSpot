@@ -154,6 +154,17 @@ def _safe_int(val):
         return None
 
 
+def _round_half_away_from_zero(x):
+    """Deterministic rounding: round-half-away-from-zero (not banker's rounding).
+    
+    Python's round() uses round-half-to-even (banker's rounding), which can
+    produce non-deterministic results for values exactly halfway between steps
+    (e.g., -0.5 rounds to 0 instead of -1). This function ensures consistent
+    behavior for gain step calculation.
+    """
+    return int(x + 0.5) if x >= 0 else int(x - 0.5)
+
+
 def _probe_all(path, tools):
     """One ffprobe call returning codec, sample_rate, bit_rate, tags, artwork.
 
@@ -162,7 +173,7 @@ def _probe_all(path, tools):
     """
     cmd = [
         tools["ffprobe"], "-v", "error",
-        "-show_entries", "stream=codec_name,sample_rate,bit_rate,codec_type",
+        "-show_entries", "stream=codec_name,sample_rate,bit_rate,codec_type,disposition,attached_pic",
         "-show_format",
         "-of", "json", path,
     ]
@@ -177,6 +188,9 @@ def _probe_all(path, tools):
     for s in streams:
         if s.get("codec_type") == "audio" and audio is None:
             audio = s
+            disp = s.get("disposition", {})
+            if disp.get("attached_pic") == 1 or s.get("attached_pic") == 1:
+                has_artwork = True
         elif s.get("codec_type") == "video":
             has_artwork = True
     fmt_tags = (data.get("format") or {}).get("tags") or {}
@@ -215,15 +229,14 @@ def measure_integrated_lufs(path, tools):
     return float(value)
 
 
-def measure_true_peak(path, tools, mult=2, sr=None):
+def measure_true_peak(path, tools, mult=4, sr=None):
     """Independent true-peak estimate: oversample then measure peak.
 
     This is intentionally a *different* ffmpeg code path from the loudnorm
     integrated-loudness measurement, so the two numbers are independent.
 
-    *mult* is the oversampling factor (default 2 for a good balance of
-    accuracy and performance). 2x oversampling at 48 kHz yields 96 kHz,
-    still well above the original Nyquist and sufficient for inter-sample
+    *mult* is the oversampling factor (default 4 for ITU-R BS.1770 compliance).
+    4x oversampling at 48 kHz yields 192 kHz, sufficient for inter-sample
     true-peak detection within the ±0.3 dB verification tolerance.
 
     If *sr* (sample rate) is already known, pass it to avoid an extra
@@ -254,9 +267,9 @@ def measure_true_peak(path, tools, mult=2, sr=None):
     # maximum across all frames/stages, not the last one.
     value = max(float(p) for p in peaks)
     if math.isinf(value) or math.isnan(value):
-        # Silent or degenerate file: no measurable peak. Return a finite
-        # floor so downstream math (e.g. choose_gain) won't overflow on -inf.
-        return float("-200.0")
+        # Silent or degenerate file: no measurable peak. Return -inf so
+        # downstream math (choose_gain) can explicitly reject boosting.
+        return float("-inf")
     return value
 
 
@@ -303,6 +316,22 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
         reason               human readable explanation
         warnings             list of warning strings
     """
+    # Silent/degenerate file: true peak is -inf, cannot measure peak safely.
+    # Reject any positive gain (boosting) to avoid massive unsafe amplification.
+    if true_peak_dbtp == float("-inf") or math.isinf(true_peak_dbtp):
+        ideal = TARGET_LUFS - integrated_lufs
+        warnings = []
+        if ideal > 0:
+            warnings.append("silent or degenerate audio; cannot measure true peak, boost rejected")
+        return {
+            "ideal_gain_db": ideal,
+            "peak_limited_max_db": 0.0,
+            "steps": 0 if ideal >= 0 else _round_half_away_from_zero(ideal / STEP_DB),
+            "status": "PEAK_LIMITED" if ideal > 0 else "NORMALIZED",
+            "reason": "silent or degenerate audio; cannot measure true peak",
+            "warnings": warnings,
+        }
+
     ideal = TARGET_LUFS - integrated_lufs
     peak_limited_max = PEAK_CEILING_DBTP - true_peak_dbtp
     warnings = []
@@ -341,10 +370,9 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
     if desired <= 0:
         # Attenuation (or no change). Attenuation can never violate the peak
         # rule, so we simply pick the 1.5 dB step closest to the target.
-        # NOTE: round() uses banker's rounding (round-half-to-even), which is
-        # acceptable here because STEP_DB (1.5) rarely lands exactly on 0.5
-        # boundaries and the resulting 1-step difference is within tolerance.
-        steps = round(desired / STEP_DB)
+        # Use deterministic rounding (half-away-from-zero) to avoid banker's
+        # rounding ambiguity at exact half-step boundaries.
+        steps = _round_half_away_from_zero(desired / STEP_DB)
         plan["steps"] = steps  # <= 0
         if steps == 0:
             plan["status"] = "ALREADY_OPTIMAL"
@@ -371,7 +399,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
         return plan
 
     max_steps = int(math.floor(peak_limited_max / STEP_DB))
-    desired_steps = round(desired / STEP_DB)
+    desired_steps = _round_half_away_from_zero(desired / STEP_DB)
     steps = min(desired_steps, max_steps)
 
     plan["steps"] = steps
