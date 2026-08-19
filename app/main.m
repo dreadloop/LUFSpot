@@ -1105,8 +1105,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             NSUInteger i = rowNum.unsignedIntegerValue;
             self.fileList[i].status = status;
             NSIndexSet *rows = [NSIndexSet indexSetWithIndex:i];
-            [self.tableView reloadDataForRowIndexes:rows
-                                      columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+            NSIndexSet *cols = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.tableView.numberOfColumns)];
+            [self.tableView reloadDataForRowIndexes:rows columnIndexes:cols];
         }
     }
 
@@ -1143,8 +1143,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     }
 
     NSIndexSet *rows = [NSIndexSet indexSetWithIndex:i];
-    [self.tableView reloadDataForRowIndexes:rows
-                              columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+    NSIndexSet *cols = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.tableView.numberOfColumns)];
+    [self.tableView reloadDataForRowIndexes:rows columnIndexes:cols];
 
     NSNumber *current = dict[@"current"];
     NSNumber *total = dict[@"total"];
