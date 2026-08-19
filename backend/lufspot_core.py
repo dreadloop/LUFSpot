@@ -66,6 +66,18 @@ TP_TOL_DB = 0.30             # true peak may slightly exceed ceiling by this
 # so we compare the absolute peak error instead.
 REENCODE_ABS_TOL = 0.05
 
+# Decoded-audio comparison stride (keep memory usage bounded when comparing
+# two full-length decoded streams for re-encode detection).
+REENCODE_SAMPLE_STEP = 200_000
+
+# Allowed bitrate difference (bps) between original and result in verification.
+# MP3 gain application does not change the bitstream, so a large delta indicates
+# something went wrong.
+BITRATE_TOL_BPS = 2_000
+
+# Maximum number of characters kept from a subprocess error message.
+ERROR_SNIPPET_LEN = 600
+
 HOMEBREW_PATHS = [
     "/opt/homebrew/bin",
     "/usr/local/bin",
@@ -381,7 +393,7 @@ def apply_lossless_gain(src, dst, steps, tools):
         if os.path.exists(tmp):
             os.remove(tmp)
         raise ToolError("mp3rgain failed: "
-                        + proc.stderr.decode("utf-8", "replace")[:600])
+                        + proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN])
     if not os.path.exists(tmp):
         raise ToolError("mp3rgain produced no output")
     os.replace(tmp, dst)
@@ -431,7 +443,7 @@ def no_reencode_detected(original, result, expected_gain_db, tools):
     if n == 0:
         return True
     g = 10 ** (expected_gain_db / 20.0)
-    step = max(1, n // 200000)
+    step = max(1, n // REENCODE_SAMPLE_STEP)
     a_arr = np.frombuffer(a_raw[:n * 4], dtype=np.float32)[::step]
     b_arr = np.frombuffer(b_raw[:n * 4], dtype=np.float32)[::step]
     max_diff = float(np.max(np.abs(b_arr - a_arr * g)))
@@ -457,7 +469,7 @@ def verify(original, result, plan, tools):
     checks["bitrate_same"] = (
         o_probe.get("bit_rate") is not None
         and r_probe.get("bit_rate") is not None
-        and abs(r_probe["bit_rate"] - o_probe["bit_rate"]) < 2000
+        and abs(r_probe["bit_rate"] - o_probe["bit_rate"]) < BITRATE_TOL_BPS
     )
 
     a = analyze(result, tools, _probed_info=r_probe)

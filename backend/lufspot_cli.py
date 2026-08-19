@@ -21,6 +21,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lufspot_core as C  # noqa: E402
 
+APP_NAME = "LUFSpot"
+
 
 def _decode_drop_args(args):
     """macOS may hand us file:// URLs or plain POSIX paths; accept both."""
@@ -88,8 +90,8 @@ def main(argv):
     args = paths
     if not args:
         _notify(
-            "LUFSpot",
-            "Drop MP3 files or folders onto the LUFSpot icon to normalize "
+            APP_NAME,
+            f"Drop MP3 files or folders onto the {APP_NAME} icon to normalize "
             "them for Spotify Local Files.",
             alert_if_problem=True,
         )
@@ -98,7 +100,7 @@ def main(argv):
     try:
         tools = C.find_tools()
     except C.ToolError as exc:
-        _notify("LUFSpot — setup needed", str(exc), alert_if_problem=True)
+        _notify(f"{APP_NAME} \u2014 setup needed", str(exc), alert_if_problem=True)
         return 1
 
     def _emit_progress(current, total, path, status):
@@ -118,7 +120,7 @@ def main(argv):
                 on_progress=_emit_progress if progress else None,
             )
         except Exception as exc:  # noqa: BLE001
-            _notify("LUFSpot — error", str(exc), alert_if_problem=True)
+            _notify(f"{APP_NAME} \u2014 error", str(exc), alert_if_problem=True)
             print(json.dumps({
                 "type": "error",
                 "error": str(exc),
@@ -130,7 +132,7 @@ def main(argv):
             counts[r["status"]] = counts.get(r["status"], 0) + 1
         result = {
             "type": "result",
-            "output_root": output_root,
+            "output_path": output_root,
             "files": [
                 {k: v for k, v in r.items() if k in C.PREVIEW_COLUMNS}
                 for r in preview_rows
@@ -146,12 +148,12 @@ def main(argv):
             on_progress=_emit_progress if progress else None,
         )
     except Exception as exc:  # noqa: BLE001
-        _notify("LUFSpot — error", str(exc), alert_if_problem=True)
+        _notify(f"{APP_NAME} \u2014 error", str(exc), alert_if_problem=True)
         return 1
 
     os.makedirs(output_root, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    report_path = os.path.join(output_root, "LUFSpot_report_%s.csv" % stamp)
+    report_path = os.path.join(output_root, f"{APP_NAME}_report_{stamp}.csv")
     C.write_csv(report_path, rows)
 
     counts, summary = C.summarize(rows)
@@ -168,7 +170,7 @@ def main(argv):
     print(result_line)
 
     if not no_notify:
-        _notify("LUFSpot", summary, alert_if_problem=(failures > 0 or warnings > 0))
+        _notify(APP_NAME, summary, alert_if_problem=(failures > 0 or warnings > 0))
 
     return 0
 

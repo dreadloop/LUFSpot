@@ -36,9 +36,6 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
 @class AppDelegate;
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-
 @interface DropView : NSView
 @property (nonatomic, assign) BOOL highlight;
 @property (nonatomic, assign) BOOL cachedDragResult;
@@ -675,7 +672,14 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+    }
 }
 
 - (void)applyLayoutConstraints:(NSView *)content {
@@ -846,31 +850,33 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 - (void)addFolderContents:(NSString *)folderPath {
     NSString *fp = folderPath;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:fp];
-        NSMutableArray *found = [NSMutableArray array];
-        NSString *fileName;
-        while ((fileName = [enumerator nextObject])) {
-            BOOL isDir = NO;
-            NSString *fullPath = [fp stringByAppendingPathComponent:fileName];
-            [fm fileExistsAtPath:fullPath isDirectory:&isDir];
-            if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"]) {
-                [found addObject:fullPath];
-            }
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            for (NSString *path in found) {
-                if (![self alreadyHasFile:path]) {
-                    [self.fileList addObject:[FileEntry withPath:path]];
-                    [self.pathSet addObject:path];
+        @autoreleasepool {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:fp];
+            NSMutableArray *found = [NSMutableArray array];
+            NSString *fileName;
+            while ((fileName = [enumerator nextObject])) {
+                BOOL isDir = NO;
+                NSString *fullPath = [fp stringByAppendingPathComponent:fileName];
+                [fm fileExistsAtPath:fullPath isDirectory:&isDir];
+                if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"]) {
+                    [found addObject:fullPath];
                 }
             }
-            [self rebuildPathIndex];
-            [self.tableView reloadData];
-            [self removeBtn].enabled = self.fileList.count > 0;
-            [self updateStatusForCount];
-            [self switchToReviewMode];
-        });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                for (NSString *path in found) {
+                    if (![self alreadyHasFile:path]) {
+                        [self.fileList addObject:[FileEntry withPath:path]];
+                        [self.pathSet addObject:path];
+                    }
+                }
+                [self rebuildPathIndex];
+                [self.tableView reloadData];
+                [self removeBtn].enabled = self.fileList.count > 0;
+                [self updateStatusForCount];
+                [self switchToReviewMode];
+            });
+        }
     });
 }
 
@@ -1104,6 +1110,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (void)taskDidTerminate:(NSTask *)t stderrData:(NSData *)errData {
+    __weak typeof(self) weakSelf = self;
     NSFileHandle *fh = [t.standardOutput fileHandleForReading];
     [[NSNotificationCenter defaultCenter] removeObserver:self
                                                     name:NSFileHandleReadCompletionNotification
@@ -1141,19 +1148,19 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self setBusy:NO];
+            [weakSelf setBusy:NO];
             if (cancelled) {
-                [self cancelCompleted];
+                [weakSelf cancelCompleted];
             } else {
-                [self showResult:outStr ? outStr : @"(no output)"];
+                [weakSelf showResult:outStr ? outStr : @"(no output)"];
             }
         });
     } else {
         // Dry run: normally the result handler clears busy, but a cancelled
         // (terminated) dry run never emits a result, so reset state here.
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self setBusy:NO];
-            [self updateStatusForCount];
+            [weakSelf setBusy:NO];
+            [weakSelf updateStatusForCount];
         });
     }
     self.taskOutputBuffer = nil;
@@ -1294,7 +1301,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
 - (void)handleDryRunResultFromDict:(NSDictionary *)dict {
     NSArray *files = dict[@"files"];
-    self.outputRoot = dict[@"output_root"];
+    self.outputRoot = dict[@"output_path"];
 
     // Match results back to fileList by input_path
     NSMutableDictionary *lookup = [NSMutableDictionary dictionary];
@@ -1394,5 +1401,3 @@ int main(int argc, const char *argv[]) {
     }
     return 0;
 }
-
-#pragma clang diagnostic pop
