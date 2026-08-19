@@ -1,3 +1,3 @@
 input_path,output_path,original_lufs,original_tp,ideal_gain_db,peak_limited_max_gain_db,actual_mp3_gain_db,resulting_lufs,resulting_tp,status,warnings
-/Music/Library/Artist/Album/Loud_Track.mp3,/Music/Spotify Normalized/Artist/Album/Loud_Track.mp3,-22.45,-18.77,+8.45,+17.77,+9.00,-13.45,-9.74,NORMALIZED,
-/Music/Library/Artist/Album/Quiet_Track.mp3,/Music/Spotify Normalized/Artist/Album/Quiet_Track.mp3,-36.05,-32.30,+22.05,+31.30,+22.50,-13.45,-9.73,NORMALIZED,
+/Music/Library/Artist/Album/Loud_Track.mp3,/Music/Spotify Normalized/Artist/Album/Loud_Track.mp3,-22.45,-18.77,+8.45,+17.77,+9.00,-13.45,-9.74,NORMAL,
+/Music/Library/Artist/Album/Quiet_Track.mp3,/Music/Spotify Normalized/Artist/Album/Quiet_Track.mp3,-36.05,-32.30,+22.05,+31.30,+22.50,-13.45,-9.73,NORMAL,

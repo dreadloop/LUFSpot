@@ -71,8 +71,7 @@ You can keep dropping more files into the window; close the window to quit.
 4. When finished, a macOS notification shows the result, e.g.:
 
    ```
-   53 files scanned — 41 normalized — 10 already optimal
-   — 0 peak-limited — 2 skipped — 0 warnings — 0 failures
+   53 files scanned — 41 ready — 10 normal — 0 peak-limited (partial) — 2 peak-limited (capped) — 2 skipped — 0 warnings — 0 failed
    ```
 
 5. A machine-readable **CSV report** is written alongside the output, e.g.
@@ -152,13 +151,12 @@ ffprobe -show_entries stream=codec_name,bit_rate,sample_rate Song_norm.mp3
 
 | Status | Meaning |
 | --- | --- |
-| `NORMALIZED` | Gain applied (attenuation or safe boost). |
-| `ALREADY_OPTIMAL` | Within tolerance of −14 LUFS; no change made. |
-| `PEAK_LIMITED` | Would need a boost, but the true peak would exceed −1 dBTP, so it was left alone (or only safely boosted). |
-| `SKIPPED` | Not an MP3 (e.g. a `.txt` inside a dropped folder). |
-| `ANALYSIS_FAILED` | The file could not be decoded/measured. Source left untouched. |
-| `PROCESSING_FAILED` | Gain application failed. Source left untouched. |
-| `VERIFICATION_FAILED` | The result failed a post-change check (gain/peak/metadata/re-encode). Original is intact; inspect the output. |
+| `READY` | Dry-run: safe gain application will happen if applied. |
+| `NORMAL` | Track doesn't need changes, or normalization completed. |
+| `LIMITED_INC` | Peak limited but can still be safely partially boosted. |
+| `LIMITED_DONE` | Peak limited, cannot be further modified without clipping. |
+| `FAILED` | Track couldn't be decoded, measured, or verification failed. |
+| `SKIPPED` | Not an MP3 (e.g. a `.txt` inside a dropped folder) or input file not found. |
 
 ---
 
