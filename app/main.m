@@ -402,7 +402,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                                   defer:NO];
     self.window.title = @"LUFSpot";
     self.window.releasedWhenClosed = NO;
-    self.window.minSize = NSMakeSize(520, 340);
+    self.window.minSize = NSMakeSize(560, 340);
     NSView *content = self.window.contentView;
 
     self.fileList = [NSMutableArray array];
@@ -419,7 +419,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     // Table with scroll
     self.scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 74, 540, 340)];
     self.scrollView.hasVerticalScroller = YES;
-    self.scrollView.hasHorizontalScroller = NO;
+    self.scrollView.hasHorizontalScroller = YES;
     self.scrollView.autohidesScrollers = YES;
     self.scrollView.borderType = NSBezelBorder;
     self.scrollView.focusRingType = NSFocusRingTypeNone;
@@ -433,10 +433,20 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
+    // The table view is managed as the scroll view's document view, so its frame
+    // is set by NSScrollView directly. Leaving translatesAutoresizingMaskIntoConstraints
+    // at its default YES would create auto-layout width constraints from the
+    // table's initial frame (536px), which conflicts with the scroll view's
+    // narrower content area (~523px after the vertical scroller). During
+    // reloadData — especially after a modal alert dismissal in the Apply path —
+    // this conflict is detected and resolved by the auto-layout engine growing
+    // the window horizontally. Setting this to NO lets the scroll view own the
+    // document view's frame without auto-layout interference.
+    self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSTableColumn *colName = [[NSTableColumn alloc] initWithIdentifier:@"name"];
     colName.title = @"File";
-    colName.width = 200;
+    colName.width = 175;
     colName.minWidth = 120;
     colName.resizingMask = NSTableColumnAutoresizingMask | NSTableColumnUserResizingMask;
     [self.tableView addTableColumn:colName];
@@ -531,6 +541,12 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [self.statusLabel setFont:[NSFont systemFontOfSize:11]];
     [self.statusLabel setTextColor:[NSColor secondaryLabelColor]];
     [self.statusLabel setLineBreakMode:NSLineBreakByTruncatingTail];
+    // Prevent the long "Apply complete — ..." summary from expanding the window:
+    // the label's intrinsic content size is the full text width; with low
+    // hugging priority, auto-layout compresses it (truncating with tail
+    // ellipsis) instead of growing the window to fit.
+    [self.statusLabel setContentHuggingPriority:NSLayoutPriorityDefaultLow
+                                 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [self.reviewModeView addSubview:self.statusLabel];
 
     // Spinner
@@ -647,6 +663,16 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [self.reviewModeView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[status]->=4-[spin]-20-|"
                                                 options:0 metrics:nil views:rv]];
+    // Cap status label width so long apply summaries truncate (via tail ellipsis)
+    // instead of expanding the window. 450pt ≈ 60–70 chars at 11pt font.
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.statusLabel
+                                     attribute:NSLayoutAttributeWidth
+                                     relatedBy:NSLayoutRelationLessThanOrEqual
+                                        toItem:nil
+                                     attribute:NSLayoutAttributeNotAnAttribute
+                                    multiplier:1.0
+                                      constant:450]];
     [self.reviewModeView addConstraint:
         [NSLayoutConstraint constraintWithItem:self.spinner attribute:NSLayoutAttributeCenterY
                                      relatedBy:NSLayoutRelationEqual toItem:self.statusLabel
