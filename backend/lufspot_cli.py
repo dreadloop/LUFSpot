@@ -177,7 +177,6 @@ def main(argv):
     }, ensure_ascii=False)
     print(result_line)
 
-    full = "%s\n\nOutput: %s\nReport: %s" % (summary, output_root, report_path)
     if not no_notify:
         _notify("LUFSpot", summary, alert_if_problem=(failures > 0 or warnings > 0))
 

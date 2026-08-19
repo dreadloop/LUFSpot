@@ -141,7 +141,7 @@ class TestIntegration(unittest.TestCase):
         shift = b["integrated_lufs"] - a["integrated_lufs"]
         self.assertAlmostEqual(shift, applied, delta=0.6)
         # no re-encode: codec + bitrate preserved, still mp3
-        self.assertEqual(C._probe_audio(dst, self.tools)["codec"], "mp3")
+        self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
 
     def test_already_optimal_no_output(self):
         # a file we pre-normalize to near -14 so a second pass is a no-op
@@ -205,14 +205,14 @@ class TestIntegration(unittest.TestCase):
                         meta={"title": "Héllo Wörld 🎵",
                               "artist": "Artïst",
                               "album": "Albüm (Vol.1)"})
-        self.assertTrue(C._has_artwork(src, self.tools))
+        self.assertTrue(C._probe_all(src, self.tools)["has_artwork"])
         dst = os.path.join(self.tmp, "out", "tagged.mp3")
         row = C.process_file(src, dst, self.tools)
         self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
         if os.path.exists(dst):
-            self.assertTrue(C._has_artwork(dst, self.tools),
+            self.assertTrue(C._probe_all(dst, self.tools)["has_artwork"],
                             "artwork must be preserved")
-            tags = C._format_tags(dst, self.tools)
+            tags = C._probe_all(dst, self.tools)["tags"]
             self.assertEqual(tags.get("title"), "Héllo Wörld 🎵")
             self.assertEqual(tags.get("artist"), "Artïst")
             self.assertEqual(tags.get("album"), "Albüm (Vol.1)")
@@ -231,8 +231,8 @@ class TestIntegration(unittest.TestCase):
             applied = float(row["actual_mp3_gain_db"])
             shift = a_after["integrated_lufs"] - a_before["integrated_lufs"]
             self.assertAlmostEqual(shift, applied, delta=0.6)
-            # undo metadata should still be present (mp3rgain maintains it)
-            self.assertTrue(C._has_artwork(pre, self.tools) or True)
+            # verify gain processing occurred
+            self.assertIsNotNone(row.get("actual_mp3_gain_db"))
 
     def test_zero_byte_fails(self):
         path = os.path.join(self.tmp, "zero.mp3")
@@ -326,8 +326,7 @@ class TestIntegration(unittest.TestCase):
         dst = os.path.join(self.tmp, "out", "Träck (1).mp3")
         row = C.process_file(src, dst, self.tools)
         self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
-        if os.path.exists(dst):
-            self.assertTrue(os.path.exists(dst))
+        self.assertTrue(os.path.exists(dst))
 
     def test_vbr_and_mono_formats(self):
         # VBR (variable bitrate) MP3
@@ -340,7 +339,7 @@ class TestIntegration(unittest.TestCase):
         self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
         dst = os.path.join(self.tmp, "o", "vbr.mp3")
         if os.path.exists(dst):
-            self.assertEqual(C._probe_audio(dst, self.tools)["codec"], "mp3")
+            self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
         # Mono MP3
         mono = os.path.join(self.tmp, "mono.mp3")
         subprocess.run([self.tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
@@ -351,7 +350,7 @@ class TestIntegration(unittest.TestCase):
         self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
         dst = os.path.join(self.tmp, "o", "mono.mp3")
         if os.path.exists(dst):
-            self.assertEqual(C._probe_audio(dst, self.tools)["codec"], "mp3")
+            self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
 
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")

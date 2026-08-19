@@ -188,20 +188,6 @@ def measure_integrated_lufs(path, tools):
     return float(value)
 
 
-def _probe_sample_rate(path, tools):
-    """Get sample rate via ffprobe. Kept for backward compatibility."""
-    cmd = [
-        tools["ffprobe"], "-v", "error",
-        "-show_entries", "stream=sample_rate",
-        "-select_streams", "a:0", "-of", "csv=p=0", path,
-    ]
-    proc = _run(tools, cmd)
-    out = proc.stdout.decode().strip()
-    if not out:
-        raise ToolError("could not read sample rate")
-    return int(out.splitlines()[0])
-
-
 def measure_true_peak(path, tools, mult=2, sr=None):
     """Independent true-peak estimate: oversample then measure peak.
 
@@ -217,7 +203,16 @@ def measure_true_peak(path, tools, mult=2, sr=None):
     ffprobe call.
     """
     if sr is None:
-        sr = _probe_sample_rate(path, tools)
+        cmd = [
+            tools["ffprobe"], "-v", "error",
+            "-show_entries", "stream=sample_rate",
+            "-select_streams", "a:0", "-of", "csv=p=0", path,
+        ]
+        proc = _run(tools, cmd)
+        out = proc.stdout.decode().strip()
+        if not out:
+            raise ToolError("could not read sample rate")
+        sr = int(out.splitlines()[0])
     osr = sr * mult
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-nostats", "-i", path,
@@ -397,39 +392,7 @@ def apply_lossless_gain(src, dst, steps, tools):
 # Verification
 # ---------------------------------------------------------------------------
 
-def _probe_audio(path, tools):
-    """Return {codec, sample_rate, bit_rate} for a file.
 
-    Backward-compatible wrapper around ``_probe_all``.
-    """
-    info = _probe_all(path, tools)
-    return {
-        "codec": info["codec"],
-        "sample_rate": info["sample_rate"],
-        "bit_rate": info["bit_rate"],
-    }
-
-
-def _format_tags(path, tools):
-    """Return {tag_key: tag_value} dict. Backward-compatible wrapper."""
-    return _probe_all(path, tools)["tags"]
-
-
-def _has_artwork(path, tools):
-    """Return True if the file contains a video stream (artwork)."""
-    return _probe_all(path, tools)["has_artwork"]
-
-
-def compare_metadata(original, result, tools):
-    """Return (ok, missing_tag_keys). Artwork presence must be preserved."""
-    ot = _format_tags(original, tools)
-    rt = _format_tags(result, tools)
-    missing = [
-        k for k in ot
-        if k not in IGNORE_TAGS and (k not in rt or rt[k] != ot[k])
-    ]
-    art_ok = (not _has_artwork(original, tools)) or _has_artwork(result, tools)
-    return (len(missing) == 0 and art_ok, missing)
 
 
 def _decode_raw(path, tools, rate=32000, max_duration=2):
