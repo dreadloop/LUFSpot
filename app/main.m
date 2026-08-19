@@ -13,6 +13,7 @@
 #import <Cocoa/Cocoa.h>
 #import <signal.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <UserNotifications/UserNotifications.h>
 
 // ---------------------------------------------------------------------------
 #pragma mark - Shared pasteboard helpers
@@ -205,7 +206,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 #pragma mark - AppDelegate
 // ---------------------------------------------------------------------------
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, UNUserNotificationCenterDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSMutableArray *pendingFiles;
 
@@ -266,6 +267,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 // ---------------------------------------------------------------------------
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
+    [self setupNotifications];
     [self buildMenu];
     [self buildWindow];
     if (self.pendingFiles.count) {
@@ -273,6 +275,26 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         self.pendingFiles = nil;
         [self addFiles:p];
     }
+}
+
+- (void)setupNotifications {
+    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+    center.delegate = self;
+    [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                          completionHandler:^(BOOL granted, NSError * _Nullable error) {
+        if (!granted) {
+            NSLog(@"LUFSpot: Notification permission denied");
+        }
+    }];
+    UNNotificationAction *openFolderAction = [UNNotificationAction actionWithIdentifier:@"OPEN_FOLDER"
+        title:@"Open Output Folder" options:UNNotificationActionOptionForeground];
+    UNNotificationAction *openReportAction = [UNNotificationAction actionWithIdentifier:@"OPEN_REPORT"
+        title:@"Open Report" options:UNNotificationActionOptionForeground];
+    UNNotificationAction *showAppAction = [UNNotificationAction actionWithIdentifier:@"SHOW_APP"
+        title:@"Show App" options:UNNotificationActionOptionForeground];
+    UNNotificationCategory *category = [UNNotificationCategory categoryWithIdentifier:@"APPLY_COMPLETE"
+        actions:@[showAppAction, openFolderAction, openReportAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
+    [center setNotificationCategories:[NSSet setWithObject:category]];
 }
 
 - (void)buildMenu {
@@ -1403,22 +1425,16 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         if ([e.status hasSuffix:@"FAILED"]) { hasFailures = YES; break; }
     }
 
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = hasFailures ? @"LUFSpot \u2014 completed with errors" : @"LUFSpot \u2014 done";
-    alert.informativeText = outStr;
-    alert.alertStyle = hasFailures ? NSAlertStyleWarning : NSAlertStyleInformational;
+    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+    content.title = hasFailures ? @"LUFSpot \u2014 completed with errors" : @"LUFSpot \u2014 done";
+    content.body = outStr;
+    content.sound = [UNNotificationSound defaultSound];
+    content.categoryIdentifier = @"APPLY_COMPLETE";
+    content.userInfo = @{@"outputPath": outPath ?: @"", @"reportPath": repPath ?: @""};
 
-    NSButton *openFolderBtn = nil, *openReportBtn = nil;
-    if (outPath.length) openFolderBtn = [alert addButtonWithTitle:@"Open Output Folder"];
-    if (repPath.length) openReportBtn = [alert addButtonWithTitle:@"Open Report"];
-    [alert addButtonWithTitle:@"OK"];
-
-    NSModalResponse resp = [alert runModal];
-    if (openReportBtn && resp == NSAlertFirstButtonReturn + 1) {
-        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:repPath]];
-    } else if (openFolderBtn && resp == NSAlertFirstButtonReturn) {
-        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
-    }
+    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
+        content:content trigger:nil];
+    [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
 
     // Keep the file list intact so the user can review results or re-apply.
     self.applyDone = YES;
@@ -1436,6 +1452,25 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     alert.messageText = title;
     alert.informativeText = message;
     [alert runModal];
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    NSDictionary *userInfo = response.notification.request.content.userInfo;
+    NSString *outPath = userInfo[@"outputPath"];
+    NSString *repPath = userInfo[@"reportPath"];
+    NSString *action = response.actionIdentifier;
+
+    if ([action isEqualToString:@"SHOW_APP"] || [action isEqualToString:UNNotificationDefaultActionIdentifier]) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.window makeKeyAndOrderFront:nil];
+    } else if ([action isEqualToString:@"OPEN_FOLDER"] && outPath.length) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
+    } else if ([action isEqualToString:@"OPEN_REPORT"] && repPath.length) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:repPath]];
+    }
+    completionHandler();
 }
 
 @end
