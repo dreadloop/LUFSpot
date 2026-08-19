@@ -51,20 +51,38 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>11.0</string>
     <key>CFBundleIconFile</key>
     <string>appicon</string>
-    <key>LSItemContentTypes</key>
+    <key>CFBundleDocumentTypes</key>
     <array>
-        <string>public.item</string>
-        <string>public.content</string>
-        <string>public.data</string>
-        <string>public.audio</string>
-        <string>public.mp3</string>
-        <string>public.directory</string>
-        <string>public.folder</string>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Audio File</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.mp3</string>
+                <string>public.audio</string>
+                <string>public.item</string>
+                <string>public.content</string>
+                <string>public.data</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Folder</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.directory</string>
+                <string>public.folder</string>
+            </array>
+        </dict>
     </array>
-    <key>CFBundleTypeRole</key>
-    <string>Viewer</string>
-    <key>LSHandlerRank</key>
-    <string>Alternate</string>
 </dict>
 </plist>
 PLIST
