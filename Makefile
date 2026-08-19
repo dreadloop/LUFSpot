@@ -1,0 +1,112 @@
+# LUFSpot Makefile
+# Common development commands for testing and code quality.
+#
+# Usage:
+#   make test          # Run all tests (unit + integration)
+#   make test-fast     # Run only unit tests (no ffmpeg needed)
+#   make test-integration  # Run integration tests (needs ffmpeg/mp3rgain)
+#   make test-properties   # Run property-based tests (slow)
+#   make test-all      # Run everything including slow tests
+#   make cov           # Run tests with coverage report
+#   make lint          # Run ruff linter
+#   make fmt           # Auto-format with ruff
+#   make typecheck     # Run mypy type checker
+#   make mutate        # Run mutation testing (slow)
+#   make check         # Run lint + typecheck + test-fast
+#   make install-dev   # Install dev dependencies
+#   make clean         # Clean test artifacts
+
+.PHONY: help test test-fast test-integration test-properties test-all cov lint fmt typecheck mutate check install-dev clean
+
+# Default target
+help:
+	@echo "LUFSpot Development Commands"
+	@echo ""
+	@echo "Testing:"
+	@echo "  make test              - Run all tests (unit + integration)"
+	@echo "  make test-fast         - Run unit tests only (< 5s, no ffmpeg)"
+	@echo "  make test-integration  - Run integration tests (needs ffmpeg/mp3rgain)"
+	@echo "  make test-properties   - Run Hypothesis property tests (slow)"
+	@echo "  make test-all          - Run everything including slow tests"
+	@echo "  make cov               - Run tests with coverage report"
+	@echo ""
+	@echo "Code Quality:"
+	@echo "  make lint              - Run ruff linter"
+	@echo "  make fmt               - Auto-format code with ruff"
+	@echo "  make typecheck         - Run mypy type checker"
+	@echo "  make mutate            - Run mutation testing (slow, ~5min)"
+	@echo ""
+	@echo "Combined:"
+	@echo "  make check             - lint + typecheck + test-fast"
+	@echo ""
+	@echo "Setup:"
+	@echo "  make install-dev       - Install dev dependencies"
+	@echo "  make clean             - Clean test artifacts"
+
+# ---------------------------------------------------------------------------
+# Testing
+# ---------------------------------------------------------------------------
+
+# Fast tests: unit tests only, no external tools needed
+test-fast:
+	python -m pytest tests/ -m "unit" -x -q --tb=short
+
+# Integration tests: require ffmpeg/mp3rgain
+test-integration:
+	python -m pytest tests/ -m "integration" -x -q --tb=short
+
+# Property-based tests (slow)
+test-properties:
+	python -m pytest tests/test_properties.py -x -v --tb=short
+
+# All tests including slow
+test-all:
+	python -m pytest tests/ -x --tb=short
+
+# Default test: unit + integration (skip slow)
+test: test-fast test-integration
+
+# Coverage report
+cov:
+	python -m pytest tests/ -m "not slow" --cov=backend --cov-report=term-missing --cov-report=html
+
+# ---------------------------------------------------------------------------
+# Code Quality
+# ---------------------------------------------------------------------------
+
+# Lint with ruff
+lint:
+	python -m ruff check backend/ tests/
+
+# Format with ruff
+fmt:
+	python -m ruff format backend/ tests/
+
+# Type check with mypy
+typecheck:
+	python -m mypy backend/
+
+# Mutation testing (slow - runs tests many times)
+mutate:
+	python -m mutmut run --paths-to-mutate=backend/lufspot_core.py --tests-dir=tests/ --runner="python -m pytest tests/ -x --tb=short -q"
+	python -m mutmut results
+
+# Combined check
+check: lint typecheck test-fast
+
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
+
+install-dev:
+	pip install -r requirements-dev.txt
+
+# ---------------------------------------------------------------------------
+# Cleanup
+# ---------------------------------------------------------------------------
+
+clean:
+	rm -rf .pytest_cache .hypothesis .mypy_cache .ruff_cache htmlcov
+	find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+	find . -type f -name "*.pyc" -delete 2>/dev/null || true
+	rm -f .coverage coverage.xml

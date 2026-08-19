@@ -27,6 +27,7 @@ Performance notes:
 """
 
 from __future__ import annotations
+
 import concurrent.futures
 import csv
 import json
@@ -39,9 +40,9 @@ import struct
 import subprocess
 import tempfile
 import threading
+
 try:
     from mutagen.id3 import ID3, ID3NoHeaderError
-    from mutagen.mp3 import MP3
     MUTAGEN_AVAILABLE = True
 except Exception:
     MUTAGEN_AVAILABLE = False
@@ -116,7 +117,7 @@ class ToolError(Exception):
 # Tool discovery
 # ---------------------------------------------------------------------------
 
-def find_tools():
+def find_tools() -> dict[str, str | dict[str, str]]:
     """Locate ffmpeg / ffprobe / mp3rgain.
 
     Platform-agnostic: the system ``PATH`` is searched first (so a tool
@@ -127,7 +128,7 @@ def find_tools():
     env = dict(os.environ)
     search_path = os.pathsep.join([env.get("PATH", "")] + HOMEBREW_PATHS)
     env["PATH"] = search_path
-    tools = {}
+    tools: dict[str, str | dict[str, str]] = {}
     for name in ("ffmpeg", "ffprobe", "mp3rgain"):
         path = shutil.which(name, path=search_path)
         if not path:
@@ -433,7 +434,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
 # immediately without unwinding the stack). Guarded by a lock because
 # apply_lossless_gain may run in a ThreadPoolExecutor worker while the signal
 # handler runs on the main thread.
-_inflight_tmps = set()
+_inflight_tmps: set[str] = set()
 _inflight_lock = threading.Lock()
 
 
@@ -531,8 +532,10 @@ def _decode_raw_stream(path, tools):
         yield chunk
     proc.wait()
     if proc.returncode != 0:
-        stderr = proc.stderr.read().decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
-        raise ToolError("decode failed: " + stderr)
+        stderr_text = ""
+        if proc.stderr is not None:
+            stderr_text = proc.stderr.read().decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+        raise ToolError("decode failed: " + stderr_text)
 
 
 def _get_sample_rate(path, tools):
@@ -1052,7 +1055,7 @@ def _build_destinations(paths, output_root=None):
     items, computed_output_root = _collect_items(paths, output_root)
     output_root = output_root or computed_output_root
     destinations = []
-    used = set()
+    used: set[str] = set()
     for fp, cr in items:
         rel = os.path.relpath(fp, cr)
         dst = os.path.join(output_root, rel)
@@ -1129,9 +1132,9 @@ def write_csv(report_path, rows):
             w.writerow(row)
 
 
-def summarize(rows):
+def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:
     """Return a (counts_dict, human_summary_string) tuple."""
-    counts = {}
+    counts: dict[str, int] = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     total = len(rows)

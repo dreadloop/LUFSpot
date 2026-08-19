@@ -1,0 +1,18 @@
+# Development dependencies for LUFSpot
+# Install with: pip install -r requirements-dev.txt
+
+# Testing
+pytest>=8.0
+pytest-cov>=4.1
+pytest-xdist>=3.5
+pytest-randomly>=3.15
+pytest-instafail>=0.5
+hypothesis>=6.99
+
+# Mutation testing
+mutmut>=2.5
+
+# Code quality
+ruff>=0.6
+mypy>=1.10
+# types-mutagen not available on PyPI; mutagen has inline types since 1.47

@@ -17,7 +17,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lufspot_core as C  # noqa: E402
@@ -149,7 +148,7 @@ def main(argv):
     analysis_cache = None
     if cache_json and not dry_run:
         try:
-            with open(cache_json, "r", encoding="utf-8") as f:
+            with open(cache_json, encoding="utf-8") as f:
                 analysis_cache = json.load(f)
         except Exception:  # noqa: BLE001
             analysis_cache = None
@@ -189,7 +188,7 @@ def main(argv):
             }, ensure_ascii=False), file=sys.stderr)
             return 1
 
-        counts = {}
+        counts: dict[str, int] = {}
         for r in preview_rows:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
         result = {
