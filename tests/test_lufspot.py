@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
 from unittest.mock import patch
@@ -427,6 +428,146 @@ class TestPreview(LUFSpotTestCase):
         self.assertEqual(preview_row["actual_mp3_gain_db"], actual_row["actual_mp3_gain_db"])
         self.assertEqual(preview_row["original_lufs"], actual_row["original_lufs"])
         self.assertEqual(preview_row["original_tp"], actual_row["original_tp"])
+
+
+class TestBatchStreaming(unittest.TestCase):
+    """Cover the _run_batch on_result / on_progress streaming callbacks.
+
+    These tests stub the worker_fn (no ffmpeg needed) so they run anywhere.
+    """
+
+    def _make_dests(self, n):
+        return [("/src/%d.mp3" % i, "/dst/%d.mp3" % i) for i in range(n)]
+
+    def test_on_result_fires_once_per_file_serial(self):
+        dests = self._make_dests(4)
+        seen = []
+
+        def worker(fp, dst, tools, analysis_cache=None):
+            return C._failed_row(fp, dst, "stub")
+
+        C._run_batch(
+            dests, tools={}, worker_fn=worker, max_workers=1,
+            on_progress=None, on_result=lambda r, c, t: seen.append((r, c, t)),
+        )
+        self.assertEqual(len(seen), 4)
+        currents = [c for _, c, _ in seen]
+        self.assertEqual(sorted(currents), [1, 2, 3, 4])
+        for _, _, total in seen:
+            self.assertEqual(total, 4)
+        for row, _, _ in seen:
+            self.assertEqual(row["status"], "FAILED")
+
+    def test_on_result_fires_once_per_file_parallel(self):
+        dests = self._make_dests(6)
+        seen = []
+        seen_lock = threading.Lock()
+
+        def worker(fp, dst, tools, analysis_cache=None):
+            return C._blank_row(fp, dst)
+
+        def collect(r, c, t):
+            with seen_lock:
+                seen.append((r, c, t))
+
+        C._run_batch(
+            dests, tools={}, worker_fn=worker, max_workers=4,
+            on_progress=None, on_result=collect,
+        )
+        self.assertEqual(len(seen), 6)
+        with seen_lock:
+            currents = sorted(c for _, c, _ in seen)
+        self.assertEqual(currents, [1, 2, 3, 4, 5, 6])
+
+    def test_on_result_fires_for_worker_exception(self):
+        dests = self._make_dests(3)
+        seen = []
+
+        def worker(fp, dst, tools, analysis_cache=None):
+            if fp.endswith("1.mp3"):
+                raise RuntimeError("boom")
+            return C._blank_row(fp, dst)
+
+        C._run_batch(
+            dests, tools={}, worker_fn=worker, max_workers=1,
+            on_progress=None, on_result=lambda r, c, t: seen.append(r),
+        )
+        self.assertEqual(len(seen), 3)
+        failed = [r for r in seen if r["status"] == "FAILED"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("boom", failed[0]["warnings"])
+
+    def test_on_result_exception_does_not_abort_batch(self):
+        dests = self._make_dests(3)
+        returned = []
+
+        def worker(fp, dst, tools, analysis_cache=None):
+            row = C._blank_row(fp, dst)
+            returned.append(row)
+            return row
+
+        def broken_on_result(r, c, t):
+            raise RuntimeError("callback explosion")
+
+        rows = C._run_batch(
+            dests, tools={}, worker_fn=worker, max_workers=1,
+            on_progress=None, on_result=broken_on_result,
+        )
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(returned), 3)
+
+    def test_on_progress_and_on_result_share_counter(self):
+        dests = self._make_dests(3)
+        prog = []
+        done = []
+
+        def worker(fp, dst, tools, analysis_cache=None):
+            return C._blank_row(fp, dst)
+
+        C._run_batch(
+            dests, tools={}, worker_fn=worker, max_workers=1,
+            on_progress=lambda c, t, fp, s: prog.append((c, t, fp, s)),
+            on_result=lambda r, c, t: done.append((r, c, t)),
+        )
+        self.assertEqual(len(prog), 3)
+        self.assertEqual(len(done), 3)
+        for i, (c, t, fp, s) in enumerate(prog):
+            self.assertEqual(c, i + 1)
+            self.assertEqual(s, "processing")
+        for i, (_, c, t) in enumerate(done):
+            self.assertEqual(c, i + 1)
+            self.assertEqual(t, 3)
+
+    def test_empty_batch_neither_callback_fires(self):
+        seen = []
+        C._run_batch(
+            [], tools={}, worker_fn=lambda *a, **k: None, max_workers=1,
+            on_progress=lambda *a: seen.append("p"),
+            on_result=lambda *a: seen.append("r"),
+        )
+        self.assertEqual(seen, [])
+
+    def test_on_result_threads_through_preview_paths(self):
+        src = os.path.join(tempfile.mkdtemp(prefix="lufspot_test_"), "x.txt")
+        open(src, "w").close()
+        seen = []
+        try:
+            C.preview_paths([src], tools={}, on_result=lambda r, c, t: seen.append(r))
+        finally:
+            shutil.rmtree(os.path.dirname(src), ignore_errors=True)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["status"], "SKIPPED")
+
+    def test_on_result_threads_through_process_paths(self):
+        src = os.path.join(tempfile.mkdtemp(prefix="lufspot_test_"), "y.txt")
+        open(src, "w").close()
+        seen = []
+        try:
+            C.process_paths([src], tools={}, on_result=lambda r, c, t: seen.append(r))
+        finally:
+            shutil.rmtree(os.path.dirname(src), ignore_errors=True)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["status"], "SKIPPED")
 
 
 if __name__ == "__main__":

@@ -739,11 +739,17 @@ def _collect_items(paths):
 
 
 def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
-               analysis_cache=None):
+               analysis_cache=None, on_result=None):
     """Run *worker_fn* over *destinations* with optional parallelism.
 
     *destinations* is a list of ``(src, dst)`` tuples.  Returns a list of
     report-row dicts in the same order.
+
+    If *on_result* is provided it is invoked as
+    ``on_result(row, current, total)`` once per file after the worker
+    returns (or fails), carrying the completed row.  This lets callers
+    stream per-file results live instead of waiting for the whole batch
+    to finish — so a cancelled run still preserves whatever was done.
     """
     total = len(destinations)
     if total == 0:
@@ -761,11 +767,17 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
             row = worker_fn(fp, dst, tools, analysis_cache=analysis_cache)
         except Exception as exc:  # noqa: BLE001
             row = _failed_row(fp, dst, "worker error: " + str(exc))
-        if on_progress:
+        if on_progress or on_result:
             with _lock:
                 _done[0] += 1
                 cur = _done[0]
-            on_progress(cur, total, fp, "processing")
+            if on_progress:
+                on_progress(cur, total, fp, "processing")
+            if on_result:
+                try:
+                    on_result(row, cur, total)
+                except Exception:  # noqa: BLE001
+                    pass
         return row
 
     if max_workers <= 1 or total <= 1:
@@ -804,7 +816,8 @@ def _build_destinations(paths):
     return destinations, output_root
 
 
-def preview_paths(paths, tools, max_workers=None, on_progress=None):
+def preview_paths(paths, tools, max_workers=None, on_progress=None,
+                   on_result=None):
     """Analyze a list of dropped files/folders without applying changes.
 
     Returns (preview_rows, output_root) -- same layout as process_paths()
@@ -812,12 +825,12 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None):
     """
     destinations, output_root = _build_destinations(paths)
     rows = _run_batch(destinations, tools, preview_file, max_workers,
-                      on_progress)
+                      on_progress, on_result=on_result)
     return rows, output_root
 
 
 def process_paths(paths, tools, max_workers=None, on_progress=None,
-                   analysis_cache=None):
+                   analysis_cache=None, on_result=None):
     """Process a list of dropped files/folders.
 
     Returns (rows, output_root).
@@ -835,7 +848,8 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
     """
     destinations, output_root = _build_destinations(paths)
     rows = _run_batch(destinations, tools, process_file, max_workers,
-                      on_progress, analysis_cache=analysis_cache)
+                      on_progress, analysis_cache=analysis_cache,
+                      on_result=on_result)
     return rows, output_root
 
 

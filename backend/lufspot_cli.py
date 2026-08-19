@@ -129,11 +129,21 @@ def main(argv):
             "status": status,
         }), flush=True)
 
+    def _emit_file_done(row, current, total):
+        cols = C.PREVIEW_COLUMNS if dry_run else C.REPORT_COLUMNS
+        print(json.dumps({
+            "type": "file_done",
+            "current": current,
+            "total": total,
+            "row": {k: v for k, v in row.items() if k in cols},
+        }, ensure_ascii=False), flush=True)
+
     if dry_run:
         try:
             preview_rows, output_root = C.preview_paths(
                 args, tools,
                 on_progress=_emit_progress if progress else None,
+                on_result=_emit_file_done if progress else None,
             )
         except Exception as exc:  # noqa: BLE001
             _notify(f"{APP_NAME} \u2014 error", str(exc), alert_if_problem=True)
@@ -163,6 +173,7 @@ def main(argv):
             args, tools,
             on_progress=_emit_progress if progress else None,
             analysis_cache=analysis_cache,
+            on_result=_emit_file_done if progress else None,
         )
     except Exception as exc:  # noqa: BLE001
         _notify(f"{APP_NAME} \u2014 error", str(exc), alert_if_problem=True)

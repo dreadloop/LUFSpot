@@ -1065,6 +1065,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         NSString *type = obj[@"type"];
         if ([type isEqualToString:@"progress"]) {
             [self handleProgressLine:obj];
+        } else if ([type isEqualToString:@"file_done"]) {
+            [self handleFileDone:obj];
         } else if ([type isEqualToString:@"result"]) {
             if (self.activeTaskIsDryRun) {
                 [self handleDryRunResultFromDict:obj];
@@ -1118,6 +1120,47 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     }
 }
 
+- (void)handleFileDone:(NSDictionary *)dict {
+    NSDictionary *row = dict[@"row"];
+    NSString *inputPath = row[@"input_path"];
+    if (!inputPath) return;
+
+    NSNumber *rowNum = self.pathIndex[inputPath];
+    if (!rowNum) return;
+    NSUInteger i = rowNum.unsignedIntegerValue;
+    if (i >= self.fileList.count) return;
+    FileEntry *e = self.fileList[i];
+
+    if (self.activeTaskIsDryRun) {
+        e.lufs = row[@"original_lufs"] ?: @"";
+        e.truePeak = row[@"original_tp"] ?: @"";
+        e.gain = row[@"actual_mp3_gain_db"] ?: @"";
+        e.status = row[@"status"] ?: @"";
+        e.analyzed = YES;
+    } else {
+        NSString *st = row[@"status"] ?: @"";
+        if (st.length) e.status = st;
+    }
+
+    NSIndexSet *rows = [NSIndexSet indexSetWithIndex:i];
+    [self.tableView reloadDataForRowIndexes:rows
+                              columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+
+    NSNumber *current = dict[@"current"];
+    NSNumber *total = dict[@"total"];
+    if (current && total) {
+        unsigned long cur = current.unsignedIntegerValue;
+        unsigned long tot = total.unsignedIntegerValue;
+        if (self.activeTaskIsDryRun) {
+            cur += self.dryRunAnalyzedOffset;
+            tot += self.dryRunAnalyzedOffset;
+        }
+        if (tot > 0) {
+            self.progressBar.doubleValue = (double)cur / (double)tot;
+        }
+    }
+}
+
 - (void)taskDidTerminate:(NSTask *)t stderrData:(NSData *)errData {
     __weak typeof(self) weakSelf = self;
     NSFileHandle *fh = [t.standardOutput fileHandleForReading];
@@ -1165,11 +1208,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             }
         });
     } else {
-        // Dry run: normally the result handler clears busy, but a cancelled
-        // (terminated) dry run never emits a result, so reset state here.
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf setBusy:NO];
-            [weakSelf updateStatusForCount];
+            [weakSelf resetInFlightStatus];
+            if (!weakSelf.dryRunDone) [weakSelf updateStatusForCount];
         });
     }
     self.taskOutputBuffer = nil;
@@ -1185,11 +1227,25 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (void)cancelCompleted {
-    // The user aborted a running apply. Keep the file list intact so they can
-    // review what was (not) done, rather than resetting to drop mode.
     self.statusLabel.stringValue = @"Cancelled \u2014 apply interrupted";
     self.dryRunDone = NO;
     [self.applyBtn setEnabled:NO];
+}
+
+- (void)resetInFlightStatus {
+    BOOL allAnalyzed = YES;
+    for (FileEntry *e in self.fileList) {
+        if ([e.status isEqualToString:@"processing"]) {
+            e.status = @"";
+        }
+        if (!e.analyzed) allAnalyzed = NO;
+    }
+    [self.tableView reloadData];
+    if (allAnalyzed && self.fileList.count) {
+        self.dryRunDone = YES;
+        [self.applyBtn setEnabled:YES];
+        [self updateStatusForCount];
+    }
 }
 
 // ---------------------------------------------------------------------------
