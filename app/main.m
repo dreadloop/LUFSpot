@@ -2,10 +2,10 @@
 //  LUFSpot main.m — native macOS drop-target window.
 //
 //  This is the app's executable. It:
-//    * shows a window with a dashed "drop here" zone when opened directly,
+//    * shows a single drop-target window (a file list with a drop overlay),
 //    * accepts file/folder drops both on the app icon (NSApplication openFiles:)
-//      and inside the window (custom DropView),
-//    * offers "Open Files…" / "Open Folder…" buttons,
+//      and inside the window (ReviewModeView),
+//    * offers "Open Files\u2026" / "Open Folder\u2026" / "Add More\u2026" actions,
 //    * lets the user dry-run to preview changes, then apply them.
 //
 //  No Electron, no web view, no extra framework beyond AppKit.
@@ -34,95 +34,6 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     return NO;
 }
 
-@class AppDelegate;
-
-@interface DropView : NSView
-@property (nonatomic, assign) BOOL highlight;
-@property (nonatomic, assign) BOOL cachedDragResult;
-@property (nonatomic, assign) NSSize cachedS1;
-@property (nonatomic, assign) NSSize cachedS2;
-@property (nonatomic, assign) BOOL textLayoutValid;
-@end
-
-@implementation DropView
-- (instancetype)initWithFrame:(NSRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
-    }
-    return self;
-}
-- (BOOL)isOpaque { return NO; }
-
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    if (LUFSpotHasUsableContent([sender draggingPasteboard])) {
-        self.highlight = YES;
-        self.cachedDragResult = YES;
-        [self setNeedsDisplay:YES];
-        return NSDragOperationCopy;
-    }
-    self.cachedDragResult = NO;
-    return NSDragOperationNone;
-}
-- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
-    return self.cachedDragResult ? NSDragOperationCopy : NSDragOperationNone;
-}
-- (void)draggingExited:(id)sender { self.highlight = NO; self.cachedDragResult = NO; [self setNeedsDisplay:YES]; }
-
-- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    self.highlight = NO;
-    self.cachedDragResult = NO;
-    [self setNeedsDisplay:YES];
-    NSArray<NSURL *> *urls = LUFSpotFileURLsFromPasteboard([sender draggingPasteboard]);
-    if (urls.count) {
-        NSMutableArray *paths = [NSMutableArray arrayWithCapacity:urls.count];
-        for (NSURL *url in urls) [paths addObject:url.path];
-        id del = [NSApp delegate];
-        if ([del respondsToSelector:@selector(addFiles:)])
-            [del performSelector:@selector(addFiles:) withObject:paths];
-    }
-    return YES;
-}
-
-- (void)invalidateTextLayout { self.textLayoutValid = NO; }
-- (void)setFrameSize:(NSSize)newSize { [super setFrameSize:newSize]; [self invalidateTextLayout]; }
-
-- (void)drawRect:(NSRect)dirty {
-    [super drawRect:dirty];
-    NSRect b = NSInsetRect(self.bounds, 14, 14);
-    CGFloat dash[] = {7, 5};
-    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b xRadius:14 yRadius:14];
-    [path setLineWidth:2.5];
-    NSColor *stroke = self.highlight
-        ? [NSColor controlAccentColor]
-        : [[NSColor controlAccentColor] colorWithAlphaComponent:0.45];
-    [stroke set];
-    [path setLineDash:dash count:2 phase:0];
-    [path stroke];
-
-    NSString *t1 = @"Drop MP3 files or folders here";
-    NSString *t2 = @"or use the buttons below  ·  output goes to \u201cSpotify Normalized/\u201d";
-    NSDictionary *a = @{NSFontAttributeName:[NSFont systemFontOfSize:19 weight:NSFontWeightMedium],
-                        NSForegroundColorAttributeName:[NSColor labelColor]};
-    NSDictionary *b2 = @{NSFontAttributeName:[NSFont systemFontOfSize:11],
-                         NSForegroundColorAttributeName:[NSColor secondaryLabelColor]};
-    if (!self.textLayoutValid) {
-        self.cachedS1 = [t1 sizeWithAttributes:a];
-        self.cachedS2 = [t2 sizeWithAttributes:b2];
-        self.textLayoutValid = YES;
-    }
-    NSSize s1 = self.cachedS1;
-    NSSize s2 = self.cachedS2;
-    CGFloat gap = 8;
-    CGFloat totalH = s1.height + gap + s2.height;
-    CGFloat cx = NSMidX(self.bounds);
-    CGFloat y = NSMidY(self.bounds) + totalH/2 - s1.height;
-    [t1 drawAtPoint:NSMakePoint(cx - s1.width/2, y) withAttributes:a];
-    [t2 drawAtPoint:NSMakePoint(cx - s2.width/2, y - s1.height - gap) withAttributes:b2];
-}
-@end
-
-
 // ---------------------------------------------------------------------------
 #pragma mark - Drop overlay (subtle overlay shown over the file list on hover)
 // ---------------------------------------------------------------------------
@@ -131,6 +42,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, strong) NSVisualEffectView *effect;
 @property (nonatomic, strong) NSImageView *glyph;
 @property (nonatomic, strong) NSTextField *label;
+@property (nonatomic, assign, getter=isHighlighted) BOOL highlighted;
 @end
 
 @implementation DropOverlayView
@@ -150,7 +62,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         _effect.wantsLayer = YES;
         _effect.layer.cornerRadius = 14;
         _effect.layer.masksToBounds = YES;
-        _effect.layer.borderWidth = 2.0;
+        // Border is off by default; only shown during an active drag
+        // (see -setHighlighted:). Keeps the empty-state overlay unbordered.
+        _effect.layer.borderWidth = 0.0;
         _effect.layer.borderColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.9].CGColor;
         [self addSubview:_effect];
 
@@ -177,6 +91,14 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 - (BOOL)isOpaque { return NO; }
 
+// The accent border is shown only during an active drag, so the persistent
+// empty-state overlay stays unbordered.
+- (void)setHighlighted:(BOOL)highlighted {
+    if (highlighted == _highlighted) return;
+    _highlighted = highlighted;
+    _effect.layer.borderWidth = highlighted ? 2.0 : 0.0;
+}
+
 - (void)layout {
     [super layout];
     [_label sizeToFit];
@@ -200,6 +122,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @interface ReviewModeView : NSView
 @property (nonatomic, assign) BOOL highlight;
 @property (nonatomic, assign) BOOL cachedDragResult;
+@property (nonatomic, assign) BOOL listIsEmpty;
 @property (nonatomic, strong) DropOverlayView *dropOverlay;
 @property (nonatomic, copy) void (^onDrop)(NSArray<NSString *> *);
 @end
@@ -218,6 +141,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     if (LUFSpotHasUsableContent([sender draggingPasteboard])) {
         self.cachedDragResult = YES;
         self.dropOverlay.hidden = NO;
+        self.dropOverlay.highlighted = YES;
         return NSDragOperationCopy;
     }
     self.cachedDragResult = NO;
@@ -226,11 +150,17 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
     return self.cachedDragResult ? NSDragOperationCopy : NSDragOperationNone;
 }
-- (void)draggingExited:(id)sender { self.cachedDragResult = NO; self.dropOverlay.hidden = YES; }
+- (void)draggingExited:(id)sender {
+    self.cachedDragResult = NO;
+    self.dropOverlay.highlighted = NO;
+    // Keep the overlay visible when the list is empty — it is the empty state.
+    self.dropOverlay.hidden = self.listIsEmpty ? NO : YES;
+}
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     self.cachedDragResult = NO;
-    self.dropOverlay.hidden = YES;
+    self.dropOverlay.highlighted = NO;
+    self.dropOverlay.hidden = self.listIsEmpty ? NO : YES;
     NSArray<NSURL *> *urls = LUFSpotFileURLsFromPasteboard([sender draggingPasteboard]);
     if (urls.count && self.onDrop) {
         NSMutableArray *paths = [NSMutableArray arrayWithCapacity:urls.count];
@@ -278,9 +208,6 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSMutableArray *pendingFiles;
-
-// Drop mode views
-@property (nonatomic, strong) NSView *dropModeView;
 
 // Review mode views
 @property (nonatomic, strong) ReviewModeView *reviewModeView;
@@ -481,58 +408,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.pathIndex = [NSMutableDictionary dictionary];
     self.dryRunDone = NO;
 
-    // --- Drop mode view ---
-    self.dropModeView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 580, 440)];
-    self.dropModeView.translatesAutoresizingMaskIntoConstraints = NO;
-
-    DropView *dv = [[DropView alloc] initWithFrame:NSMakeRect(20, 80, 540, 320)];
-    dv.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.dropModeView addSubview:dv];
-
-    NSButton *filesBtn = [NSButton buttonWithTitle:@"Open Files\u2026"
-                                            target:self
-                                            action:@selector(openFiles:)];
-    NSButton *folderBtn = [NSButton buttonWithTitle:@"Open Folder\u2026"
-                                              target:self
-                                              action:@selector(openFolder:)];
-    filesBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    folderBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    filesBtn.toolTip = @"Select MP3 files to add to the processing list";
-    folderBtn.toolTip = @"Select a folder to scan for MP3 files";
-    [self.dropModeView addSubview:filesBtn];
-    [self.dropModeView addSubview:folderBtn];
-
-    [content addSubview:self.dropModeView];
-
-    // Drop mode layout: dashed zone fills, buttons pinned to the bottom, centered.
-    [self.dropModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[dv]-20-|"
-                                                options:0 metrics:nil
-                                                  views:@{@"dv": dv}]];
-    [self.dropModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[dv]-16-[filesBtn]-12-|"
-                                                options:0 metrics:nil
-                                                  views:@{@"dv": dv, @"filesBtn": filesBtn}]];
-    [self.dropModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:folderBtn attribute:NSLayoutAttributeBottom
-                                     relatedBy:NSLayoutRelationEqual toItem:filesBtn
-                                     attribute:NSLayoutAttributeBottom
-                                    multiplier:1.0 constant:0]];
-    [self.dropModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:filesBtn attribute:NSLayoutAttributeCenterX
-                                     relatedBy:NSLayoutRelationEqual toItem:self.dropModeView
-                                     attribute:NSLayoutAttributeCenterX
-                                    multiplier:1.0 constant:0]];
-    [self.dropModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:folderBtn attribute:NSLayoutAttributeLeading
-                                     relatedBy:NSLayoutRelationEqual toItem:filesBtn
-                                     attribute:NSLayoutAttributeTrailing
-                                    multiplier:1.0 constant:10]];
-
-    // --- Review mode view (initially hidden) ---
+    // --- Review mode view (always visible; drop overlay doubles as empty state) ---
     self.reviewModeView = [[ReviewModeView alloc] initWithFrame:NSMakeRect(0, 0, 580, 440)];
     self.reviewModeView.translatesAutoresizingMaskIntoConstraints = NO;
-    self.reviewModeView.hidden = YES;
 
     // Table with scroll
     self.scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 74, 540, 340)];
@@ -673,6 +551,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
     [self applyLayoutConstraints:content];
 
+    [self updateOverlayVisibility];
+
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     if (@available(macOS 14.0, *)) {
@@ -686,16 +566,14 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (void)applyLayoutConstraints:(NSView *)content {
-    for (NSView *v in @[self.dropModeView, self.reviewModeView]) {
-        [content addConstraints:
-            [NSLayoutConstraint constraintsWithVisualFormat:@"H:|[v]|"
-                                                    options:0 metrics:nil
-                                                      views:@{@"v": v}]];
-        [content addConstraints:
-            [NSLayoutConstraint constraintsWithVisualFormat:@"V:|[v]|"
-                                                    options:0 metrics:nil
-                                                      views:@{@"v": v}]];
-    }
+    [content addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|[v]|"
+                                                options:0 metrics:nil
+                                                  views:@{@"v": self.reviewModeView}]];
+    [content addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|[v]|"
+                                                options:0 metrics:nil
+                                                  views:@{@"v": self.reviewModeView}]];
 
     NSDictionary *rv = @{
         @"scroll": self.scrollView,
@@ -779,17 +657,18 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 // ---------------------------------------------------------------------------
 
 - (void)switchToReviewMode {
-    self.dropModeView.hidden = YES;
-    self.reviewModeView.hidden = NO;
     [self.window setTitle:[NSString stringWithFormat:@"LUFSpot \u2014 %lu file(s)",
                            (unsigned long)self.fileList.count]];
     [self.tableView reloadData];
+    [self updateOverlayVisibility];
 }
 
-- (void)switchToDropMode:(id)sender {
-    self.reviewModeView.hidden = YES;
-    self.dropModeView.hidden = NO;
-    [self.window setTitle:@"LUFSpot"];
+// Toggles the drop overlay: shown as the persistent empty-state when the list
+// is empty, hidden otherwise (the drag handlers re-show it on hover).
+- (void)updateOverlayVisibility {
+    BOOL empty = self.fileList.count == 0;
+    self.reviewModeView.listIsEmpty = empty;
+    self.reviewModeView.dropOverlay.hidden = empty ? NO : YES;
 }
 
 // ---------------------------------------------------------------------------
@@ -912,7 +791,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [self.applyBtn setEnabled:NO];
 
     if (self.fileList.count == 0) {
-        [self switchToDropMode:nil];
+        [self.window setTitle:@"LUFSpot"];
+        [self updateOverlayVisibility];
+        [self updateStatusForCount];
     } else {
         [self updateStatusForCount];
         [self.window setTitle:[NSString stringWithFormat:@"LUFSpot \u2014 %lu file(s)",
@@ -938,6 +819,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             (unsigned long)total, (unsigned long)ready, (unsigned long)normal,
             (unsigned long)limInc, (unsigned long)limDone,
             (unsigned long)skipped, (unsigned long)failed];
+    } else if (total == 0) {
+        self.statusLabel.stringValue =
+            @"Drop MP3 files or folders above, or click Add More\u2026";
     } else {
         self.statusLabel.stringValue = [NSString stringWithFormat:
             @"%lu file(s) ready \u2014 click Dry Run to preview changes",
