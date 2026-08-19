@@ -54,6 +54,7 @@ TARGET_LUFS = -14.0          # Spotify "Normal" behaviour target (approx)
 PEAK_CEILING_DBTP = -1.0     # maximum allowed true peak when boosting
 STEP_DB = 1.5                # one MP3 lossless gain step
 MAX_STEPS = 30               # safety cap (~ +45 dB / -45 dB)
+OUTPUT_FOLDER_NAME = "Normalized Audio"
 # A file whose measured loudness is within this distance of the -14 LUFS
 # target is treated as "already optimal" (do nothing). The natural
 # nearest-step boundary is +/-0.75 LU (half of one 1.5 dB step); this band
@@ -936,12 +937,12 @@ def _unique_path(dst, used):
         i += 1
 
 
-def _collect_items(paths):
+def _collect_items(paths, output_root_override=None):
     """Walk *paths* and return (items, output_root).
 
     *items* is a list of ``(filepath, content_root)`` tuples for every
     discovered file (MP3 or otherwise).  *output_root* is the computed
-    ``Spotify Normalized`` destination directory.
+    destination directory.
     """
     items = []
     roots = []
@@ -970,11 +971,13 @@ def _collect_items(paths):
     except ValueError:
         base = roots[0] if roots else os.getcwd()
 
-    if len(paths) == 1 and os.path.isdir(os.path.abspath(paths[0])):
+    if output_root_override:
+        output_root = output_root_override
+    elif len(paths) == 1 and os.path.isdir(os.path.abspath(paths[0])):
         output_root = os.path.join(
-            os.path.dirname(os.path.abspath(paths[0])), "Spotify Normalized")
+            os.path.dirname(os.path.abspath(paths[0])), OUTPUT_FOLDER_NAME)
     else:
-        output_root = os.path.join(base, "Spotify Normalized")
+        output_root = os.path.join(base, OUTPUT_FOLDER_NAME)
 
     return items, output_root
 
@@ -1040,13 +1043,14 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
     return rows
 
 
-def _build_destinations(paths):
+def _build_destinations(paths, output_root=None):
     """Collect items from *paths* and return (destinations, output_root).
 
     *destinations* is a list of ``(src, dst)`` tuples with unique output
     paths.
     """
-    items, output_root = _collect_items(paths)
+    items, computed_output_root = _collect_items(paths, output_root)
+    output_root = output_root or computed_output_root
     destinations = []
     used = set()
     for fp, cr in items:
@@ -1058,7 +1062,7 @@ def _build_destinations(paths):
 
 
 def preview_paths(paths, tools, max_workers=None, on_progress=None,
-                   on_result=None, analysis_cache=None):
+                   on_result=None, analysis_cache=None, output_root=None):
     """Analyze a list of dropped files/folders without applying changes.
 
     Returns (preview_rows, output_root) -- same layout as process_paths()
@@ -1067,8 +1071,11 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None,
     If *analysis_cache* is provided (a dict mapping input paths to
     pre-computed analysis results from a prior dry-run), the expensive
     ffmpeg analysis phase is skipped for cached files.
+
+    If *output_root* is provided, it overrides the auto-computed output
+    directory.
     """
-    destinations, output_root = _build_destinations(paths)
+    destinations, output_root = _build_destinations(paths, output_root)
     rows = _run_batch(destinations, tools, preview_file, max_workers,
                       on_progress, analysis_cache=analysis_cache,
                       on_result=on_result)
@@ -1076,23 +1083,26 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None,
 
 
 def process_paths(paths, tools, max_workers=None, on_progress=None,
-                   analysis_cache=None, on_result=None):
+                   analysis_cache=None, on_result=None, output_root=None):
     """Process a list of dropped files/folders.
 
     Returns (rows, output_root).
 
     Output layout:
       * A single dropped *folder* "Library" is mirrored under a sibling
-        `Spotify Normalized/` directory, i.e. Library/Artist/Album/Track.mp3
-        -> Spotify Normalized/Artist/Album/Track.mp3
+        `Normalized Audio/` directory, i.e. Library/Artist/Album/Track.mp3
+        -> Normalized Audio/Artist/Album/Track.mp3
       * Dropped files (or multiple items) are mirrored under
-        <common parent>/Spotify Normalized/, preserving relative layout.
+        <common parent>/Normalized Audio/, preserving relative layout.
 
     If *analysis_cache* is provided (a dict mapping input paths to
     pre-computed analysis results from a prior dry-run), the expensive
     ffmpeg analysis phase is skipped for cached files.
+
+    If *output_root* is provided, it overrides the auto-computed output
+    directory.
     """
-    destinations, output_root = _build_destinations(paths)
+    destinations, output_root = _build_destinations(paths, output_root)
     rows = _run_batch(destinations, tools, process_file, max_workers,
                       on_progress, analysis_cache=analysis_cache,
                       on_result=on_result)

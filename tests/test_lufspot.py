@@ -392,7 +392,7 @@ class TestPreview(LUFSpotTestCase):
         src = self._gen("batch.mp3", "volume=0.6", br=192)
         rows, output_root = C.preview_paths([src], self.tools)
         self.assertEqual(len(rows), 1)
-        self.assertIn("Spotify Normalized", output_root)
+        self.assertIn("Normalized Audio", output_root)
         self.assertNotEqual(rows[0]["status"], "")
         self.assertFalse(os.path.exists(os.path.join(output_root, "batch.mp3")),
                          "preview_paths must not create output files")
@@ -409,7 +409,7 @@ class TestPreview(LUFSpotTestCase):
         skipped = [r for r in rows if r["status"] == "SKIPPED"]
         self.assertEqual(len(mp3s), 2)
         self.assertEqual(len(skipped), 1)
-        self.assertIn("Spotify Normalized", out_root)
+        self.assertIn("Normalized Audio", out_root)
 
     def test_preview_matches_process_result(self):
         src = self._gen("match.mp3", "volume=0.5", br=192)

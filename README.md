@@ -24,7 +24,7 @@ hard-coded.
   tags, embedded cover art, lyrics and custom frames are left intact; only the
   lossless gain is changed (and the MP3Gain undo metadata is updated correctly).
 * **Never modifies your only copy.** It writes **normalized copies** into a
-  `Spotify Normalized/` folder and leaves the originals untouched.
+  `Normalized Audio/` folder and leaves the originals untouched.
 
 ---
 
@@ -59,11 +59,11 @@ When processing finishes, a result dialog shows the summary and offers buttons
 to reveal the **output folder** or open the **CSV report**.
 
 You can keep dropping more files into the window; close the window to quit.
-3. Normalized copies appear in a **`Spotify Normalized/`** folder next to
+3. Normalized copies appear in a **`Normalized Audio/`** folder next to
    whatever you dropped:
 
-   * Drop a file `Song.mp3` → `Spotify Normalized/Song.mp3`
-   * Drop a folder `Library/` → `Spotify Normalized/Artist/Album/Track.mp3`
+   * Drop a file `Song.mp3` → `Normalized Audio/Song.mp3`
+   * Drop a folder `Library/` → `Normalized Audio/Artist/Album/Track.mp3`
      (the dropped folder's *contents* are mirrored; the folder name itself is
      not repeated)
    * Filename collisions get a ` (2)` suffix automatically.
@@ -75,7 +75,7 @@ You can keep dropping more files into the window; close the window to quit.
    ```
 
 5. A machine-readable **CSV report** is written alongside the output, e.g.
-   `Spotify Normalized/LUFSpot_report_20260812_160327.csv`.
+   `Normalized Audio/LUFSpot_report_20260812_160327.csv`.
 
 That's it — no Terminal required after setup.
 

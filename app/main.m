@@ -224,25 +224,32 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, strong) NSTextField *statusLabel;
 
 // Data
-@property (nonatomic, strong) NSMutableArray<FileEntry *> *fileList;
-@property (nonatomic, strong) NSMutableSet<NSString *> *pathSet;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *pathIndex;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *nameIndex;
-@property (nonatomic, assign) BOOL dryRunDone;
-@property (nonatomic, assign) BOOL applyDone;
-@property (nonatomic, copy) NSString *lastApplySummary;
-@property (nonatomic, copy) NSString *outputRoot;
+    @property (nonatomic, strong) NSMutableArray<FileEntry *> *fileList;
+    @property (nonatomic, strong) NSMutableSet<NSString *> *pathSet;
+    @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *pathIndex;
+    @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *nameIndex;
+    @property (nonatomic, assign) BOOL dryRunDone;
+    @property (nonatomic, assign) BOOL applyDone;
+    @property (nonatomic, copy) NSString *lastApplySummary;
+    @property (nonatomic, copy) NSString *outputRoot;
 
-// Streaming task support
-@property (nonatomic, strong) NSTask *activeTask;
-@property (nonatomic, strong) NSMutableData *taskOutputBuffer;
-@property (nonatomic, assign) BOOL activeTaskIsDryRun;
-@property (nonatomic, copy) NSString *applySummary;
-@property (nonatomic, copy) NSString *applyOutputPath;
-@property (nonatomic, copy) NSString *applyReportPath;
-@property (nonatomic, assign) NSInteger dryRunAnalyzedOffset;
-@property (nonatomic, copy) NSString *analysisCachePath;
-@end
+    // Settings
+    @property (nonatomic, copy) NSString *defaultOutputDirectory;
+    @property (nonatomic, assign) BOOL askBeforeApply;
+    @property (nonatomic, strong) NSWindow *settingsWindow;
+    @property (nonatomic, strong) NSTextField *settingsDirPathLabel;
+    @property (nonatomic, strong) NSButton *settingsAskCheckbox;
+
+    // Streaming task support
+    @property (nonatomic, strong) NSTask *activeTask;
+    @property (nonatomic, strong) NSMutableData *taskOutputBuffer;
+    @property (nonatomic, assign) BOOL activeTaskIsDryRun;
+    @property (nonatomic, copy) NSString *applySummary;
+    @property (nonatomic, copy) NSString *applyOutputPath;
+    @property (nonatomic, copy) NSString *applyReportPath;
+    @property (nonatomic, assign) NSInteger dryRunAnalyzedOffset;
+    @property (nonatomic, copy) NSString *analysisCachePath;
+    @end
 
 @implementation AppDelegate
 
@@ -267,6 +274,18 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 // ---------------------------------------------------------------------------
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
+    // Register default settings
+    NSString *defaultDesktop = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
+    NSDictionary *defaults = @{
+        @"LUFSpotDefaultOutputDirectory": defaultDesktop,
+        @"LUFSpotAskBeforeApply": @NO
+    };
+    [[NSUserDefaults standardUserDefaults] registerDefaults:defaults];
+    
+    // Load settings
+    self.defaultOutputDirectory = [[NSUserDefaults standardUserDefaults] stringForKey:@"LUFSpotDefaultOutputDirectory"];
+    self.askBeforeApply = [[NSUserDefaults standardUserDefaults] boolForKey:@"LUFSpotAskBeforeApply"];
+    
     [self setupNotifications];
     [self buildMenu];
     [self buildWindow];
@@ -312,6 +331,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [appMenu addItemWithTitle:@"About LUFSpot"
                         action:@selector(orderFrontStandardAboutPanel:)
                  keyEquivalent:@""];
+    [appMenu addItemWithTitle:@"Settings\u2026"
+                        action:@selector(showSettings:)
+                 keyEquivalent:@","];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Hide LUFSpot"
                         action:@selector(hide:)
@@ -1306,6 +1328,149 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                      [UTType typeWithIdentifier:@"public.directory"]]];
 }
 
+- (void)showSettings:(id)sender {
+    if (self.settingsWindow) {
+        [self.window endSheet:self.settingsWindow];
+        self.settingsWindow = nil;
+        return;
+    }
+    
+    NSView *contentView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 220)];
+    contentView.translatesAutoresizingMaskIntoConstraints = NO;
+    
+    // Section header
+    NSTextField *sectionLabel = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    sectionLabel.stringValue = @"Output Location";
+    sectionLabel.font = [NSFont boldSystemFontOfSize:13];
+    sectionLabel.bezeled = NO;
+    sectionLabel.drawsBackground = NO;
+    sectionLabel.editable = NO;
+    sectionLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [contentView addSubview:sectionLabel];
+    
+    // Default directory row
+    NSTextField *dirLabel = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    dirLabel.stringValue = @"Default save directory:";
+    dirLabel.font = [NSFont systemFontOfSize:12];
+    dirLabel.bezeled = NO;
+    dirLabel.drawsBackground = NO;
+    dirLabel.editable = NO;
+    dirLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [contentView addSubview:dirLabel];
+    
+    self.settingsDirPathLabel = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    self.settingsDirPathLabel.stringValue = self.defaultOutputDirectory ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
+    self.settingsDirPathLabel.font = [NSFont systemFontOfSize:12];
+    self.settingsDirPathLabel.bezeled = YES;
+    self.settingsDirPathLabel.drawsBackground = YES;
+    self.settingsDirPathLabel.editable = NO;
+    self.settingsDirPathLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [contentView addSubview:self.settingsDirPathLabel];
+    
+    NSButton *chooseBtn = [NSButton buttonWithTitle:@"Choose…"
+                                           target:self
+                                         action:@selector(chooseDirectory:)];
+    chooseBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    chooseBtn.bezelStyle = NSBezelStylePush;
+    [contentView addSubview:chooseBtn];
+    
+    // Ask before apply checkbox
+    self.settingsAskCheckbox = [[NSButton alloc] initWithFrame:NSZeroRect];
+    [self.settingsAskCheckbox setButtonType:NSButtonTypeSwitch];
+    self.settingsAskCheckbox.title = @"Ask for save location before applying";
+    self.settingsAskCheckbox.font = [NSFont systemFontOfSize:12];
+    self.settingsAskCheckbox.state = self.askBeforeApply ? NSControlStateValueOn : NSControlStateValueOff;
+    self.settingsAskCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
+    [contentView addSubview:self.settingsAskCheckbox];
+    
+    // Done button
+    NSButton *doneBtn = [NSButton buttonWithTitle:@"Done"
+                                           target:self
+                                         action:@selector(saveSettings:)];
+    doneBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    doneBtn.bezelStyle = NSBezelStylePush;
+    doneBtn.keyEquivalent = @"\r";
+    [contentView addSubview:doneBtn];
+    
+    // Layout constraints
+    NSDictionary *views = @{
+        @"section": sectionLabel,
+        @"dirLabel": dirLabel,
+        @"dirPath": self.settingsDirPathLabel,
+        @"chooseBtn": chooseBtn,
+        @"askCheckbox": self.settingsAskCheckbox,
+        @"doneBtn": doneBtn
+    };
+    
+    [contentView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[section]-20-|"
+                                            options:0 metrics:nil views:views]];
+    [contentView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[dirLabel]-20-|"
+                                            options:0 metrics:nil views:views]];
+    [contentView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[dirPath]-[chooseBtn(80)]-20-|"
+                                            options:0 metrics:nil views:views]];
+    [contentView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[askCheckbox]-20-|"
+                                            options:0 metrics:nil views:views]];
+    [contentView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:[doneBtn(80)]-20-|"
+                                            options:0 metrics:nil views:views]];
+    
+    [contentView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-16-[section]-16-[dirLabel]-4-[dirPath(28)]-16-[askCheckbox]-20-[doneBtn]-16-|"
+                                            options:0 metrics:nil views:views]];
+    [contentView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:[chooseBtn(28)]"
+                                            options:0 metrics:nil views:@{@"chooseBtn": chooseBtn}]];
+    [contentView addConstraint:
+        [NSLayoutConstraint constraintWithItem:chooseBtn
+                                     attribute:NSLayoutAttributeCenterY
+                                     relatedBy:NSLayoutRelationEqual
+                                        toItem:self.settingsDirPathLabel
+                                     attribute:NSLayoutAttributeCenterY
+                                    multiplier:1.0 constant:0]];
+    
+    self.settingsWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 220)
+                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+    self.settingsWindow.title = @"Settings";
+    self.settingsWindow.contentView = contentView;
+    self.settingsWindow.releasedWhenClosed = NO;
+    [self.window beginSheet:self.settingsWindow completionHandler:nil];
+}
+
+- (void)chooseDirectory:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = YES;
+    panel.canChooseFiles = NO;
+    panel.canCreateDirectories = YES;
+    panel.allowsMultipleSelection = NO;
+    panel.message = @"Choose default save directory for normalized audio files";
+    panel.prompt = @"Choose";
+    
+    if ([panel runModal] == NSModalResponseOK) {
+        self.settingsDirPathLabel.stringValue = panel.URL.path;
+    }
+}
+
+- (void)saveSettings:(id)sender {
+    NSString *dirPath = self.settingsDirPathLabel.stringValue;
+    BOOL askBefore = [self.settingsAskCheckbox state] == NSControlStateValueOn;
+    
+    [[NSUserDefaults standardUserDefaults] setObject:dirPath forKey:@"LUFSpotDefaultOutputDirectory"];
+    [[NSUserDefaults standardUserDefaults] setBool:askBefore forKey:@"LUFSpotAskBeforeApply"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    
+    self.defaultOutputDirectory = dirPath;
+    self.askBeforeApply = askBefore;
+    
+    [self.window endSheet:self.settingsWindow];
+    self.settingsWindow = nil;
+}
+
 // ---------------------------------------------------------------------------
 #pragma mark - Dry run
 // ---------------------------------------------------------------------------
@@ -1331,6 +1496,12 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         self.statusLabel.stringValue = @"All files already analyzed — click Apply to write changes";
         [self.applyBtn setEnabled:YES];
         return;
+    }
+
+    // Pass default output directory if set
+    if (self.defaultOutputDirectory.length) {
+        [args addObject:@"--output-dir"];
+        [args addObject:self.defaultOutputDirectory];
     }
 
     [self setBusy:YES];
@@ -1432,6 +1603,37 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
     for (FileEntry *e in self.fileList) {
         [args addObject:e.path];
+    }
+
+    // Handle output directory selection
+    NSString *outputDir = nil;
+    
+    if (self.askBeforeApply) {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseDirectories = YES;
+        panel.canChooseFiles = NO;
+        panel.canCreateDirectories = YES;
+        panel.allowsMultipleSelection = NO;
+        panel.message = @"Choose where to save normalized audio files";
+        panel.prompt = @"Choose";
+        
+        // Pre-select default directory if set
+        if (self.defaultOutputDirectory.length) {
+            panel.directoryURL = [NSURL fileURLWithPath:self.defaultOutputDirectory];
+        }
+        
+        if ([panel runModal] == NSModalResponseOK) {
+            outputDir = panel.URL.path;
+        } else {
+            return; // User cancelled
+        }
+    } else if (self.defaultOutputDirectory.length) {
+        outputDir = self.defaultOutputDirectory;
+    }
+    
+    if (outputDir) {
+        [args addObject:@"--output-dir"];
+        [args addObject:outputDir];
     }
 
     [self setBusy:YES];

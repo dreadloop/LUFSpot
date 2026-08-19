@@ -87,6 +87,7 @@ def main(argv):
     dry_run = False
     progress = False
     cache_json = None
+    output_dir = None
     paths = []
     i = 0
     while i < len(args):
@@ -99,6 +100,9 @@ def main(argv):
             progress = True
         elif a == "--cache-json" and i + 1 < len(args):
             cache_json = args[i + 1]
+            i += 1
+        elif a == "--output-dir" and i + 1 < len(args):
+            output_dir = args[i + 1]
             i += 1
         else:
             paths.append(a)
@@ -152,6 +156,7 @@ def main(argv):
                 args, tools,
                 on_progress=_emit_progress if progress else None,
                 on_result=_emit_file_done if progress else None,
+                output_root=output_dir,
             )
         except Exception as exc:  # noqa: BLE001
             _notify(f"{APP_NAME} \u2014 error", str(exc), alert_if_problem=True)
@@ -182,6 +187,7 @@ def main(argv):
             on_progress=_emit_progress if progress else None,
             analysis_cache=analysis_cache,
             on_result=_emit_file_done if progress else None,
+            output_root=output_dir,
         )
     except Exception as exc:  # noqa: BLE001
         _notify(f"{APP_NAME} \u2014 error", str(exc), alert_if_problem=True)
