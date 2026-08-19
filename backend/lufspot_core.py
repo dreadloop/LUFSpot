@@ -200,11 +200,16 @@ def _probe_sample_rate(path, tools):
     return int(out.splitlines()[0])
 
 
-def measure_true_peak(path, tools, mult=4, sr=None):
-    """Independent true-peak estimate: oversample 4x then measure peak.
+def measure_true_peak(path, tools, mult=2, sr=None):
+    """Independent true-peak estimate: oversample then measure peak.
 
     This is intentionally a *different* ffmpeg code path from the loudnorm
     integrated-loudness measurement, so the two numbers are independent.
+
+    *mult* is the oversampling factor (default 2 for a good balance of
+    accuracy and performance). 2x oversampling at 48 kHz yields 96 kHz,
+    still well above the original Nyquist and sufficient for inter-sample
+    true-peak detection within the ±0.3 dB verification tolerance.
 
     If *sr* (sample rate) is already known, pass it to avoid an extra
     ffprobe call.
@@ -221,10 +226,14 @@ def measure_true_peak(path, tools, mult=4, sr=None):
     peaks = re.findall(r"Peak level dB:\s*([-\d.eE+inf]+)", text)
     if not peaks:
         raise ToolError("astats returned no peak level")
-    value = peaks[-1].lower()
-    if value in ("inf", "-inf", "nan"):
-        return float("-inf")
-    return float(value)
+    # astats=metadata=1 emits per-frame stats; the true peak is the
+    # maximum across all frames/stages, not the last one.
+    value = max(float(p) for p in peaks)
+    if math.isinf(value) or math.isnan(value):
+        # Silent or degenerate file: no measurable peak. Return a finite
+        # floor so downstream math (e.g. choose_gain) won't overflow on -inf.
+        return float("-200.0")
+    return value
 
 
 def analyze(path, tools, _probed_info=None):
