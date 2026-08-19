@@ -752,28 +752,24 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
     if max_workers is None:
         max_workers = min(os.cpu_count() or 4, total, 8)
 
-    _started = [0]
+    _done = [0]
     _lock = threading.Lock()
 
     def _run_one(item):
         fp, dst = item
+        try:
+            row = worker_fn(fp, dst, tools, analysis_cache=analysis_cache)
+        except Exception as exc:  # noqa: BLE001
+            row = _failed_row(fp, dst, "worker error: " + str(exc))
         if on_progress:
             with _lock:
-                _started[0] += 1
-                cur = _started[0]
+                _done[0] += 1
+                cur = _done[0]
             on_progress(cur, total, fp, "processing")
-        return worker_fn(fp, dst, tools, analysis_cache=analysis_cache)
+        return row
 
     if max_workers <= 1 or total <= 1:
-        rows = []
-        for item in destinations:
-            try:
-                row = _run_one(item)
-            except Exception as exc:  # noqa: BLE001
-                fp, dst = item
-                row = _failed_row(fp, dst, "worker error: " + str(exc))
-            rows.append(row)
-        return rows
+        return [_run_one(item) for item in destinations]
 
     rows = [None] * total
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
