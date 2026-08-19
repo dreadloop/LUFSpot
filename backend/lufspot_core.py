@@ -910,7 +910,7 @@ def preview_file(src, dst, tools, analysis_cache=None):
     Returns a report-row-style dict with analysis results and the planned
     gain step, but never modifies any file.
     """
-    row, a, plan, warn = _validate_and_plan(src, dst, tools)
+    row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache)
     if a is None:
         return row
 
@@ -1058,15 +1058,20 @@ def _build_destinations(paths):
 
 
 def preview_paths(paths, tools, max_workers=None, on_progress=None,
-                   on_result=None):
+                   on_result=None, analysis_cache=None):
     """Analyze a list of dropped files/folders without applying changes.
 
     Returns (preview_rows, output_root) -- same layout as process_paths()
     but only runs analysis and gain selection (no file modification).
+
+    If *analysis_cache* is provided (a dict mapping input paths to
+    pre-computed analysis results from a prior dry-run), the expensive
+    ffmpeg analysis phase is skipped for cached files.
     """
     destinations, output_root = _build_destinations(paths)
     rows = _run_batch(destinations, tools, preview_file, max_workers,
-                      on_progress, on_result=on_result)
+                      on_progress, analysis_cache=analysis_cache,
+                      on_result=on_result)
     return rows, output_root
 
 
