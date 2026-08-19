@@ -36,33 +36,34 @@ def _decode_drop_args(args):
     return out
 
 
-def _escape_applescript(s):
-    """Escape a string for embedding in an AppleScript quoted string."""
-    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
-
-
 def _notify(title, message, alert_if_problem=False):
     """Show a completion notification, best-effort and platform-aware.
 
     macOS: osascript notification (+ alert dialog on problems).
     Linux: notify-send. Other platforms: no-op. Never raises.
     """
-    safe_msg = _escape_applescript(message)
-    safe_title = _escape_applescript(title)
     try:
         if sys.platform == "darwin":
+            display_notif = (
+                'on run argv\n'
+                '  display notification (item 2 of argv) with title (item 1 of argv)\n'
+                'end run'
+            )
             subprocess.run(
-                ["osascript", "-e",
-                 'display notification "%s" with title "%s"' % (safe_msg, safe_title)],
+                ["osascript", "-e", display_notif, "--", title, message],
                 check=False)
             if alert_if_problem:
+                display_dialog = (
+                    'on run argv\n'
+                    '  display dialog (item 2 of argv) buttons {"OK"} default button "OK" '
+                    'with title (item 1 of argv)\n'
+                    'end run'
+                )
                 subprocess.run(
-                    ["osascript", "-e",
-                     'display dialog "%s" buttons {"OK"} default button "OK" '
-                     'with title "%s"' % (safe_msg, safe_title)],
+                    ["osascript", "-e", display_dialog, "--", title, message],
                     check=False)
         elif sys.platform.startswith("linux"):
-            subprocess.run(["notify-send", safe_title, safe_msg], check=False)
+            subprocess.run(["notify-send", title, message], check=False)
         # else: no notification backend available; ignore.
     except Exception:  # noqa: BLE001 - never let UI break processing
         pass

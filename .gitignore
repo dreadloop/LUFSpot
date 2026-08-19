@@ -3,3 +3,17 @@ LUFSpot.app/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Temp files from crash/interrupt
+*.lufspot_tmp
+
+# Environment / secrets
+.env
+.env.*
+
+# Logs
+*.log
+
+# IDEs
+.vscode/
+.idea/

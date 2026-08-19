@@ -34,6 +34,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 
 import numpy as np
@@ -383,20 +384,24 @@ def apply_lossless_gain(src, dst, steps, tools):
     """
     dst_dir = os.path.dirname(dst) or "."
     os.makedirs(dst_dir, exist_ok=True)
-    tmp = dst + ".lufspot_tmp"
-    if os.path.exists(tmp):
-        os.remove(tmp)
-    shutil.copy2(src, tmp)
-    cmd = [tools["mp3rgain"], "-g", str(int(steps)), "-p", tmp]
-    proc = _run(tools, cmd)
-    if proc.returncode != 0:
+    fd, tmp = tempfile.mkstemp(suffix=".lufspot_tmp", dir=dst_dir)
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        cmd = [tools["mp3rgain"], "-g", str(int(steps)), "-p", tmp]
+        proc = _run(tools, cmd)
+        if proc.returncode != 0:
+            raise ToolError(
+                "mp3rgain failed: "
+                + proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+            )
+        if not os.path.exists(tmp):
+            raise ToolError("mp3rgain produced no output")
+        os.replace(tmp, dst)
+    except BaseException:
         if os.path.exists(tmp):
             os.remove(tmp)
-        raise ToolError("mp3rgain failed: "
-                        + proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN])
-    if not os.path.exists(tmp):
-        raise ToolError("mp3rgain produced no output")
-    os.replace(tmp, dst)
+        raise
     return True
 
 
