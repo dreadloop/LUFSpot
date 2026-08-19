@@ -97,8 +97,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:b xRadius:14 yRadius:14];
     [path setLineWidth:2.5];
     NSColor *stroke = self.highlight
-        ? [NSColor colorWithCalibratedRed:0.15 green:0.55 blue:0.95 alpha:1.0]
-        : [NSColor colorWithCalibratedRed:0.2 green:0.55 blue:0.9 alpha:0.55];
+        ? [NSColor controlAccentColor]
+        : [[NSColor controlAccentColor] colorWithAlphaComponent:0.45];
     [stroke set];
     [path setLineDash:dash count:2 phase:0];
     [path stroke];
@@ -295,6 +295,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, strong) NSButton *applyBtn;
 @property (nonatomic, strong) NSButton *cancelBtn;
 @property (nonatomic, strong) NSProgressIndicator *spinner;
+@property (nonatomic, strong) NSProgressIndicator *progressBar;
 @property (nonatomic, strong) NSTextField *statusLabel;
 
 // Data
@@ -349,14 +350,102 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
 - (void)buildMenu {
     NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@"MainMenu"];
+
+    // --- Application menu ---
     NSMenuItem *appMenuItem = [[NSMenuItem alloc] init];
     [mainMenu addItem:appMenuItem];
-
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"LUFSpot"];
     [appMenuItem setSubmenu:appMenu];
+    [appMenu addItemWithTitle:@"About LUFSpot"
+                        action:@selector(orderFrontStandardAboutPanel:)
+                 keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Hide LUFSpot"
+                        action:@selector(hide:)
+                 keyEquivalent:@"h"];
+    NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others"
+                                                action:@selector(hideOtherApplications:)
+                                         keyEquivalent:@"h"];
+    hideOthers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [appMenu addItemWithTitle:@"Show All"
+                        action:@selector(unhideAllApplications:)
+                 keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Quit LUFSpot"
                         action:@selector(terminate:)
                  keyEquivalent:@"q"];
+
+    // --- File menu ---
+    NSMenuItem *fileMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:fileMenuItem];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    [fileMenuItem setSubmenu:fileMenu];
+    [fileMenu addItemWithTitle:@"Open Files\u2026"
+                         action:@selector(openFiles:)
+                  keyEquivalent:@"o"];
+    [fileMenu addItemWithTitle:@"Open Folder\u2026"
+                         action:@selector(openFolder:)
+                  keyEquivalent:@"O"];
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    [fileMenu addItemWithTitle:@"Close Window"
+                         action:@selector(performClose:)
+                  keyEquivalent:@"w"];
+
+    // --- Edit menu ---
+    NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:editMenuItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenuItem setSubmenu:editMenu];
+    [editMenu addItemWithTitle:@"Undo"
+                         action:@selector(undo:)
+                  keyEquivalent:@"z"];
+    [editMenu addItemWithTitle:@"Redo"
+                         action:@selector(redo:)
+                  keyEquivalent:@"Z"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"Cut"
+                         action:@selector(cut:)
+                  keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy"
+                         action:@selector(copy:)
+                  keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste"
+                         action:@selector(paste:)
+                  keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All"
+                         action:@selector(selectAll:)
+                  keyEquivalent:@"a"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *removeItem = [[NSMenuItem alloc]
+        initWithTitle:@"Remove Selected"
+               action:@selector(removeSelected:)
+        keyEquivalent:@"\uF728"];
+    removeItem.keyEquivalentModifierMask = 0;
+    [editMenu addItem:removeItem];
+
+    // --- Window menu ---
+    NSMenuItem *windowMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:windowMenuItem];
+    NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [windowMenuItem setSubmenu:windowMenu];
+    [windowMenu addItemWithTitle:@"Minimize"
+                           action:@selector(performMiniaturize:)
+                    keyEquivalent:@"m"];
+    [windowMenu addItemWithTitle:@"Zoom"
+                           action:@selector(performZoom:)
+                    keyEquivalent:@""];
+    [NSApp setWindowsMenu:windowMenu];
+
+    // --- Help menu ---
+    NSMenuItem *helpMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:helpMenuItem];
+    NSMenu *helpMenu = [[NSMenu alloc] initWithTitle:@"Help"];
+    [helpMenuItem setSubmenu:helpMenu];
+    [helpMenu addItemWithTitle:@"LUFSpot Help"
+                         action:@selector(showHelp:)
+                  keyEquivalent:@"?"];
+    [NSApp setHelpMenu:helpMenu];
+
     [NSApp setMainMenu:mainMenu];
 }
 
@@ -410,6 +499,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                               action:@selector(openFolder:)];
     filesBtn.translatesAutoresizingMaskIntoConstraints = NO;
     folderBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    filesBtn.toolTip = @"Select MP3 files to add to the processing list";
+    folderBtn.toolTip = @"Select a folder to scan for MP3 files";
     [self.dropModeView addSubview:filesBtn];
     [self.dropModeView addSubview:folderBtn];
 
@@ -456,7 +547,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.tableView = [[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 536, 340)];
     self.tableView.allowsMultipleSelection = YES;
     self.tableView.usesAlternatingRowBackgroundColors = YES;
-    self.tableView.rowHeight = 22;
+    self.tableView.rowHeight = ceil([NSFont systemFontOfSize:12].capHeight) + 10;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
@@ -511,6 +602,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                         target:self
                                         action:@selector(removeSelected:)];
     self.removeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.removeBtn.toolTip = @"Remove selected files from the list";
     [self.removeBtn setEnabled:NO];
     [self.reviewModeView addSubview:self.removeBtn];
 
@@ -518,12 +610,16 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                          target:self
                                          action:@selector(addMoreFiles:)];
     self.addMoreBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.addMoreBtn.toolTip = @"Add more files or folders to the list";
+    self.addMoreBtn.keyEquivalent = @"A";
+    self.addMoreBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     [self.reviewModeView addSubview:self.addMoreBtn];
 
     self.dryRunBtn = [NSButton buttonWithTitle:@"Dry Run"
                                         target:self
                                         action:@selector(performDryRun:)];
     self.dryRunBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.dryRunBtn.toolTip = @"Preview volume adjustments without modifying files";
     [self.dryRunBtn setKeyEquivalent:@"r"];
     [self.dryRunBtn setKeyEquivalentModifierMask:NSEventModifierFlagCommand];
     [self.reviewModeView addSubview:self.dryRunBtn];
@@ -532,6 +628,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                        target:self
                                        action:@selector(performApply:)];
     self.applyBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.applyBtn.toolTip = @"Apply volume normalization to all listed files";
     [self.applyBtn setKeyEquivalent:@"\r"];
     [self.applyBtn setEnabled:NO];
     [self.reviewModeView addSubview:self.applyBtn];
@@ -542,6 +639,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                          target:self
                                          action:@selector(cancelTask:)];
     self.cancelBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.cancelBtn.toolTip = @"Cancel the current operation";
     [self.cancelBtn setHidden:YES];
     [self.reviewModeView addSubview:self.cancelBtn];
 
@@ -560,6 +658,16 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.spinner.displayedWhenStopped = NO;
     self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
     [self.reviewModeView addSubview:self.spinner];
+
+    // Progress bar (determinate, shown during batch processing)
+    self.progressBar = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+    self.progressBar.style = NSProgressIndicatorStyleBar;
+    self.progressBar.minValue = 0;
+    self.progressBar.maxValue = 1.0;
+    self.progressBar.doubleValue = 0;
+    self.progressBar.translatesAutoresizingMaskIntoConstraints = NO;
+    self.progressBar.hidden = YES;
+    [self.reviewModeView addSubview:self.progressBar];
 
     [content addSubview:self.reviewModeView];
 
@@ -591,13 +699,17 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         @"apply": self.applyBtn,
         @"status": self.statusLabel,
         @"spin": self.spinner,
+        @"progress": self.progressBar,
     };
 
     [self.reviewModeView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[scroll]-20-|"
                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[scroll]-12-[remove(28)]-8-[status]-10-|"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[scroll]-12-[remove(28)]-8-[status]-4-[progress(==spinner)]-6-|"
+                                                options:0 metrics:nil views:rv]];
+    [self.reviewModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[progress]-20-|"
                                                 options:0 metrics:nil views:rv]];
 
     [self.reviewModeView addConstraints:
@@ -814,6 +926,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 - (void)setBusy:(BOOL)busy {
     if (busy) {
         [self.spinner startAnimation:nil];
+        self.progressBar.doubleValue = 0;
+        self.progressBar.hidden = NO;
         [self.dryRunBtn setEnabled:NO];
         [self.applyBtn setHidden:YES];
         [self.removeBtn setEnabled:NO];
@@ -821,6 +935,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         [self.cancelBtn setHidden:NO];
     } else {
         [self.spinner stopAnimation:nil];
+        self.progressBar.hidden = YES;
         [self.cancelBtn setHidden:YES];
         [self.applyBtn setHidden:NO];
         [self.removeBtn setEnabled:YES];
@@ -981,6 +1096,11 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     // Update the progress label.
     self.statusLabel.stringValue = [NSString stringWithFormat:@"Processing %lu / %lu \u2014 %@",
                                     shownCurrent, shownTotal, fileName];
+
+    // Update the determinate progress bar.
+    if (shownTotal > 0) {
+        self.progressBar.doubleValue = (double)shownCurrent / (double)shownTotal;
+    }
 }
 
 - (void)taskDidTerminate:(NSTask *)t stderrData:(NSData *)errData {
@@ -1223,10 +1343,16 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         if ([line hasPrefix:@"Output:"]) outPath = [line substringFromIndex:8];
         else if ([line hasPrefix:@"Report:"]) repPath = [line substringFromIndex:8];
     }
+
+    BOOL hasFailures = NO;
+    for (FileEntry *e in self.fileList) {
+        if ([e.status hasSuffix:@"FAILED"]) { hasFailures = YES; break; }
+    }
+
     NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"LUFSpot \u2014 done";
+    alert.messageText = hasFailures ? @"LUFSpot \u2014 completed with errors" : @"LUFSpot \u2014 done";
     alert.informativeText = outStr;
-    alert.alertStyle = NSAlertStyleInformational;
+    alert.alertStyle = hasFailures ? NSAlertStyleWarning : NSAlertStyleInformational;
 
     NSButton *openFolderBtn = nil, *openReportBtn = nil;
     if (outPath.length) openFolderBtn = [alert addButtonWithTitle:@"Open Output Folder"];
@@ -1240,13 +1366,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
     }
 
-    // Reset to drop mode for next batch
-    [self.fileList removeAllObjects];
-    [self.pathSet removeAllObjects];
-    [self.pathIndex removeAllObjects];
+    // Keep the file list intact so the user can review results or re-apply.
     self.dryRunDone = NO;
-    self.outputRoot = nil;
-    [self switchToDropMode:nil];
+    [self.tableView reloadData];
+    [self updateStatusForCount];
 }
 
 // ---------------------------------------------------------------------------
