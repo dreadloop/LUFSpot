@@ -21,7 +21,9 @@ Performance notes:
     the GIL), threads provide true parallel speedup on multi-core machines.
   * A single _probe_all() call replaces what used to be 3-4 separate ffprobe
     invocations per file during verification.
-  * The re-encode check uses windowed decode (2s) instead of full-file decode.
+  * The re-encode check decodes full files at native sample rate using chunked
+    streaming (64K-sample chunks) to compare every sample against the expected
+    gain factor, with bounded memory.
 """
 
 from __future__ import annotations
@@ -37,6 +39,12 @@ import struct
 import subprocess
 import tempfile
 import threading
+try:
+    from mutagen.id3 import ID3, ID3NoHeaderError
+    from mutagen.mp3 import MP3
+    MUTAGEN_AVAILABLE = True
+except Exception:
+    MUTAGEN_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
 # Policy constants (hard-coded on purpose: this utility has exactly one job)
@@ -57,23 +65,21 @@ MAX_STEPS = 30               # safety cap (~ +45 dB / -45 dB)
 NO_CHANGE_BAND_DB = 0.8
 
 # Verification tolerances
-GAIN_TOL_DB = 0.75           # applied gain must be within this of expected
+# Gain verification: 1.5 dB steps, allow small measurement noise (0.3 dB).
+# This rejects off-by-one-step errors (which would be ~1.5 dB) while allowing
+# normal loudness measurement variance.
+GAIN_TOL_DB = 0.30
 TP_TOL_DB = 0.30             # true peak may slightly exceed ceiling by this
-# Max absolute (full-scale) decode difference that still counts as pure
-# multiplicative gain. We already prove the gain amount via an independent
-# loudness re-measure (gain_matches); this is a supplementary structural
-# check. Quiet signals have small RMS, which inflates an RMS-relative metric,
-# so we compare the absolute peak error instead.
+
+# Re-encode detection: compare full decoded streams with streaming chunked
+# comparison to avoid memory issues. No duration limit, native sample rate.
+# Absolute tolerance for per-sample difference after gain scaling.
 REENCODE_ABS_TOL = 0.05
+REENCODE_CHUNK_SAMPLES = 65536
 
-# Decoded-audio comparison stride (keep memory usage bounded when comparing
-# two full-length decoded streams for re-encode detection).
-REENCODE_SAMPLE_STEP = 200_000
-
-# Allowed bitrate difference (bps) between original and result in verification.
-# MP3 gain application does not change the bitstream, so a large delta indicates
-# something went wrong.
-BITRATE_TOL_BPS = 2_000
+# Bitrate verification: lossless gain must not change bitstream at all.
+# Use 0 tolerance + frame count check for robustness against ffprobe variance.
+BITRATE_TOL_BPS = 0
 
 # Maximum number of characters kept from a subprocess error message.
 ERROR_SNIPPET_LEN = 600
@@ -499,18 +505,47 @@ def apply_lossless_gain(src, dst, steps, tools):
 
 
 
-def _decode_raw(path, tools, rate=32000, max_duration=2):
-    """Decode audio to raw float32 PCM bytes."""
+def _decode_raw_stream(path, tools):
+    """Decode full audio to raw float32 PCM at native sample rate, yielding chunks.
+
+    Yields (chunk_bytes, sample_rate) where chunk_bytes is a bytes object
+    containing float32 little-endian samples (4 bytes per sample per channel).
+    """
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-loglevel", "error", "-i", path,
-        "-t", str(max_duration),
-        "-af", "aresample=%d" % rate, "-f", "f32le",
-        "-acodec", "pcm_f32le", "-",
+        "-f", "f32le", "-acodec", "pcm_f32le", "-",
+    ]
+    proc = subprocess.Popen(
+        cmd, env=tools["env"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    if proc.stdout is None:
+        raise ToolError("decode failed (no stdout)")
+    # Read and yield chunks of REENCODE_CHUNK_SAMPLES samples
+    bytes_per_sample = 4
+    chunk_size = REENCODE_CHUNK_SAMPLES * bytes_per_sample
+    while True:
+        chunk = proc.stdout.read(chunk_size)
+        if not chunk:
+            break
+        yield chunk
+    proc.wait()
+    if proc.returncode != 0:
+        stderr = proc.stderr.read().decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+        raise ToolError("decode failed: " + stderr)
+
+
+def _get_sample_rate(path, tools):
+    """Get the native sample rate of an audio file."""
+    cmd = [
+        tools["ffprobe"], "-v", "error",
+        "-show_entries", "stream=sample_rate",
+        "-select_streams", "a:0", "-of", "csv=p=0", path,
     ]
     proc = _run(tools, cmd)
-    if proc.returncode != 0:
-        raise ToolError("decode failed")
-    return proc.stdout
+    out = proc.stdout.decode().strip()
+    if not out:
+        raise ToolError("could not read sample rate")
+    return int(out.splitlines()[0])
 
 
 def no_reencode_detected(original, result, expected_gain_db, tools):
@@ -518,21 +553,122 @@ def no_reencode_detected(original, result, expected_gain_db, tools):
 
     Returns True if no re-encode detected, False if re-encode detected,
     or None if the check could not be completed (e.g. I/O error).
+
+    Uses streaming chunked comparison to avoid loading full decoded audio
+    into memory. Compares at native sample rate (no resampling).
     """
     try:
-        a_raw = _decode_raw(original, tools)
-        b_raw = _decode_raw(result, tools)
+        orig_sr = _get_sample_rate(original, tools)
+        result_sr = _get_sample_rate(result, tools)
+        if orig_sr != result_sr:
+            return False  # Sample rate change = re-encode
+        g = 10 ** (expected_gain_db / 20.0)
+        orig_stream = _decode_raw_stream(original, tools)
+        result_stream = _decode_raw_stream(result, tools)
+        for a_chunk, b_chunk in zip(orig_stream, result_stream):
+            n = min(len(a_chunk), len(b_chunk)) // 4
+            if n == 0:
+                continue
+            a_floats = struct.unpack("<%df" % n, a_chunk[:n * 4])
+            b_floats = struct.unpack("<%df" % n, b_chunk[:n * 4])
+            for a, b in zip(a_floats, b_floats):
+                if abs(b - a * g) >= REENCODE_ABS_TOL:
+                    return False
+        return True
     except Exception:  # noqa: BLE001
         return None
-    n = min(len(a_raw) // 4, len(b_raw) // 4)
-    if n == 0:
-        return True
-    g = 10 ** (expected_gain_db / 20.0)
-    step = max(1, n // REENCODE_SAMPLE_STEP)
-    a_floats = struct.unpack("<%df" % n, a_raw[:n * 4])[::step]
-    b_floats = struct.unpack("<%df" % n, b_raw[:n * 4])[::step]
-    max_diff = max(abs(b - a * g) for a, b in zip(a_floats, b_floats))
-    return max_diff < REENCODE_ABS_TOL
+
+
+def _get_frame_count(path, tools):
+    """Get MP3 frame count using ffprobe."""
+    cmd = [
+        tools["ffprobe"], "-v", "error",
+        "-show_entries", "packet=size",
+        "-select_streams", "a:0", "-of", "csv=p=0", path,
+    ]
+    proc = _run(tools, cmd)
+    lines = proc.stdout.decode().strip().splitlines()
+    return len([l for l in lines if l])
+
+
+def _compare_id3_frames(original, result):
+    """Compare ID3 frames between original and result using mutagen.
+
+    Returns (ok, missing_frames, changed_frames) where:
+    - ok: True if all non-ignored frames match
+    - missing_frames: list of frame IDs present in original but not in result
+    - changed_frames: list of frame IDs where content differs
+    """
+    if not MUTAGEN_AVAILABLE:
+        return True, [], []
+
+    try:
+        orig_id3 = ID3(original)
+    except ID3NoHeaderError:
+        orig_id3 = None
+    try:
+        result_id3 = ID3(result)
+    except ID3NoHeaderError:
+        result_id3 = None
+
+    if orig_id3 is None and result_id3 is None:
+        return True, [], []
+    if orig_id3 is None or result_id3 is None:
+        return False, ["ID3 header missing"], []
+
+    # Frames that are allowed to change (gain/ReplayGain tags, encoder info)
+    IGNORE_FRAME_IDS = {
+        "TXXX:mp3gain_undo",
+        "TXXX:mp3gain_minmax",
+        "TXXX:replaygain_track_gain",
+        "TXXX:replaygain_track_peak",
+        "TXXX:replaygain_album_gain",
+        "TXXX:replaygain_album_peak",
+        "TXXX:replaygain_reference_loudness",
+        "TSSE",  # Software/Hardware and settings used for encoding
+        "TENC",  # Encoded by
+    }
+
+    orig_frames = {}
+    for frame in orig_id3.values():
+        key = frame.FrameID
+        if key == "TXXX":
+            key = "TXXX:%s" % frame.desc
+        orig_frames[key] = frame
+
+    result_frames = {}
+    for frame in result_id3.values():
+        key = frame.FrameID
+        if key == "TXXX":
+            key = "TXXX:%s" % frame.desc
+        result_frames[key] = frame
+
+    missing = []
+    changed = []
+    for frame_id, orig_frame in orig_frames.items():
+        if frame_id in IGNORE_FRAME_IDS:
+            continue
+        if frame_id not in result_frames:
+            missing.append(frame_id)
+        else:
+            result_frame = result_frames[frame_id]
+            # Compare frame data (text content, etc.)
+            if orig_frame != result_frame:
+                # For text frames, compare the text content
+                if hasattr(orig_frame, 'text') and hasattr(result_frame, 'text'):
+                    if orig_frame.text != result_frame.text:
+                        changed.append(frame_id)
+                else:
+                    changed.append(frame_id)
+
+    # Also check for unexpected new frames (not in original, not ignored)
+    for frame_id in result_frames:
+        if frame_id not in orig_frames and frame_id not in IGNORE_FRAME_IDS:
+            # New frame added - could be ok (e.g. new metadata) but flag it
+            pass
+
+    ok = len(missing) == 0 and len(changed) == 0
+    return ok, missing, changed
 
 
 def verify(original, result, plan, tools, original_probe=None):
@@ -552,11 +688,21 @@ def verify(original, result, plan, tools, original_probe=None):
         r_probe.get("sample_rate") == o_probe.get("sample_rate")
         and r_probe.get("sample_rate") is not None
     )
-    checks["bitrate_same"] = (
-        o_probe.get("bit_rate") is not None
-        and r_probe.get("bit_rate") is not None
-        and abs(r_probe["bit_rate"] - o_probe["bit_rate"]) < BITRATE_TOL_BPS
+
+    # Bitrate: exact match (0 tolerance) + frame count must match
+    o_bitrate = o_probe.get("bit_rate")
+    r_bitrate = r_probe.get("bit_rate")
+    bitrate_match = (
+        o_bitrate is not None
+        and r_bitrate is not None
+        and abs(r_bitrate - o_bitrate) < BITRATE_TOL_BPS
     )
+    # Frame count check: lossless gain must not add/remove frames
+    o_frames = _get_frame_count(original, tools)
+    r_frames = _get_frame_count(result, tools)
+    frame_count_match = (o_frames == r_frames) and o_frames > 0
+    checks["bitrate_same"] = bitrate_match and frame_count_match
+    checks["frame_count_same"] = frame_count_match
 
     a = analyze(result, tools, _probed_info=r_probe)
     checks["reanalyze_ok"] = a["ok"]
@@ -573,15 +719,23 @@ def verify(original, result, plan, tools, original_probe=None):
         checks["resulting_lufs"] = None
         checks["resulting_tp"] = None
 
-    ot = o_probe["tags"]
-    rt = r_probe["tags"]
-    missing = [
-        k for k in ot
-        if k not in IGNORE_TAGS and (k not in rt or rt[k] != ot[k])
-    ]
-    art_ok = (not o_probe["has_artwork"]) or r_probe["has_artwork"]
-    checks["metadata_ok"] = len(missing) == 0 and art_ok
-    checks["metadata_missing"] = missing
+    # Metadata: use mutagen for frame-level comparison if available,
+    # fall back to ffprobe tag comparison
+    if MUTAGEN_AVAILABLE:
+        meta_ok, missing_frames, changed_frames = _compare_id3_frames(original, result)
+        checks["metadata_ok"] = meta_ok
+        checks["metadata_missing_frames"] = missing_frames
+        checks["metadata_changed_frames"] = changed_frames
+    else:
+        ot = o_probe["tags"]
+        rt = r_probe["tags"]
+        missing = [
+            k for k in ot
+            if k not in IGNORE_TAGS and (k not in rt or rt[k] != ot[k])
+        ]
+        art_ok = (not o_probe["has_artwork"]) or r_probe["has_artwork"]
+        checks["metadata_ok"] = len(missing) == 0 and art_ok
+        checks["metadata_missing"] = missing
 
     reencode = no_reencode_detected(
         original, result, plan["steps"] * STEP_DB, tools
