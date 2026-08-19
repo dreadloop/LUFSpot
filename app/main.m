@@ -1229,6 +1229,23 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (void)cancelCompleted {
+    // Sweep any *.lufspot_tmp orphans under the output root. The Python
+    // SIGTERM handler should already have removed the in-flight tmp, but
+    // this also catches leftovers from a previously crashed run.
+    if (self.outputRoot.length) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *root = [NSURL fileURLWithPath:self.outputRoot];
+        NSDirectoryEnumerator<NSURL *> *en =
+            [fm enumeratorAtURL:root
+         includingPropertiesForKeys:nil
+                            options:0
+                        errorHandler:nil];
+        for (NSURL *u in en) {
+            if ([[u lastPathComponent] hasSuffix:@".lufspot_tmp"]) {
+                [fm removeItemAtURL:u error:nil];
+            }
+        }
+    }
     self.statusLabel.stringValue = @"Cancelled \u2014 apply interrupted";
     self.dryRunDone = NO;
     [self.applyBtn setEnabled:NO];

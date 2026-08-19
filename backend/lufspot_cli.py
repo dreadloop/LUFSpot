@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -70,6 +71,13 @@ def _notify(title, message, alert_if_problem=False):
 
 
 def main(argv):
+    # Remove any in-flight .lufspot_tmp files when the parent (.app launcher
+    # or Terminal) sends SIGTERM/SIGINT -- e.g. Cancel button, window close,
+    # app quit. Python's default SIGTERM disposition exits without unwinding,
+    # so apply_lossless_gain's own `except BaseException` cleanup cannot run.
+    signal.signal(signal.SIGTERM, C.cleanup_inflight_tmps)
+    signal.signal(signal.SIGINT, C.cleanup_inflight_tmps)
+
     args = _decode_drop_args(argv[1:])
     # Separate known CLI flags from positional file/folder paths in a single
     # pass.  This avoids the earlier pattern of `in`-checks + list rebuilds,

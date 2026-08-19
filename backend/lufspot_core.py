@@ -32,6 +32,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -391,6 +392,46 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
 # Lossless gain application (never re-encodes)
 # ---------------------------------------------------------------------------
 
+# Tracks in-flight .lufspot_tmp files so a SIGTERM/SIGINT handler can remove
+# them even when the normal `except BaseException` cleanup in
+# apply_lossless_gain cannot run (Python's default SIGTERM disposition exits
+# immediately without unwinding the stack). Guarded by a lock because
+# apply_lossless_gain may run in a ThreadPoolExecutor worker while the signal
+# handler runs on the main thread.
+_inflight_tmps = set()
+_inflight_lock = threading.Lock()
+
+
+def _register_tmp(path):
+    with _inflight_lock:
+        _inflight_tmps.add(path)
+
+
+def _unregister_tmp(path):
+    with _inflight_lock:
+        _inflight_tmps.discard(path)
+
+
+def cleanup_inflight_tmps(signum=None, frame=None):
+    """Remove every tracked .lufspot_tmp file, then re-raise the default
+    disposition so the parent process observes the original signal exit
+    status (e.g. the .app launcher checks terminationStatus == SIGTERM).
+
+    Safe to install as a SIGTERM/SIGINT handler on the main thread.
+    """
+    with _inflight_lock:
+        for p in list(_inflight_tmps):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+            _inflight_tmps.discard(p)
+    if signum is not None:
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+
 def apply_lossless_gain(src, dst, steps, tools):
     """Copy src -> dst (atomic), then apply `steps` MP3 gain steps losslessly.
 
@@ -401,6 +442,7 @@ def apply_lossless_gain(src, dst, steps, tools):
     os.makedirs(dst_dir, exist_ok=True)
     fd, tmp = tempfile.mkstemp(suffix=".lufspot_tmp", dir=dst_dir)
     os.close(fd)
+    _register_tmp(tmp)
     try:
         shutil.copy2(src, tmp)
         cmd = [tools["mp3rgain"], "-g", str(int(steps)), "-p", tmp]
@@ -417,6 +459,8 @@ def apply_lossless_gain(src, dst, steps, tools):
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
+    finally:
+        _unregister_tmp(tmp)
     return True
 
 
