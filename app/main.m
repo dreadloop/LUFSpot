@@ -237,9 +237,11 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     // Settings
     @property (nonatomic, copy) NSString *defaultOutputDirectory;
     @property (nonatomic, assign) BOOL askBeforeApply;
+    @property (nonatomic, assign) BOOL showNotifications;
     @property (nonatomic, strong) NSWindow *settingsWindow;
     @property (nonatomic, strong) NSTextField *settingsDirPathLabel;
     @property (nonatomic, strong) NSButton *settingsAskCheckbox;
+    @property (nonatomic, strong) NSButton *settingsNotificationsCheckbox;
 
     // Streaming task support
     @property (nonatomic, strong) NSTask *activeTask;
@@ -280,13 +282,15 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSString *defaultDesktop = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
     NSDictionary *defaults = @{
         @"LUFSpotDefaultOutputDirectory": defaultDesktop,
-        @"LUFSpotAskBeforeApply": @NO
+        @"LUFSpotAskBeforeApply": @NO,
+        @"LUFSpotShowNotifications": @YES
     };
     [[NSUserDefaults standardUserDefaults] registerDefaults:defaults];
     
     // Load settings
     self.defaultOutputDirectory = [[NSUserDefaults standardUserDefaults] stringForKey:@"LUFSpotDefaultOutputDirectory"];
     self.askBeforeApply = [[NSUserDefaults standardUserDefaults] boolForKey:@"LUFSpotAskBeforeApply"];
+    self.showNotifications = [[NSUserDefaults standardUserDefaults] boolForKey:@"LUFSpotShowNotifications"];
     
     [self setupNotifications];
     [self buildMenu];
@@ -1461,6 +1465,15 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.settingsAskCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
     [contentView addSubview:self.settingsAskCheckbox];
     
+    // Show notifications checkbox
+    self.settingsNotificationsCheckbox = [[NSButton alloc] initWithFrame:NSZeroRect];
+    [self.settingsNotificationsCheckbox setButtonType:NSButtonTypeSwitch];
+    self.settingsNotificationsCheckbox.title = @"Show notifications on completion";
+    self.settingsNotificationsCheckbox.font = [NSFont systemFontOfSize:12];
+    self.settingsNotificationsCheckbox.state = self.showNotifications ? NSControlStateValueOn : NSControlStateValueOff;
+    self.settingsNotificationsCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
+    [contentView addSubview:self.settingsNotificationsCheckbox];
+    
     // Done button
     NSButton *doneBtn = [NSButton buttonWithTitle:@"Done"
                                            target:self
@@ -1477,6 +1490,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         @"dirPath": self.settingsDirPathLabel,
         @"chooseBtn": chooseBtn,
         @"askCheckbox": self.settingsAskCheckbox,
+        @"notifyCheckbox": self.settingsNotificationsCheckbox,
         @"doneBtn": doneBtn
     };
     
@@ -1493,11 +1507,14 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[askCheckbox]-20-|"
                                             options:0 metrics:nil views:views]];
     [contentView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[notifyCheckbox]-20-|"
+                                            options:0 metrics:nil views:views]];
+    [contentView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:[doneBtn(80)]-20-|"
                                             options:0 metrics:nil views:views]];
     
     [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-16-[section]-16-[dirLabel]-4-[dirPath(28)]-16-[askCheckbox]-20-[doneBtn]-16-|"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-16-[section]-16-[dirLabel]-4-[dirPath(28)]-16-[askCheckbox]-8-[notifyCheckbox]-20-[doneBtn]-16-|"
                                             options:0 metrics:nil views:views]];
     [contentView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"V:[chooseBtn(28)]"
@@ -1537,13 +1554,16 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 - (void)saveSettings:(id)sender {
     NSString *dirPath = self.settingsDirPathLabel.stringValue;
     BOOL askBefore = [self.settingsAskCheckbox state] == NSControlStateValueOn;
+    BOOL showNotifications = [self.settingsNotificationsCheckbox state] == NSControlStateValueOn;
     
     [[NSUserDefaults standardUserDefaults] setObject:dirPath forKey:@"LUFSpotDefaultOutputDirectory"];
     [[NSUserDefaults standardUserDefaults] setBool:askBefore forKey:@"LUFSpotAskBeforeApply"];
+    [[NSUserDefaults standardUserDefaults] setBool:showNotifications forKey:@"LUFSpotShowNotifications"];
     [[NSUserDefaults standardUserDefaults] synchronize];
     
     self.defaultOutputDirectory = dirPath;
     self.askBeforeApply = askBefore;
+    self.showNotifications = showNotifications;
     
     [self.window endSheet:self.settingsWindow];
     self.settingsWindow = nil;
@@ -1622,27 +1642,29 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [self setBusy:NO];
 
     // Post dry run completion notification
-    NSMutableDictionary *statusCounts = [NSMutableDictionary dictionary];
-    for (FileEntry *e in self.fileList) {
-        NSString *status = e.status ?: @"unknown";
-        statusCounts[status] = @([statusCounts[status] integerValue] + 1);
+    if (self.showNotifications) {
+        NSMutableDictionary *statusCounts = [NSMutableDictionary dictionary];
+        for (FileEntry *e in self.fileList) {
+            NSString *status = e.status ?: @"unknown";
+            statusCounts[status] = @([statusCounts[status] integerValue] + 1);
+        }
+
+        NSMutableArray *summaryParts = [NSMutableArray array];
+        for (NSString *status in statusCounts) {
+            [summaryParts addObject:[NSString stringWithFormat:@"%@ %@", statusCounts[status], status]];
+        }
+        NSString *summaryBody = [summaryParts componentsJoinedByString:@", "];
+
+        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+        content.title = @"LUFSpot \u2014 Dry run complete";
+        content.body = [NSString stringWithFormat:@"%lu file(s): %@", (unsigned long)self.fileList.count, summaryBody];
+        content.sound = [UNNotificationSound defaultSound];
+        content.categoryIdentifier = @"DRY_RUN_COMPLETE";
+
+        UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
+            content:content trigger:nil];
+        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
     }
-
-    NSMutableArray *summaryParts = [NSMutableArray array];
-    for (NSString *status in statusCounts) {
-        [summaryParts addObject:[NSString stringWithFormat:@"%@ %@", statusCounts[status], status]];
-    }
-    NSString *summaryBody = [summaryParts componentsJoinedByString:@", "];
-
-    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-    content.title = @"LUFSpot \u2014 Dry run complete";
-    content.body = [NSString stringWithFormat:@"%lu file(s): %@", (unsigned long)self.fileList.count, summaryBody];
-    content.sound = [UNNotificationSound defaultSound];
-    content.categoryIdentifier = @"DRY_RUN_COMPLETE";
-
-    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
-        content:content trigger:nil];
-    [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
 }
 
 // ---------------------------------------------------------------------------
@@ -1732,16 +1754,18 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         if ([e.status hasSuffix:@"FAILED"]) { hasFailures = YES; break; }
     }
 
-    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-    content.title = hasFailures ? @"LUFSpot \u2014 completed with errors" : @"LUFSpot \u2014 done";
-    content.body = outStr;
-    content.sound = [UNNotificationSound defaultSound];
-    content.categoryIdentifier = @"APPLY_COMPLETE";
-    content.userInfo = @{@"outputPath": outPath ?: @"", @"reportPath": repPath ?: @""};
+    if (self.showNotifications) {
+        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+        content.title = hasFailures ? @"LUFSpot \u2014 completed with errors" : @"LUFSpot \u2014 done";
+        content.body = outStr;
+        content.sound = [UNNotificationSound defaultSound];
+        content.categoryIdentifier = @"APPLY_COMPLETE";
+        content.userInfo = @{@"outputPath": outPath ?: @"", @"reportPath": repPath ?: @""};
 
-    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
-        content:content trigger:nil];
-    [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
+        UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
+            content:content trigger:nil];
+        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
+    }
 
     // Keep the file list intact so the user can review results or re-apply.
     self.applyDone = YES;
