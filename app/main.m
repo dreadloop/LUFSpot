@@ -1345,9 +1345,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (void)tableView:(NSTableView *)tableView
-  willDisplayCell:(id)cell
+   willDisplayCell:(id)cell
    forTableColumn:(NSTableColumn *)tableColumn
-              row:(NSInteger)row {
+               row:(NSInteger)row {
     if (![tableColumn.identifier isEqualToString:@"status"]) return;
     if (row < 0 || row >= (NSInteger)self.fileList.count) return;
 
@@ -1355,15 +1355,16 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSString *status = self.fileList[row].status;
 
     NSColor *color = [NSColor labelColor];
-    if ([status isEqualToString:@"FAILED"] ||
-        [status isEqualToString:@"ANALYSIS_FAILED"] ||
-        [status isEqualToString:@"PROCESSING_FAILED"] ||
-        [status isEqualToString:@"VERIFICATION_FAILED"]) {
+    if ([status isEqualToString:@"FAILED"]) {
         color = [NSColor systemRedColor];
-    } else if ([status isEqualToString:@"LIMITED_INC"] ||
-               [status isEqualToString:@"LIMITED_DONE"]) {
+    } else if ([status isEqualToString:@"CAP_READY"] ||
+               [status isEqualToString:@"CAP_NORMAL"] ||
+               [status isEqualToString:@"CAP_NORMALIZED"] ||
+               [status isEqualToString:@"ALREADY_CAP_NORMAL"]) {
         color = [NSColor systemYellowColor];
-    } else if ([status isEqualToString:@"NORMAL"]) {
+    } else if ([status isEqualToString:@"NORMAL"] ||
+               [status isEqualToString:@"NORMALIZED"] ||
+               [status isEqualToString:@"ALREADY_NORMAL"]) {
         color = [NSColor systemGreenColor];
     } else if ([status isEqualToString:@"READY"]) {
         color = [NSColor systemBlueColor];

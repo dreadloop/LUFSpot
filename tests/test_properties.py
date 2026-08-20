@@ -65,25 +65,25 @@ class TestChooseGainProperties:
     def test_choose_gain_never_crashes(self, lufs, tp):
         """choose_gain must never raise for any valid input."""
         plan = C.choose_gain(lufs, tp)
-        assert isinstance(plan, dict)
-        assert "steps" in plan
-        assert "status" in plan
-        assert "ideal_gain_db" in plan
-        assert "peak_limited_max_db" in plan
+        assert isinstance(plan, C.GainPlan)
+        assert hasattr(plan, "steps")
+        assert hasattr(plan, "internal_status")
+        assert hasattr(plan, "ideal_gain_db")
+        assert hasattr(plan, "peak_limited_max_db")
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
     @settings(max_examples=200)
     def test_steps_within_bounds(self, lufs, tp):
         """Applied steps must never exceed MAX_STEPS."""
         plan = C.choose_gain(lufs, tp)
-        assert -C.MAX_STEPS <= plan["steps"] <= C.MAX_STEPS
+        assert -C.MAX_STEPS <= plan.steps <= C.MAX_STEPS
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
     @settings(max_examples=200)
-    def test_status_is_valid(self, lufs, tp):
-        """Status must be one of the known values."""
+    def test_internal_status_is_valid(self, lufs, tp):
+        """Internal status must be one of the known values."""
         plan = C.choose_gain(lufs, tp)
-        assert plan["status"] in (
+        assert plan.internal_status in (
             "ALREADY_OPTIMAL",
             "NORMALIZED",
             "PEAK_LIMITED",
@@ -94,7 +94,7 @@ class TestChooseGainProperties:
     def test_applied_gain_is_quantized(self, lufs, tp):
         """Applied gain must be an exact multiple of STEP_DB (1.5 dB)."""
         plan = C.choose_gain(lufs, tp)
-        applied = plan["steps"] * C.STEP_DB
+        applied = plan.steps * C.STEP_DB
         # Check it's exactly representable as integer steps
         assert abs(applied / C.STEP_DB - round(applied / C.STEP_DB)) < 1e-9
 
@@ -106,14 +106,14 @@ class TestChooseGainProperties:
         assume(tp != float("-inf"))  # Skip silent files
 
         plan = C.choose_gain(lufs, tp)
-        if plan["steps"] > 0:
+        if plan.steps > 0:
             # After applying gain, new true peak = original tp + applied_gain
-            applied_gain = plan["steps"] * C.STEP_DB
+            applied_gain = plan.steps * C.STEP_DB
             resulting_tp = tp + applied_gain
             # Allow tiny floating point tolerance
             assert resulting_tp <= C.PEAK_CEILING_DBTP + 1e-9, (
                 f"Peak safety violated: lufs={lufs}, tp={tp}, "
-                f"steps={plan['steps']}, applied={applied_gain}, "
+                f"steps={plan.steps}, applied={applied_gain}, "
                 f"resulting_tp={resulting_tp}, ceiling={C.PEAK_CEILING_DBTP}"
             )
 
@@ -122,33 +122,33 @@ class TestChooseGainProperties:
     def test_attenuation_never_limited_by_peak(self, lufs, tp):
         """Attenuation (negative steps) should never be peak-limited."""
         plan = C.choose_gain(lufs, tp)
-        if plan["steps"] < 0:
-            # Attenuation can always be applied fully; status should be NORMALIZED
+        if plan.steps < 0:
+            # Attenuation can always be applied fully; internal_status should be NORMALIZED
             # peak_limited_max_db may be negative (file already above ceiling)
             # but that doesn't limit attenuation
-            assert plan["status"] == "NORMALIZED"
-            assert plan["status"] != "PEAK_LIMITED"
+            assert plan.internal_status == "NORMALIZED"
+            assert plan.internal_status != "PEAK_LIMITED"
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
     @settings(max_examples=200)
     def test_idempotence_convergence(self, lufs, tp):
         """Re-running choose_gain on the result should converge to 0 steps."""
         plan1 = C.choose_gain(lufs, tp)
-        if plan1["steps"] != 0:
+        if plan1.steps != 0:
             # Simulate applying the gain
-            resulting_lufs = lufs + plan1["steps"] * C.STEP_DB
+            resulting_lufs = lufs + plan1.steps * C.STEP_DB
             # True peak also shifts by same amount (unless it was -inf)
             if tp == float("-inf"):
                 resulting_tp = float("-inf")
             else:
-                resulting_tp = tp + plan1["steps"] * C.STEP_DB
+                resulting_tp = tp + plan1.steps * C.STEP_DB
 
             plan2 = C.choose_gain(resulting_lufs, resulting_tp)
             # Second pass should require no further change
-            assert plan2["steps"] == 0, (
+            assert plan2.steps == 0, (
                 f"Non-convergent: lufs={lufs}->{resulting_lufs}, "
                 f"tp={tp}->{resulting_tp}, "
-                f"plan1_steps={plan1['steps']}, plan2_steps={plan2['steps']}"
+                f"plan1_steps={plan1.steps}, plan2_steps={plan2.steps}"
             )
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
@@ -160,8 +160,8 @@ class TestChooseGainProperties:
         ideal = C.TARGET_LUFS - lufs
 
         if abs(ideal) <= C.NO_CHANGE_BAND_DB:
-            assert plan["steps"] == 0
-            assert plan["status"] == "ALREADY_OPTIMAL"
+            assert plan.steps == 0
+            assert plan.internal_status == "ALREADY_OPTIMAL"
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
     @settings(max_examples=200)
@@ -186,8 +186,8 @@ class TestChooseGainProperties:
     def test_warnings_are_strings(self, lufs, tp):
         """Warnings list must contain only strings."""
         plan = C.choose_gain(lufs, tp)
-        assert isinstance(plan["warnings"], list)
-        for w in plan["warnings"]:
+        assert isinstance(plan.warnings, list)
+        for w in plan.warnings:
             assert isinstance(w, str)
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
@@ -195,9 +195,9 @@ class TestChooseGainProperties:
     def test_reason_is_string(self, lufs, tp):
         """Reason must be a non-empty string when status != ALREADY_OPTIMAL."""
         plan = C.choose_gain(lufs, tp)
-        assert isinstance(plan["reason"], str)
-        if plan["status"] != "ALREADY_OPTIMAL":
-            assert len(plan["reason"]) > 0
+        assert isinstance(plan.reason, str)
+        if plan.internal_status != "ALREADY_OPTIMAL":
+            assert len(plan.reason) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -353,8 +353,8 @@ class TestIntegrationProperties:
         dst2 = temp_dir / f"pass2_{iteration}.mp3"
         row2 = C.process_file(str(dst1), str(dst2), tools)
 
-        # Second pass should be NORMAL (no change needed)
-        assert row2["status"] == "NORMAL"
+        # Second pass should be ALREADY_NORMAL (no change needed)
+        assert row2["status"] == "ALREADY_NORMAL"
         # Output should not exist (idempotent: no rewrite)
         assert not dst2.exists() or row2["actual_mp3_gain_db"] == "+0.00"
 
@@ -373,7 +373,7 @@ class TestRegressionProperties:
         plan = C.choose_gain(lufs, tp)
         ideal = C.TARGET_LUFS - lufs
         if ideal < 0:
-            assert plan["steps"] <= 0
+            assert plan.steps <= 0
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
     @settings(max_examples=200)
@@ -382,9 +382,9 @@ class TestRegressionProperties:
         plan = C.choose_gain(lufs, tp)
         ideal = C.TARGET_LUFS - lufs
         if ideal > 0:
-            assert plan["steps"] >= 0
+            assert plan.steps >= 0
         elif ideal < 0:
-            assert plan["steps"] <= 0
+            assert plan.steps <= 0
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
     @settings(max_examples=200)
@@ -393,7 +393,7 @@ class TestRegressionProperties:
         plan = C.choose_gain(lufs, tp)
         if tp != float("-inf"):
             expected = C.PEAK_CEILING_DBTP - tp
-            assert abs(plan["peak_limited_max_db"] - expected) < 1e-9
+            assert abs(plan.peak_limited_max_db - expected) < 1e-9
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
     @settings(max_examples=200)
@@ -401,7 +401,7 @@ class TestRegressionProperties:
         """ideal_gain_db must equal TARGET_LUFS - integrated_lufs."""
         plan = C.choose_gain(lufs, tp)
         expected = C.TARGET_LUFS - lufs
-        assert abs(plan["ideal_gain_db"] - expected) < 1e-9
+        assert abs(plan.ideal_gain_db - expected) < 1e-9
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +411,7 @@ class TestRegressionProperties:
 class TestExtremeValues:
     """Test behavior at extreme but valid input boundaries."""
 
-    @pytest.mark.parametrize("lufs,tp,expected_status", [
+    @pytest.mark.parametrize("lufs,tp,expected_internal_status", [
         # Very loud files
         (-5.0, -3.0, "NORMALIZED"),
         (-3.0, 0.0, "NORMALIZED"),
@@ -429,11 +429,11 @@ class TestExtremeValues:
         (-13.0, -10.0, "NORMALIZED"),  # ideal = -1.0
         (-15.0, -10.0, "NORMALIZED"),  # ideal = +1.0
     ])
-    def test_known_cases(self, lufs, tp, expected_status):
+    def test_known_cases(self, lufs, tp, expected_internal_status):
         """Explicit known cases that must produce specific results."""
         plan = C.choose_gain(lufs, tp)
-        assert plan["status"] == expected_status, (
-            f"lufs={lufs}, tp={tp}: expected {expected_status}, got {plan['status']}"
+        assert plan.internal_status == expected_internal_status, (
+            f"lufs={lufs}, tp={tp}: expected {expected_internal_status}, got {plan.internal_status}"
         )
 
     @pytest.mark.parametrize("lufs,tp", [
@@ -445,13 +445,13 @@ class TestExtremeValues:
         """Silent/degenerate files (tp=-inf) handled safely."""
         plan = C.choose_gain(lufs, tp)
         # Should never apply positive gain to silent files
-        assert plan["steps"] <= 0
+        assert plan.steps <= 0
         if lufs < C.TARGET_LUFS:
             # Needs boost but can't measure peak -> PEAK_LIMITED
-            assert plan["status"] == "PEAK_LIMITED"
+            assert plan.internal_status == "PEAK_LIMITED"
         else:
             # Can attenuate safely
-            assert plan["status"] in ("NORMALIZED", "ALREADY_OPTIMAL")
+            assert plan.internal_status in ("NORMALIZED", "ALREADY_OPTIMAL")
 
 
 # ---------------------------------------------------------------------------

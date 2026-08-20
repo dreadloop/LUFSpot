@@ -40,6 +40,8 @@ import struct
 import subprocess
 import tempfile
 import threading
+from dataclasses import dataclass
+from typing import Literal
 
 try:
     from mutagen.id3 import ID3, ID3NoHeaderError
@@ -107,6 +109,67 @@ IGNORE_TAGS = {
     "replaygain_album_peak",
     "replaygain_reference_loudness",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class GainPlan:
+    """Result of the gain selection decision.
+
+    Attributes:
+        ideal_gain_db: Theoretical gain (dB) to reach TARGET_LUFS.
+        peak_limited_max_db: Maximum positive gain (dB) allowed by true-peak ceiling.
+        steps: Integer number of 1.5 dB steps to apply (signed).
+        internal_status: One of "ALREADY_OPTIMAL", "NORMALIZED", "PEAK_LIMITED".
+        reason: Human-readable explanation of the decision.
+        warnings: List of warning strings (empty if none).
+    """
+    ideal_gain_db: float
+    peak_limited_max_db: float
+    steps: int
+    internal_status: Literal["ALREADY_OPTIMAL", "NORMALIZED", "PEAK_LIMITED"]
+    reason: str
+    warnings: list[str]
+
+
+def resolve_status(
+    plan: GainPlan,
+    phase: Literal["preview", "apply"],
+    apply_ok: bool = True,
+    verify_ok: bool = True,
+) -> str:
+    """Map a GainPlan to a user-facing status code.
+
+    Args:
+        plan: The gain plan from choose_gain().
+        phase: "preview" (dry-run) or "apply" (after processing).
+        apply_ok: Whether the gain application succeeded (apply phase only).
+        verify_ok: Whether post-apply verification succeeded (apply phase only).
+
+    Returns:
+        User-facing status string:
+          Preview: READY, CAP_READY, CAP_NORMAL, NORMAL
+          Apply:   NORMALIZED, CAP_NORMALIZED, ALREADY_CAP_NORMAL, ALREADY_NORMAL
+          Failure: FAILED
+          Skip:    SKIPPED_NOT_MP3, SKIPPED_NOT_FOUND
+    """
+    if phase == "apply":
+        if not apply_ok:
+            return "FAILED"
+        if not verify_ok:
+            return "FAILED"
+
+    if plan.internal_status == "ALREADY_OPTIMAL":
+        return "NORMAL" if phase == "preview" else "ALREADY_NORMAL"
+
+    if plan.internal_status == "NORMALIZED":
+        return "READY" if phase == "preview" else "NORMALIZED"
+
+    if plan.internal_status == "PEAK_LIMITED":
+        if plan.steps > 0:
+            return "CAP_READY" if phase == "preview" else "CAP_NORMALIZED"
+        return "CAP_NORMAL" if phase == "preview" else "ALREADY_CAP_NORMAL"
+
+    return "FAILED"
 
 
 class ToolError(Exception):
@@ -318,11 +381,11 @@ def analyze(path, tools, _probed_info=None):
 def choose_gain(integrated_lufs, true_peak_dbtp):
     """Decide the lossless MP3 gain step.
 
-    Returns a dict with:
+    Returns a GainPlan with:
         ideal_gain_db        theoretical gain to hit -14 LUFS
         peak_limited_max_db  largest *positive* gain allowed by true-peak rule
         steps                integer number of 1.5 dB steps (signed)
-        status               provisional status (refined by caller)
+        internal_status      one of "ALREADY_OPTIMAL", "NORMALIZED", "PEAK_LIMITED"
         reason               human readable explanation
         warnings             list of warning strings
     """
@@ -333,14 +396,14 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
         warnings = []
         if ideal > 0:
             warnings.append("silent or degenerate audio; cannot measure true peak, boost rejected")
-        return {
-            "ideal_gain_db": ideal,
-            "peak_limited_max_db": 0.0,
-            "steps": 0 if ideal >= 0 else _round_half_away_from_zero(ideal / STEP_DB),
-            "status": "PEAK_LIMITED" if ideal > 0 else "NORMALIZED",
-            "reason": "silent or degenerate audio; cannot measure true peak",
-            "warnings": warnings,
-        }
+        return GainPlan(
+            ideal_gain_db=ideal,
+            peak_limited_max_db=0.0,
+            steps=0 if ideal >= 0 else _round_half_away_from_zero(ideal / STEP_DB),
+            internal_status="PEAK_LIMITED" if ideal > 0 else "NORMALIZED",
+            reason="silent or degenerate audio; cannot measure true peak",
+            warnings=warnings,
+        )
 
     ideal = TARGET_LUFS - integrated_lufs
     peak_limited_max = PEAK_CEILING_DBTP - true_peak_dbtp
@@ -349,15 +412,15 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
     # Already close enough to target -> do not rewrite (idempotency + the
     # "approximately -14 LUFS" tolerance from the spec).
     if abs(ideal) <= NO_CHANGE_BAND_DB:
-        return {
-            "ideal_gain_db": ideal,
-            "peak_limited_max_db": peak_limited_max,
-            "steps": 0,
-            "status": "ALREADY_OPTIMAL",
-            "reason": "within %.1f dB of -14 LUFS target; no change needed"
-                      % NO_CHANGE_BAND_DB,
-            "warnings": warnings,
-        }
+        return GainPlan(
+            ideal_gain_db=ideal,
+            peak_limited_max_db=peak_limited_max,
+            steps=0,
+            internal_status="ALREADY_OPTIMAL",
+            reason="within %.1f dB of -14 LUFS target; no change needed"
+                   % NO_CHANGE_BAND_DB,
+            warnings=warnings,
+        )
 
      # Bound the requested gain so a pathological file cannot drive mp3rgain
     # into clamping/wrapping surprises.
@@ -371,59 +434,82 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
                         % desired)
         desired = -MAX_STEPS * STEP_DB
 
-    plan = {
-        "ideal_gain_db": ideal,
-        "peak_limited_max_db": peak_limited_max,
-        "warnings": warnings,
-    }
-
     if desired <= 0:
         # Attenuation (or no change). Attenuation can never violate the peak
         # rule, so we simply pick the 1.5 dB step closest to the target.
         # Use deterministic rounding (half-away-from-zero) to avoid banker's
         # rounding ambiguity at exact half-step boundaries.
         steps = _round_half_away_from_zero(desired / STEP_DB)
-        plan["steps"] = steps  # <= 0
         if steps == 0:
-            plan["status"] = "ALREADY_OPTIMAL"
-            plan["reason"] = ("within %.2f dB of target; no gain step needed"
-                              % (STEP_DB / 2))
-        else:
-            plan["status"] = "NORMALIZED"
-            plan["reason"] = ("attenuate %s%.1f dB to approach -14 LUFS"
-                              % ("+" if steps * STEP_DB > 0 else "",
-                                 steps * STEP_DB))
-        return plan
+            return GainPlan(
+                ideal_gain_db=ideal,
+                peak_limited_max_db=peak_limited_max,
+                steps=steps,
+                internal_status="ALREADY_OPTIMAL",
+                reason=("within %.2f dB of target; no gain step needed"
+                        % (STEP_DB / 2)),
+                warnings=warnings,
+            )
+        return GainPlan(
+            ideal_gain_db=ideal,
+            peak_limited_max_db=peak_limited_max,
+            steps=steps,
+            internal_status="NORMALIZED",
+            reason=("attenuate %s%.1f dB to approach -14 LUFS"
+                    % ("+" if steps * STEP_DB > 0 else "",
+                       steps * STEP_DB)),
+            warnings=warnings,
+        )
 
     # Positive gain requested -> peak safety dominates.
     if peak_limited_max < STEP_DB:
         # Even a single +1.5 dB step would push past the -1 dBTP ceiling.
-        plan["steps"] = 0
-        plan["status"] = "PEAK_LIMITED"
         if peak_limited_max <= 0:
-            plan["reason"] = ("true peak %.1f dBTP already at/above ceiling; "
-                              "cannot boost safely" % true_peak_dbtp)
+            reason = ("true peak %.1f dBTP already at/above ceiling; "
+                      "cannot boost safely" % true_peak_dbtp)
         else:
-            plan["reason"] = ("max safe boost %.2f dB < 1.5 dB step; "
-                              "cannot boost safely" % peak_limited_max)
-        return plan
+            reason = ("max safe boost %.2f dB < 1.5 dB step; "
+                      "cannot boost safely" % peak_limited_max)
+        return GainPlan(
+            ideal_gain_db=ideal,
+            peak_limited_max_db=peak_limited_max,
+            steps=0,
+            internal_status="PEAK_LIMITED",
+            reason=reason,
+            warnings=warnings,
+        )
 
     max_steps = int(math.floor(peak_limited_max / STEP_DB))
     desired_steps = _round_half_away_from_zero(desired / STEP_DB)
     steps = min(desired_steps, max_steps)
 
-    plan["steps"] = steps
     if steps <= 0:
-        plan["status"] = "ALREADY_OPTIMAL"
-        plan["reason"] = "within %.2f dB of target; no gain step needed" % (STEP_DB / 2)
-    elif desired_steps > max_steps:
-        plan["status"] = "PEAK_LIMITED"
-        plan["reason"] = ("boost limited to %+.1f dB by true-peak ceiling "
-                          "(ideal %+.1f dB)" % (steps * STEP_DB, desired))
-    else:
-        plan["status"] = "NORMALIZED"
-        plan["reason"] = ("boost %+.1f dB to approach -14 LUFS" % (steps * STEP_DB))
-    return plan
+        return GainPlan(
+            ideal_gain_db=ideal,
+            peak_limited_max_db=peak_limited_max,
+            steps=steps,
+            internal_status="ALREADY_OPTIMAL",
+            reason="within %.2f dB of target; no gain step needed" % (STEP_DB / 2),
+            warnings=warnings,
+        )
+    if desired_steps > max_steps:
+        return GainPlan(
+            ideal_gain_db=ideal,
+            peak_limited_max_db=peak_limited_max,
+            steps=steps,
+            internal_status="PEAK_LIMITED",
+            reason=("boost limited to %+.1f dB by true-peak ceiling "
+                    "(ideal %+.1f dB)" % (steps * STEP_DB, desired)),
+            warnings=warnings,
+        )
+    return GainPlan(
+        ideal_gain_db=ideal,
+        peak_limited_max_db=peak_limited_max,
+        steps=steps,
+        internal_status="NORMALIZED",
+        reason=("boost %+.1f dB to approach -14 LUFS" % (steps * STEP_DB)),
+        warnings=warnings,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -806,11 +892,11 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
     """
     row = _blank_row(src, dst)
     if not src.lower().endswith(".mp3"):
-        row["status"] = "SKIPPED"
+        row["status"] = "SKIPPED_NOT_MP3"
         row["warnings"] = "not an MP3 file"
         return row, None, None, None
     if not os.path.isfile(src):
-        row["status"] = "SKIPPED"
+        row["status"] = "SKIPPED_NOT_FOUND"
         row["warnings"] = "input file not found"
         return row, None, None, None
 
@@ -828,10 +914,10 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
     row["original_tp"] = "%.2f" % a["true_peak_dbtp"]
 
     plan = choose_gain(a["integrated_lufs"], a["true_peak_dbtp"])
-    row["ideal_gain_db"] = "%+.2f" % plan["ideal_gain_db"]
-    row["peak_limited_max_gain_db"] = "%+.2f" % plan["peak_limited_max_db"]
-    row["actual_mp3_gain_db"] = "%+.2f" % (plan["steps"] * STEP_DB)
-    warn = list(plan["warnings"])
+    row["ideal_gain_db"] = "%+.2f" % plan.ideal_gain_db
+    row["peak_limited_max_gain_db"] = "%+.2f" % plan.peak_limited_max_db
+    row["actual_mp3_gain_db"] = "%+.2f" % (plan.steps * STEP_DB)
+    warn = list(plan.warnings)
     return row, a, plan, warn
 
 
@@ -841,25 +927,25 @@ def process_file(src, dst, tools, analysis_cache=None):
     if a is None:
         return row
 
-    if plan["steps"] == 0:
+    if plan.steps == 0:
         # Idempotent: do not rewrite the file unnecessarily.
-        row["status"] = _map_status(plan["status"], plan["steps"], dry_run=False)
-        if plan["reason"]:
-            warn.append(plan["reason"])
+        row["status"] = resolve_status(plan, phase="apply", apply_ok=True, verify_ok=True)
+        if plan.reason:
+            warn.append(plan.reason)
         row["warnings"] = "; ".join(warn)
         return row
 
     try:
-        apply_lossless_gain(src, dst, plan["steps"], tools)
+        apply_lossless_gain(src, dst, plan.steps, tools)
     except Exception as exc:  # noqa: BLE001
-        row["status"] = _map_status("PROCESSING_FAILED", 0, dry_run=False)
+        row["status"] = "FAILED"
         row["warnings"] = str(exc)
         return row
 
     try:
-        ok, checks = verify(src, dst, {"steps": plan["steps"], "orig_lufs": a["integrated_lufs"]}, tools, original_probe=a.get("probe_info"))
+        ok, checks = verify(src, dst, {"steps": plan.steps, "orig_lufs": a["integrated_lufs"]}, tools, original_probe=a.get("probe_info"))
     except Exception as exc:  # noqa: BLE001 — verify must not abort the batch
-        row["status"] = _map_status("VERIFICATION_FAILED", 0, dry_run=False)
+        row["status"] = "FAILED"
         warn.append("verification error: " + str(exc))
         row["warnings"] = "; ".join(warn)
         return row
@@ -872,41 +958,17 @@ def process_file(src, dst, tools, analysis_cache=None):
     )
 
     if not ok:
-        row["status"] = _map_status("VERIFICATION_FAILED", 0, dry_run=False)
+        row["status"] = "FAILED"
         failed = [k for k, v in checks.items() if not v]
         warn.append("verification failed: " + ", ".join(failed))
         row["warnings"] = "; ".join(warn)
         return row
 
-    row["status"] = _map_status(plan["status"], plan["steps"], dry_run=False)
-    if plan["status"] == "PEAK_LIMITED" and plan["reason"]:
-        warn.append(plan["reason"])
+    row["status"] = resolve_status(plan, phase="apply", apply_ok=True, verify_ok=True)
+    if plan.internal_status == "PEAK_LIMITED" and plan.reason:
+        warn.append(plan.reason)
     row["warnings"] = "; ".join(warn)
     return row
-
-
-def _map_status(plan_status, steps, dry_run=True):
-    """Map internal choose_gain status to user-facing status code.
-
-    Statuses:
-        READY       dry-run: safe gain application will happen if applied
-        NORMAL      track doesn't need changes, or after normalization completes
-        LIMITED_INC peak limited but can still be safely partially boosted
-        LIMITED_DONE peak limited, cannot be further modified without clipping
-        FAILED      track couldn't be decoded or measured
-        SKIPPED     not an MP3 or input file not found
-    """
-    if plan_status == "ALREADY_OPTIMAL":
-        return "NORMAL"
-    if plan_status == "NORMALIZED":
-        return "READY" if dry_run else "NORMAL"
-    if plan_status == "PEAK_LIMITED":
-        return "LIMITED_INC" if steps > 0 else "LIMITED_DONE"
-    if plan_status in ("ANALYSIS_FAILED", "PROCESSING_FAILED", "VERIFICATION_FAILED"):
-        return "FAILED"
-    if plan_status == "SKIPPED":
-        return "SKIPPED"
-    return plan_status
 
 
 PREVIEW_COLUMNS = [
@@ -926,10 +988,10 @@ def preview_file(src, dst, tools, analysis_cache=None):
     if a is None:
         return row
 
-    row["status"] = _map_status(plan["status"], plan["steps"], dry_run=True)
-    row["reason"] = plan["reason"]
-    if plan["reason"]:
-        warn.append(plan["reason"])
+    row["status"] = resolve_status(plan, phase="preview")
+    row["reason"] = plan.reason
+    if plan.reason:
+        warn.append(plan.reason)
     row["warnings"] = "; ".join(warn)
     return row
 
@@ -1146,23 +1208,48 @@ def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     total = len(rows)
-    ready = counts.get("READY", 0)
-    normal = counts.get("NORMAL", 0)
-    lim_inc = counts.get("LIMITED_INC", 0)
-    lim_done = counts.get("LIMITED_DONE", 0)
-    skipped = counts.get("SKIPPED", 0)
+
+    # Preview phase groupings
+    ready = counts.get("READY", 0) + counts.get("CAP_READY", 0)
+    capped_ready = counts.get("CAP_NORMAL", 0)
+    already_normal = counts.get("NORMAL", 0)
+
+    # Apply phase groupings
+    normalized = counts.get("NORMALIZED", 0) + counts.get("CAP_NORMALIZED", 0)
+    already_cap_normal = counts.get("ALREADY_CAP_NORMAL", 0)
+    already_normal_applied = counts.get("ALREADY_NORMAL", 0)
+
+    skipped = counts.get("SKIPPED_NOT_MP3", 0) + counts.get("SKIPPED_NOT_FOUND", 0)
     failed = counts.get("FAILED", 0)
-    warnings = sum(1 for r in rows if r["warnings"] and r["status"] in
-                   ("READY", "NORMAL", "LIMITED_INC", "FAILED"))
+
+    # Warnings: files with warnings in success/ready states
+    warning_statuses = (
+        "READY", "CAP_READY", "CAP_NORMAL", "NORMAL",
+        "NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "ALREADY_NORMAL",
+        "FAILED"
+    )
+    warnings = sum(1 for r in rows if r["warnings"] and r["status"] in warning_statuses)
     counts["warnings"] = warnings
-    parts = [
-        "%d files scanned" % total,
-        "%d ready" % ready,
-        "%d normal" % normal,
-        "%d peak-limited (partial)" % lim_inc,
-        "%d peak-limited (capped)" % lim_done,
-        "%d skipped" % skipped,
-        "%d warnings" % warnings,
-        "%d failed" % failed,
-    ]
+
+    # Build human-readable parts based on which phase statuses are present
+    parts = ["%d files scanned" % total]
+    if ready:
+        parts.append("%d ready" % ready)
+    if capped_ready:
+        parts.append("%d capped" % capped_ready)
+    if already_normal:
+        parts.append("%d already normal" % already_normal)
+    if normalized:
+        parts.append("%d normalized" % normalized)
+    if already_cap_normal:
+        parts.append("%d already capped" % already_cap_normal)
+    if already_normal_applied:
+        parts.append("%d already normal" % already_normal_applied)
+    if skipped:
+        parts.append("%d skipped" % skipped)
+    if warnings:
+        parts.append("%d warnings" % warnings)
+    if failed:
+        parts.append("%d failed" % failed)
+
     return counts, " — ".join(parts)

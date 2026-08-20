@@ -37,11 +37,11 @@ def tools_available():
 class TestGainSelection(unittest.TestCase):
     """Pure-logic tests for the 1.5 dB step selection and peak rules."""
 
-    def assertPlan(self, lufs, tp, expected_steps, expected_status):
+    def assertPlan(self, lufs, tp, expected_steps, expected_internal_status):
         plan = C.choose_gain(lufs, tp)
-        self.assertEqual(plan["steps"], expected_steps,
+        self.assertEqual(plan.steps, expected_steps,
                          msg="steps for lufs=%s tp=%s" % (lufs, tp))
-        self.assertEqual(plan["status"], expected_status,
+        self.assertEqual(plan.internal_status, expected_internal_status,
                          msg="status for lufs=%s tp=%s" % (lufs, tp))
 
     # --- Loudness cases -------------------------------------------------
@@ -136,7 +136,7 @@ class TestIntegration(LUFSpotTestCase):
         before = self._md5(src)
         dst = os.path.join(self.tmp, "out", "loud.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertEqual(row["status"], "NORMAL")
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"))
         self.assertTrue(os.path.exists(dst))
         # source untouched
         self.assertEqual(self._md5(src), before)
@@ -155,23 +155,23 @@ class TestIntegration(LUFSpotTestCase):
         a = C.analyze(src, self.tools)
         # apply the exact inverse of its distance to -14 using mp3rgain steps
         plan = C.choose_gain(a["integrated_lufs"], a["true_peak_dbtp"])
-        if plan["steps"] != 0:
-            C.apply_lossless_gain(src, src + ".n", plan["steps"], self.tools)
+        if plan.steps != 0:
+            C.apply_lossless_gain(src, src + ".n", plan.steps, self.tools)
             os.replace(src + ".n", src)
         dst = os.path.join(self.tmp, "out", "q.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertEqual(row["status"], "NORMAL")
+        self.assertEqual(row["status"], "ALREADY_NORMAL")
         self.assertFalse(os.path.exists(dst))
 
     def test_idempotent_rerun(self):
         src = self._gen("idem.mp3", "volume=0.5", br=128)
         dst1 = os.path.join(self.tmp, "o1", "idem.mp3")
         r1 = C.process_file(src, dst1, self.tools)
-        self.assertIn(r1["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
-        # Re-process the already-normalized output -> NORMAL, no rewrite
+        self.assertIn(r1["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
+        # Re-process the already-normalized output -> ALREADY_NORMAL, no rewrite
         dst2 = os.path.join(self.tmp, "o2", "idem.mp3")
         r2 = C.process_file(dst1, dst2, self.tools)
-        self.assertEqual(r2["status"], "NORMAL")
+        self.assertEqual(r2["status"], "ALREADY_NORMAL")
 
     def test_nested_folder_mirror(self):
         root = os.path.join(self.tmp, "Library")
@@ -184,9 +184,10 @@ class TestIntegration(LUFSpotTestCase):
             f.write("ignore me")
         rows, out_root = C.process_paths([root], self.tools)
         statuses = [r["status"] for r in rows]
-        mp3s = [r for r in rows if r["status"] != "SKIPPED"]
+        mp3s = [r for r in rows if r["status"] not in ("SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND")]
         self.assertEqual(len(mp3s), 2)
-        self.assertEqual(statuses.count("SKIPPED"), 1)
+        self.assertEqual(
+            statuses.count("SKIPPED_NOT_MP3") + statuses.count("SKIPPED_NOT_FOUND"), 1)
         # the normalised track produces an output file
         self.assertTrue(os.path.exists(
             os.path.join(out_root, "Artist", "Album 2", "t2.mp3")))
@@ -214,7 +215,7 @@ class TestIntegration(LUFSpotTestCase):
         self.assertTrue(C._probe_all(src, self.tools)["has_artwork"])
         dst = os.path.join(self.tmp, "out", "tagged.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         if os.path.exists(dst):
             self.assertTrue(C._probe_all(dst, self.tools)["has_artwork"],
                             "artwork must be preserved")
@@ -231,7 +232,7 @@ class TestIntegration(LUFSpotTestCase):
         a_before = C.analyze(pre, self.tools)
         dst = os.path.join(self.tmp, "out", "pre.mp3")
         row = C.process_file(pre, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         if os.path.exists(dst):
             a_after = C.analyze(dst, self.tools)
             applied = float(row["actual_mp3_gain_db"])
@@ -293,7 +294,7 @@ class TestIntegration(LUFSpotTestCase):
         self.assertIn("simulated", bad["warnings"])
         for name in ("good1.mp3", "good2.mp3"):
             r = [r for r in rows if r["input_path"].endswith(name)][0]
-            self.assertIn(r["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+            self.assertIn(r["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
 
     def test_worker_exception_does_not_abort_batch(self):
         """An unexpected exception in a worker must not abort the batch."""
@@ -317,14 +318,14 @@ class TestIntegration(LUFSpotTestCase):
         self.assertIn("worker panic", bad["warnings"])
         for name in ("good1.mp3", "good2.mp3"):
             r = [r for r in rows if r["input_path"].endswith(name)][0]
-            self.assertIn(r["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+            self.assertIn(r["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
 
     def test_non_mp3_skipped(self):
         path = os.path.join(self.tmp, "doc.txt")
         with open(path, "w") as f:
             f.write("hello")
         row = C.process_file(path, os.path.join(self.tmp, "o", "doc.txt"), self.tools)
-        self.assertEqual(row["status"], "SKIPPED")
+        self.assertEqual(row["status"], "SKIPPED_NOT_MP3")
 
     def test_unicode_and_emoji_path(self):
         folder = os.path.join(self.tmp, "Börgen 🎶")
@@ -332,7 +333,7 @@ class TestIntegration(LUFSpotTestCase):
         src = self._gen(os.path.join(folder, "Träck (1).mp3"), "volume=0.6", br=192)
         dst = os.path.join(self.tmp, "out", "Träck (1).mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         self.assertTrue(os.path.exists(dst))
 
     def test_vbr_and_mono_formats(self):
@@ -343,7 +344,7 @@ class TestIntegration(LUFSpotTestCase):
                         "-af", "volume=0.8", "-c:a", "libmp3lame", "-q:a", "4", vbr],
                        check=True, env=self.tools["env"])
         row = C.process_file(vbr, os.path.join(self.tmp, "o", "vbr.mp3"), self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         dst = os.path.join(self.tmp, "o", "vbr.mp3")
         if os.path.exists(dst):
             self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
@@ -354,7 +355,7 @@ class TestIntegration(LUFSpotTestCase):
                         "-af", "volume=0.8", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "128k", mono],
                        check=True, env=self.tools["env"])
         row = C.process_file(mono, os.path.join(self.tmp, "o", "mono.mp3"), self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         dst = os.path.join(self.tmp, "o", "mono.mp3")
         if os.path.exists(dst):
             self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
@@ -369,7 +370,7 @@ class TestPreview(LUFSpotTestCase):
         before = self._md5(src)
         dst = os.path.join(self.tmp, "out", "prev.mp3")
         row = C.preview_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("READY", "NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("READY", "NORMAL", "CAP_READY", "CAP_NORMAL"))
         self.assertNotEqual(row["original_lufs"], "")
         self.assertNotEqual(row["original_tp"], "")
         self.assertFalse(os.path.exists(dst), "preview must not create output file")
@@ -380,7 +381,7 @@ class TestPreview(LUFSpotTestCase):
         with open(path, "w") as f:
             f.write("hello")
         row = C.preview_file(path, os.path.join(self.tmp, "o", "doc.txt"), self.tools)
-        self.assertEqual(row["status"], "SKIPPED")
+        self.assertEqual(row["status"], "SKIPPED_NOT_MP3")
 
     def test_preview_file_analysis_failure(self):
         path = os.path.join(self.tmp, "zero.mp3")
@@ -405,8 +406,8 @@ class TestPreview(LUFSpotTestCase):
         with open(os.path.join(root, "Artist", "notes.txt"), "w") as f:
             f.write("ignore me")
         rows, out_root = C.preview_paths([root], self.tools)
-        mp3s = [r for r in rows if r["status"] != "SKIPPED"]
-        skipped = [r for r in rows if r["status"] == "SKIPPED"]
+        mp3s = [r for r in rows if r["status"] not in ("SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND")]
+        skipped = [r for r in rows if r["status"] in ("SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND")]
         self.assertEqual(len(mp3s), 2)
         self.assertEqual(len(skipped), 1)
         self.assertIn("Normalized Audio", out_root)
@@ -421,8 +422,8 @@ class TestPreview(LUFSpotTestCase):
 
         # Preview maps NORMALIZED->READY, process maps NORMALIZED->NORMAL;
         # check the "would change" flag is consistent instead of exact string.
-        preview_would_change = preview_row["status"] not in ("NORMAL", "SKIPPED", "FAILED")
-        actual_did_change = actual_row["status"] not in ("NORMAL", "SKIPPED", "FAILED")
+        preview_would_change = preview_row["status"] in ("READY", "CAP_READY")
+        actual_did_change = actual_row["status"] in ("NORMALIZED", "CAP_NORMALIZED")
         # For READY (preview) the equivalent after-apply status is NORMAL;
         # for LIMITED_INC/LIMITED_DONE both sides match. Just verify gain/lufs/tp match.
         self.assertEqual(preview_row["actual_mp3_gain_db"], actual_row["actual_mp3_gain_db"])
@@ -556,7 +557,7 @@ class TestBatchStreaming(unittest.TestCase):
         finally:
             shutil.rmtree(os.path.dirname(src), ignore_errors=True)
         self.assertEqual(len(seen), 1)
-        self.assertEqual(seen[0]["status"], "SKIPPED")
+        self.assertEqual(seen[0]["status"], "SKIPPED_NOT_MP3")
 
     def test_on_result_threads_through_process_paths(self):
         src = os.path.join(tempfile.mkdtemp(prefix="lufspot_test_"), "y.txt")
@@ -567,7 +568,7 @@ class TestBatchStreaming(unittest.TestCase):
         finally:
             shutil.rmtree(os.path.dirname(src), ignore_errors=True)
         self.assertEqual(len(seen), 1)
-        self.assertEqual(seen[0]["status"], "SKIPPED")
+        self.assertEqual(seen[0]["status"], "SKIPPED_NOT_MP3")
 
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
@@ -585,7 +586,7 @@ class TestEdgeCases(LUFSpotTestCase):
 
         dst = os.path.join(self.tmp, "out", "id3v1.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         # ID3v1 tags may not be visible to ffprobe format tags; just ensure no crash
         if os.path.exists(dst):
             probe = C._probe_all(dst, self.tools)
@@ -627,7 +628,7 @@ class TestEdgeCases(LUFSpotTestCase):
 
         dst = os.path.join(self.tmp, "out", "multiart.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         if os.path.exists(dst):
             probe2 = C._probe_all(dst, self.tools)
             self.assertTrue(probe2["has_artwork"])
@@ -638,7 +639,7 @@ class TestEdgeCases(LUFSpotTestCase):
                         meta={"title": "测试歌曲", "artist": "アーティスト", "album": "앨범"})
         dst = os.path.join(self.tmp, "out", "cjk.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         if os.path.exists(dst):
             tags = C._probe_all(dst, self.tools)["tags"]
             self.assertEqual(tags.get("title"), "测试歌曲")
@@ -651,7 +652,7 @@ class TestEdgeCases(LUFSpotTestCase):
                         meta={"title": "שיר בדיקה", "artist": "فنان"})
         dst = os.path.join(self.tmp, "out", "rtl.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         if os.path.exists(dst):
             tags = C._probe_all(dst, self.tools)["tags"]
             self.assertEqual(tags.get("title"), "שיר בדיקה")
@@ -669,7 +670,7 @@ class TestEdgeCases(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "short.mp3")
         row = C.process_file(src, dst, self.tools)
         # Short files may fail analysis or be processed
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE", "FAILED"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "FAILED"))
 
     def test_vbr_with_xing_header(self):
         """VBR MP3 with Xing header should preserve bitrate info."""
@@ -681,7 +682,7 @@ class TestEdgeCases(LUFSpotTestCase):
 
         dst = os.path.join(self.tmp, "out", "vbr_xing.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         if os.path.exists(dst):
             probe = C._probe_all(dst, self.tools)
             self.assertEqual(probe["codec"], "mp3")
@@ -695,7 +696,7 @@ class TestEdgeCases(LUFSpotTestCase):
         src = self._gen("lame.mp3", "volume=0.5", br=192)
         dst = os.path.join(self.tmp, "out", "lame.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         if os.path.exists(dst):
             # LAME tag is in TXXX:LAME or similar; should not be stripped
             probe = C._probe_all(dst, self.tools)
@@ -725,7 +726,7 @@ class TestEdgeCases(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "badframes.mp3")
         row = C.process_file(src, dst, self.tools)
         # May FAILED or NORMAL depending on severity; just ensure no crash
-        self.assertIn(row["status"], ("FAILED", "NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("FAILED", "NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
 
     def test_many_files_batch(self):
         """Processing many files (100+) should not leak memory or crash."""
@@ -752,7 +753,7 @@ class TestEdgeCases(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "link.mp3")
         row = C.process_file(link, dst, self.tools)
         # Should process the target file
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE", "SKIPPED", "FAILED"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND", "FAILED"))
 
     def test_filenames_with_special_chars(self):
         """Filenames with newlines, leading spaces, quotes should be handled."""
@@ -776,14 +777,14 @@ class TestEdgeCases(LUFSpotTestCase):
             dst = os.path.join(self.tmp, "out", name)
             row = C.process_file(src, dst, self.tools)
             # Should not crash
-            self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE", "FAILED", "SKIPPED"))
+            self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "FAILED", "SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND"))
 
     def test_process_file_creates_output_dir(self):
         """process_file should create nested output directories."""
         src = self._gen("nested.mp3", "volume=0.5", br=192)
         dst = os.path.join(self.tmp, "deep", "nested", "output", "nested.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         self.assertTrue(os.path.exists(dst))
         self.assertTrue(os.path.exists(os.path.dirname(dst)))
 
@@ -793,7 +794,7 @@ class TestEdgeCases(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "preview.mp3")
         row = C.preview_file(src, dst, self.tools)
         self.assertFalse(os.path.exists(dst))
-        self.assertIn(row["status"], ("READY", "NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("READY", "NORMAL", "CAP_READY", "CAP_NORMAL"))
 
     def test_analysis_cache_reuse(self):
         """analysis_cache should skip re-analysis on preview->process."""
@@ -837,8 +838,10 @@ class TestEdgeCases(LUFSpotTestCase):
 
         rows, out_root = C.process_paths([root], self.tools)
         statuses = [r["status"] for r in rows]
-        self.assertEqual(statuses.count("SKIPPED"), 3)  # txt, jpg, json
-        self.assertEqual(statuses.count("NORMAL") + statuses.count("LIMITED_INC") + statuses.count("LIMITED_DONE"), 1)
+        self.assertEqual(statuses.count("SKIPPED_NOT_MP3") + statuses.count("SKIPPED_NOT_FOUND"), 3)
+        self.assertEqual(
+            statuses.count("NORMALIZED") + statuses.count("CAP_NORMALIZED") + statuses.count("ALREADY_CAP_NORMAL") + statuses.count("ALREADY_NORMAL"),
+            1)
 
         # Non-MP3 files should not appear in output
         self.assertFalse(os.path.exists(os.path.join(out_root, "readme.txt")))
@@ -858,9 +861,9 @@ class TestEdgeCases(LUFSpotTestCase):
         plan = C.choose_gain(-50.0, -20.0)
         # Should be capped at +45 dB (30 * 1.5)
         max_gain = C.MAX_STEPS * C.STEP_DB
-        if plan["ideal_gain_db"] > max_gain:
-            assert plan["steps"] == C.MAX_STEPS
-            assert any("exceeds cap" in w for w in plan["warnings"])
+        if plan.ideal_gain_db > max_gain:
+            assert plan.steps == C.MAX_STEPS
+            assert any("exceeds cap" in w for w in plan.warnings)
 
     def test_negative_gain_cap_at_max_steps(self):
         """Ideal attenuation exceeding MAX_STEPS should be capped."""
@@ -868,7 +871,7 @@ class TestEdgeCases(LUFSpotTestCase):
         # But test the logic
         plan = C.choose_gain(-2.0, -3.0)
         # -2 LUFS -> ideal -12 dB -> 8 steps (-12 dB) within 30 step cap
-        self.assertGreaterEqual(plan["steps"], -C.MAX_STEPS)
+        self.assertGreaterEqual(plan.steps, -C.MAX_STEPS)
 
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
@@ -901,7 +904,7 @@ class TestBatchStress(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "worker.mp3")
         # Should not raise
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMAL", "LIMITED_INC", "LIMITED_DONE"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
 
 
 if __name__ == "__main__":
