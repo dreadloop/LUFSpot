@@ -23,7 +23,7 @@ cp "$ROOT/backend/lufspot_cli.py"  "$RES/lufspot_cli.py"
 
 # Compile the native drop-target executable.
 echo "==> Compiling native app executable"
-clang -framework AppKit -framework Foundation -framework UniformTypeIdentifiers -framework UserNotifications \
+clang -framework AppKit -framework Foundation -framework UniformTypeIdentifiers -framework UserNotifications -framework QuartzCore \
       -fobjc-arc -O2 -o "$MACOS/LUFSpot" "$SCRIPT_DIR/main.m"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'

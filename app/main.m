@@ -14,6 +14,7 @@
 #import <signal.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
+#import <QuartzCore/QuartzCore.h>
 
 // ---------------------------------------------------------------------------
 #pragma mark - Shared pasteboard helpers
@@ -143,6 +144,11 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         self.cachedDragResult = YES;
         self.dropOverlay.hidden = NO;
         self.dropOverlay.highlighted = YES;
+        // Announce drop zone activation for VoiceOver
+        NSDictionary *announcement = @{NSAccessibilityAnnouncementKey: @"Drop zone active, ready for files"};
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSAccessibilityAnnouncementRequestedNotification
+                                                            object:self.dropOverlay
+                                                          userInfo:announcement];
         return NSDragOperationCopy;
     }
     self.cachedDragResult = NO;
@@ -214,6 +220,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, strong) ReviewModeView *reviewModeView;
 @property (nonatomic, strong) NSScrollView *scrollView;
 @property (nonatomic, strong) NSTableView *tableView;
+@property (nonatomic, strong) NSSegmentedControl *filterControl;
 @property (nonatomic, strong) NSButton *settingsBtn;
     @property (nonatomic, strong) NSButton *removeBtn;
     @property (nonatomic, strong) NSButton *addMoreBtn;
@@ -226,6 +233,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
 // Data
     @property (nonatomic, strong) NSMutableArray<FileEntry *> *fileList;
+    @property (nonatomic, strong) NSMutableArray<FileEntry *> *filteredFileList;
     @property (nonatomic, strong) NSMutableSet<NSString *> *pathSet;
     @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *pathIndex;
     @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *nameIndex;
@@ -233,6 +241,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     @property (nonatomic, assign) BOOL applyDone;
     @property (nonatomic, copy) NSString *lastApplySummary;
     @property (nonatomic, copy) NSString *outputRoot;
+    @property (nonatomic, assign) NSInteger filterMode; // 0=All, 1=Failures, 2=Ready
 
     // Settings
     @property (nonatomic, copy) NSString *defaultOutputDirectory;
@@ -253,6 +262,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     @property (nonatomic, copy) NSString *applyReportPath;
     @property (nonatomic, assign) NSInteger dryRunAnalyzedOffset;
     @property (nonatomic, copy) NSString *analysisCachePath;
+    @property (nonatomic, assign) double displayedProgress; // For smooth progress bar animation
     @end
 
 @implementation AppDelegate
@@ -262,7 +272,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 // ---------------------------------------------------------------------------
 
 - (NSString *)findPython {
-    NSArray *cands = @[@"/opt/homebrew/bin/python3", @"/usr/local/bin/python3"];
+    NSArray *cands = @[@"/opt/homebrew/bin/python3", @"/usr/local/bin/python3", @"/usr/bin/python3"];
     for (NSString *c in cands)
         if ([[NSFileManager defaultManager] fileExistsAtPath:c]) return c;
     return @"python3";
@@ -271,6 +281,100 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 - (NSString *)backendScript {
     return [[[NSBundle mainBundle] resourcePath]
             stringByAppendingPathComponent:@"lufspot/lufspot_cli.py"];
+}
+
+- (void)checkDependenciesOnLaunch {
+    NSString *py = [self findPython];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:py]) {
+        [self alertWithTitle:@"LUFSpot \u2014 setup needed"
+                      message:@"Python 3 was not found. Please run setup.sh first."];
+        return;
+    }
+    NSString *backend = [self backendScript];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:backend]) {
+        [self alertWithTitle:@"LUFSpot \u2014 error"
+                      message:@"Backend script not found inside the app bundle."];
+        return;
+    }
+    
+    // Quick check for ffmpeg and mp3rgain via the backend's find_tools()
+    // Dispatch to background to avoid blocking the main thread during launch.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSTask *checkTask = [[NSTask alloc] init];
+        checkTask.executableURL = [NSURL fileURLWithPath:py];
+        checkTask.arguments = @[backend, @"--version"];
+        checkTask.standardOutput = [NSPipe pipe];
+        checkTask.standardError = [NSPipe pipe];
+        
+        NSError *launchError = nil;
+        if ([checkTask launchAndReturnError:&launchError]) {
+            [checkTask waitUntilExit];
+            if (checkTask.terminationStatus != 0) {
+                NSData *errData = [[checkTask.standardError fileHandleForReading] readDataToEndOfFile];
+                NSString *errStr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf showSetupAlertWithError:errStr ?: @"Required tools (ffmpeg, mp3rgain) not found."];
+                });
+            }
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf showSetupAlertWithError:launchError.localizedDescription ?: @"Failed to launch dependency check."];
+            });
+        }
+    });
+}
+
+- (void)showSetupAlertWithError:(NSString *)error {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"LUFSpot \u2014 setup needed";
+    alert.informativeText = [NSString stringWithFormat:@"%@\n\nRun setup.sh to install dependencies (ffmpeg, mp3rgain).", error];
+    alert.alertStyle = NSAlertStyleWarning;
+    [alert addButtonWithTitle:@"Run setup.sh"];
+    [alert addButtonWithTitle:@"Quit"];
+    NSInteger response = [alert runModal];
+    if (response == NSAlertFirstButtonReturn) {
+        NSString *setupPath = [[[NSBundle mainBundle] resourcePath]
+                               stringByAppendingPathComponent:@"../setup.sh"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:setupPath]) {
+            NSURL *scriptURL = [NSURL fileURLWithPath:setupPath];
+            NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+            [[NSWorkspace sharedWorkspace] openURL:scriptURL configuration:config completionHandler:nil];
+        } else {
+            [self alertWithTitle:@"LUFSpot \u2014 error"
+                          message:@"setup.sh not found in app bundle."];
+        }
+    } else {
+        [NSApp terminate:nil];
+    }
+}
+
+- (void)sweepOrphanedTempFiles {
+    // Sweep default output locations for .lufspot_tmp orphans
+    NSArray *rootsToCheck = @[
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop/Normalized Audio"],
+        NSTemporaryDirectory()
+    ];
+    
+    // Also check the configured default output directory
+    if (self.defaultOutputDirectory.length) {
+        NSString *customRoot = [self.defaultOutputDirectory stringByAppendingPathComponent:@"Normalized Audio"];
+        rootsToCheck = [rootsToCheck arrayByAddingObject:customRoot];
+    }
+    
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *root in rootsToCheck) {
+        NSURL *rootURL = [NSURL fileURLWithPath:root];
+        NSDirectoryEnumerator<NSURL *> *en = [fm enumeratorAtURL:rootURL
+                                              includingPropertiesForKeys:nil
+                                                              options:0
+                                                          errorHandler:nil];
+        for (NSURL *u in en) {
+            if ([[u lastPathComponent] hasSuffix:@".lufspot_tmp"]) {
+                [fm removeItemAtURL:u error:nil];
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +399,13 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [self setupNotifications];
     [self buildMenu];
     [self buildWindow];
+    
+    // Check for required dependencies on launch
+    [self checkDependenciesOnLaunch];
+    
+    // Sweep orphaned .lufspot_tmp files from previous runs
+    [self sweepOrphanedTempFiles];
+    
     if (self.pendingFiles.count) {
         NSArray *p = [self.pendingFiles copy];
         self.pendingFiles = nil;
@@ -361,12 +472,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [mainMenu addItem:fileMenuItem];
     NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
     [fileMenuItem setSubmenu:fileMenu];
-    [fileMenu addItemWithTitle:@"Open Files\u2026"
-                         action:@selector(openFiles:)
+    [fileMenu addItemWithTitle:@"Add Files\u2026"
+                         action:@selector(addMoreFiles:)
                   keyEquivalent:@"o"];
-    [fileMenu addItemWithTitle:@"Open Folder\u2026"
-                         action:@selector(openFolder:)
-                  keyEquivalent:@"O"];
     [fileMenu addItem:[NSMenuItem separatorItem]];
     [fileMenu addItemWithTitle:@"Close Window"
                          action:@selector(performClose:)
@@ -500,6 +608,19 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.scrollView.documentView = self.tableView;
     [self.reviewModeView addSubview:self.scrollView];
 
+    // Filter control (All / Failures / Ready)
+    self.filterControl = [[NSSegmentedControl alloc] initWithFrame:NSZeroRect];
+    self.filterControl.segmentCount = 3;
+    [self.filterControl setLabel:@"All" forSegment:0];
+    [self.filterControl setLabel:@"Failures" forSegment:1];
+    [self.filterControl setLabel:@"Ready" forSegment:2];
+    [self.filterControl setSelected:YES forSegment:0];
+    self.filterControl.segmentStyle = NSSegmentStyleTexturedSquare;
+    self.filterControl.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.filterControl setTarget:self];
+    [self.filterControl setAction:@selector(filterChanged:)];
+    [self.reviewModeView addSubview:self.filterControl];
+
     // Subtle overlay shown over the file list when a drag is in progress.
     self.reviewModeView.dropOverlay =
         [[DropOverlayView alloc] initWithFrame:NSMakeRect(20, 74, 540, 340)];
@@ -529,6 +650,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                            action:@selector(showSettings:)];
     self.settingsBtn.translatesAutoresizingMaskIntoConstraints = NO;
     self.settingsBtn.toolTip = @"Open settings";
+    self.settingsBtn.accessibilityLabel = @"Settings";
+    self.settingsBtn.accessibilityHelp = @"Open settings window";
     self.settingsBtn.bezelStyle = NSBezelStyleInline;
     self.settingsBtn.imagePosition = NSImageOnly;
     [self.settingsBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -540,6 +663,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                         action:@selector(removeSelected:)];
     self.removeBtn.translatesAutoresizingMaskIntoConstraints = NO;
     self.removeBtn.toolTip = @"Remove selected files from the list";
+    self.removeBtn.accessibilityLabel = @"Remove";
+    self.removeBtn.accessibilityHelp = @"Remove selected files from the list";
+    self.removeBtn.keyEquivalent = @"\x7F"; // Delete/Backspace key
     [self.removeBtn setEnabled:NO];
     [self.reviewModeView addSubview:self.removeBtn];
 
@@ -548,6 +674,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                          action:@selector(addMoreFiles:)];
     self.addMoreBtn.translatesAutoresizingMaskIntoConstraints = NO;
     self.addMoreBtn.toolTip = @"Add more files or folders to the list";
+    self.addMoreBtn.accessibilityLabel = @"Add More";
+    self.addMoreBtn.accessibilityHelp = @"Add more files or folders to the list";
     self.addMoreBtn.keyEquivalent = @"A";
     self.addMoreBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     [self.reviewModeView addSubview:self.addMoreBtn];
@@ -557,6 +685,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                         action:@selector(performDryRun:)];
     self.dryRunBtn.translatesAutoresizingMaskIntoConstraints = NO;
     self.dryRunBtn.toolTip = @"Preview volume adjustments without modifying files";
+    self.dryRunBtn.accessibilityLabel = @"Dry Run";
+    self.dryRunBtn.accessibilityHelp = @"Preview volume adjustments without modifying files";
     [self.dryRunBtn setKeyEquivalent:@"r"];
     [self.dryRunBtn setKeyEquivalentModifierMask:NSEventModifierFlagCommand];
     [self.reviewModeView addSubview:self.dryRunBtn];
@@ -566,6 +696,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                        action:@selector(performApply:)];
     self.applyBtn.translatesAutoresizingMaskIntoConstraints = NO;
     self.applyBtn.toolTip = @"Apply volume normalization to all listed files";
+    self.applyBtn.accessibilityLabel = @"Apply";
+    self.applyBtn.accessibilityHelp = @"Apply volume normalization to all listed files";
     [self.applyBtn setKeyEquivalent:@"\r"];
     [self.applyBtn setEnabled:NO];
     [self.reviewModeView addSubview:self.applyBtn];
@@ -577,6 +709,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                          action:@selector(cancelTask:)];
     self.cancelBtn.translatesAutoresizingMaskIntoConstraints = NO;
     self.cancelBtn.toolTip = @"Cancel the current operation";
+    self.cancelBtn.accessibilityLabel = @"Cancel";
+    self.cancelBtn.accessibilityHelp = @"Cancel the current operation";
     [self.cancelBtn setHidden:YES];
     [self.reviewModeView addSubview:self.cancelBtn];
 
@@ -643,6 +777,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSDictionary *rv = @{
         @"scroll": self.scrollView,
         @"overlay": self.reviewModeView.dropOverlay,
+        @"filter": self.filterControl,
         @"settings": self.settingsBtn,
         @"remove": self.removeBtn,
         @"add": self.addMoreBtn,
@@ -657,8 +792,11 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[scroll]-20-|"
                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[scroll]-12-[remove(28)]-8-[status]-4-[progress(==spin)]-6-|"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[scroll]-8-[filter(28)]-12-[remove(28)]-8-[status]-4-[progress(==spin)]-6-|"
                                                  options:0 metrics:nil views:rv]];
+    [self.reviewModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[filter]-20-|"
+                                                options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[progress]-20-|"
                                                 options:0 metrics:nil views:rv]];
@@ -667,7 +805,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[overlay]-20-|"
                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[overlay]-12-[remove(28)]"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[overlay]-8-[filter(28)]"
                                                 options:0 metrics:nil views:rv]];
 
     [self.reviewModeView addConstraints:
@@ -739,6 +877,15 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                      relatedBy:NSLayoutRelationEqual toItem:self.statusLabel
                                      attribute:NSLayoutAttributeCenterY
                                     multiplier:1.0 constant:0]];
+
+    // Explicit focus chain: table -> Remove -> Add More -> Dry Run -> Apply -> Settings -> Filter
+    self.tableView.nextKeyView = self.removeBtn;
+    self.removeBtn.nextKeyView = self.addMoreBtn;
+    self.addMoreBtn.nextKeyView = self.dryRunBtn;
+    self.dryRunBtn.nextKeyView = self.applyBtn;
+    self.applyBtn.nextKeyView = self.settingsBtn;
+    self.settingsBtn.nextKeyView = self.filterControl;
+    self.filterControl.nextKeyView = self.tableView;
 }
 
 
@@ -750,7 +897,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 - (void)switchToReviewMode {
     [self.window setTitle:[NSString stringWithFormat:@"LUFSpot \u2014 %lu file(s)",
                            (unsigned long)self.fileList.count]];
-    [self.tableView reloadData];
+    [self updateFilteredFileList];
     [self updateOverlayVisibility];
 }
 
@@ -862,6 +1009,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                 [self.applyBtn setEnabled:NO];
                 [self.removeBtn setEnabled:self.fileList.count > 0];
                 [self updateStatusForCount];
+                [self updateFilteredFileList];
                 [self switchToReviewMode];
             });
         }
@@ -872,18 +1020,30 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSIndexSet *selected = [self.tableView selectedRowIndexes];
     if (!selected.count) return;
 
+    // Map filtered indices back to fileList indices
+    NSMutableIndexSet *fileListIndices = [NSMutableIndexSet indexSet];
     [selected enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+        if (idx < self.filteredFileList.count) {
+            FileEntry *entry = self.filteredFileList[idx];
+                NSUInteger fileListIdx = [self.fileList indexOfObject:entry];
+                if (fileListIdx != NSNotFound) {
+                    [fileListIndices addIndex:fileListIdx];
+                }
+        }
+    }];
+
+    [fileListIndices enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
         [self.pathSet removeObject:self.fileList[idx].path];
     }];
-    [self.fileList removeObjectsAtIndexes:selected];
+    [self.fileList removeObjectsAtIndexes:fileListIndices];
     [self rebuildPathIndex];
-    [self.tableView reloadData];
 
     self.dryRunDone = NO;
     self.applyDone = NO;
     self.lastApplySummary = nil;
     self.outputRoot = nil;
     [self.applyBtn setEnabled:NO];
+    [self updateFilteredFileList];
 
     if (self.fileList.count == 0) {
         [self.window setTitle:@"LUFSpot"];
@@ -1145,9 +1305,12 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         if (rowNum) {
             NSUInteger i = rowNum.unsignedIntegerValue;
             self.fileList[i].status = status;
-            NSIndexSet *rows = [NSIndexSet indexSetWithIndex:i];
-            NSIndexSet *cols = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.tableView.numberOfColumns)];
-            [self.tableView reloadDataForRowIndexes:rows columnIndexes:cols];
+            NSUInteger fi = [self.filteredFileList indexOfObject:self.fileList[i]];
+            if (fi != NSNotFound) {
+                NSIndexSet *rows = [NSIndexSet indexSetWithIndex:fi];
+                NSIndexSet *cols = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.tableView.numberOfColumns)];
+                [self.tableView reloadDataForRowIndexes:rows columnIndexes:cols];
+            }
         }
     }
 
@@ -1155,9 +1318,15 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.statusLabel.stringValue = [NSString stringWithFormat:@"Processing %lu / %lu \u2014 %@",
                                     shownCurrent, shownTotal, fileName];
 
-    // Update the determinate progress bar.
+    // Update the determinate progress bar with smooth animation.
     if (shownTotal > 0) {
-        self.progressBar.doubleValue = (double)shownCurrent / (double)shownTotal;
+        double targetProgress = (double)shownCurrent / (double)shownTotal;
+        self.displayedProgress = targetProgress;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+            context.duration = 0.15;
+            context.timingFunction = [CAMediaTimingFunction functionWithName:@"easeOut"];
+            self.progressBar.animator.doubleValue = targetProgress;
+        } completionHandler:nil];
     }
 }
 
@@ -1183,9 +1352,12 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         if (st.length) e.status = st;
     }
 
-    NSIndexSet *rows = [NSIndexSet indexSetWithIndex:i];
-    NSIndexSet *cols = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.tableView.numberOfColumns)];
-    [self.tableView reloadDataForRowIndexes:rows columnIndexes:cols];
+    NSUInteger fi = [self.filteredFileList indexOfObject:self.fileList[i]];
+    if (fi != NSNotFound) {
+        NSIndexSet *rows = [NSIndexSet indexSetWithIndex:fi];
+        NSIndexSet *cols = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.tableView.numberOfColumns)];
+        [self.tableView reloadDataForRowIndexes:rows columnIndexes:cols];
+    }
 
     NSNumber *current = dict[@"current"];
     NSNumber *total = dict[@"total"];
@@ -1245,6 +1417,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         NSString *applySummaryCopy = [self.applySummary copy];
         BOOL cancelled = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal
                           && t.terminationStatus == SIGTERM);
+        BOOL crashed = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal
+                        && t.terminationStatus != SIGTERM);
         if (!outStr.length && !cancelled) {
             outStr = [[NSString alloc] initWithData:self.taskOutputBuffer
                                            encoding:NSUTF8StringEncoding];
@@ -1256,6 +1430,23 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             [weakSelf setBusy:NO];
             if (cancelled) {
                 [weakSelf cancelCompleted];
+            } else if (crashed) {
+                // Backend crashed (SIGABRT, SIGSEGV, etc.) - show alert with stderr
+                NSString *errStr = @"";
+                if (weakSelf.taskErrorBuffer && weakSelf.taskErrorBuffer.length) {
+                    errStr = [[NSString alloc] initWithData:weakSelf.taskErrorBuffer encoding:NSUTF8StringEncoding];
+                }
+                if (!errStr.length && weakSelf.taskOutputBuffer && weakSelf.taskOutputBuffer.length) {
+                    errStr = [[NSString alloc] initWithData:weakSelf.taskOutputBuffer encoding:NSUTF8StringEncoding];
+                }
+                // Truncate to reasonable length
+                if (errStr.length > 800) {
+                    errStr = [errStr substringToIndex:800];
+                    errStr = [errStr stringByAppendingString:@"\n… (truncated)"];
+                }
+                [weakSelf alertWithTitle:@"LUFSpot \u2014 backend crashed"
+                              message:[NSString stringWithFormat:@"The normalization backend terminated unexpectedly (signal %ld).\n\n%@",
+                                       (long)t.terminationStatus, errStr]];
             } else {
                 weakSelf.lastApplySummary = applySummaryCopy;
                 [weakSelf showResult:outStr ? outStr : @"(no output)"];
@@ -1314,7 +1505,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         }
         if (!e.analyzed) allAnalyzed = NO;
     }
-    [self.tableView reloadData];
+    [self updateFilteredFileList];
     if (allAnalyzed && self.fileList.count) {
         self.applyDone = NO;
         self.lastApplySummary = nil;
@@ -1325,16 +1516,55 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 // ---------------------------------------------------------------------------
+#pragma mark - Filter support
+// ---------------------------------------------------------------------------
+
+- (void)updateFilteredFileList {
+    if (!self.fileList) {
+        self.filteredFileList = [NSMutableArray array];
+        return;
+    }
+    
+    switch (self.filterMode) {
+        case 0: // All
+            self.filteredFileList = [NSMutableArray arrayWithArray:self.fileList];
+            break;
+        case 1: // Failures
+            self.filteredFileList = [NSMutableArray array];
+            for (FileEntry *e in self.fileList) {
+                if ([e.status hasSuffix:@"FAILED"]) {
+                    [self.filteredFileList addObject:e];
+                }
+            }
+            break;
+        case 2: // Ready
+            self.filteredFileList = [NSMutableArray array];
+            for (FileEntry *e in self.fileList) {
+                if ([e.status isEqualToString:@"READY"] || [e.status isEqualToString:@"CAP_READY"]) {
+                    [self.filteredFileList addObject:e];
+                }
+            }
+            break;
+    }
+    [self.tableView reloadData];
+}
+
+- (void)filterChanged:(id)sender {
+    self.filterMode = self.filterControl.selectedSegment;
+    [self updateFilteredFileList];
+}
+
+// ---------------------------------------------------------------------------
 #pragma mark - NSTableViewDataSource
 // ---------------------------------------------------------------------------
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
-    return self.fileList.count;
+    return self.filteredFileList ? self.filteredFileList.count : 0;
 }
 
 - (id)tableView:(NSTableView *)tableView objectValueForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
-    if (row < 0 || row >= (NSInteger)self.fileList.count) return @"";
-    FileEntry *e = self.fileList[row];
+    if (row < 0 || row >= (NSInteger)self.filteredFileList.count) return @"";
+    FileEntry *e = self.filteredFileList[row];
     NSString *ident = column.identifier;
     if ([ident isEqualToString:@"name"]) return e.name;
     if ([ident isEqualToString:@"lufs"]) return e.lufs;
@@ -1348,11 +1578,19 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
    willDisplayCell:(id)cell
    forTableColumn:(NSTableColumn *)tableColumn
                row:(NSInteger)row {
-    if (![tableColumn.identifier isEqualToString:@"status"]) return;
-    if (row < 0 || row >= (NSInteger)self.fileList.count) return;
+    if (row < 0 || row >= (NSInteger)self.filteredFileList.count) return;
 
     NSTextFieldCell *c = (NSTextFieldCell *)cell;
-    NSString *status = self.fileList[row].status;
+    FileEntry *e = self.filteredFileList[row];
+    NSString *colTitle = tableColumn.title;
+    NSString *cellValue = c.stringValue;
+    
+    // Set accessibility label for VoiceOver: "Column name, value"
+    c.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", colTitle, cellValue];
+    
+    if (![tableColumn.identifier isEqualToString:@"status"]) return;
+
+    NSString *status = e.status;
 
     NSColor *color = [NSColor labelColor];
     if ([status isEqualToString:@"FAILED"]) {
@@ -1371,6 +1609,57 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     }
     [c setTextColor:color];
     [c setFont:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium]];
+}
+
+- (NSMenu *)tableView:(NSTableView *)tableView menuForEvent:(NSEvent *)event {
+    NSInteger row = [tableView rowAtPoint:[tableView convertPoint:event.locationInWindow fromView:nil]];
+    if (row < 0 || row >= self.filteredFileList.count) return nil;
+    
+    FileEntry *entry = self.filteredFileList[row];
+    
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Row Context Menu"];
+    
+    NSMenuItem *revealInputItem = [[NSMenuItem alloc] initWithTitle:@"Reveal Input in Finder"
+                                                               action:@selector(revealInputInFinder:)
+                                                        keyEquivalent:@""];
+    revealInputItem.target = self;
+    revealInputItem.representedObject = entry;
+    [menu addItem:revealInputItem];
+    
+    if (self.outputRoot && self.outputRoot.length) {
+        NSMenuItem *revealOutputItem = [[NSMenuItem alloc] initWithTitle:@"Reveal Output in Finder"
+                                                                   action:@selector(revealOutputInFinder:)
+                                                            keyEquivalent:@""];
+        revealOutputItem.target = self;
+        revealOutputItem.representedObject = entry;
+        [menu addItem:revealOutputItem];
+    }
+    
+    return menu;
+}
+
+- (void)revealInputInFinder:(id)sender {
+    NSMenuItem *item = (NSMenuItem *)sender;
+    FileEntry *entry = item.representedObject;
+    if (entry && entry.path.length) {
+        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:entry.path]]];
+    }
+}
+
+- (void)revealOutputInFinder:(id)sender {
+    NSMenuItem *item = (NSMenuItem *)sender;
+    FileEntry *entry = item.representedObject;
+    if (entry && self.outputRoot && self.outputRoot.length) {
+        NSString *parentDir = [entry.path stringByDeletingLastPathComponent];
+        NSString *relPath = [entry.path substringFromIndex:parentDir.length + 1];
+        NSString *outputPath = [self.outputRoot stringByAppendingPathComponent:relPath];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:outputPath]) {
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:outputPath]]];
+        } else {
+            // Fallback: reveal output root
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.outputRoot]];
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1638,7 +1927,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.applyDone = NO;
     self.lastApplySummary = nil;
     self.dryRunDone = YES;
-    [self.tableView reloadData];
+    [self updateFilteredFileList];
     [self updateStatusForCount];
     [self setBusy:NO];
 
@@ -1771,7 +2060,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     // Keep the file list intact so the user can review results or re-apply.
     self.applyDone = YES;
     self.dryRunDone = NO;
-    [self.tableView reloadData];
+    [self updateFilteredFileList];
     [self updateStatusForCount];
 }
 

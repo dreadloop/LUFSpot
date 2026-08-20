@@ -1,5 +1,6 @@
 # Build artifacts
 LUFSpot.app/
+app/LUFSpot
 __pycache__/
 *.pyc
 .DS_Store

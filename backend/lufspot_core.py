@@ -569,9 +569,27 @@ def apply_lossless_gain(src, dst, steps, tools):
     into place on success.
     """
     dst_dir = os.path.dirname(dst) or "."
-    os.makedirs(dst_dir, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(suffix=".lufspot_tmp", dir=dst_dir)
-    os.close(fd)
+    try:
+        os.makedirs(dst_dir, exist_ok=True)
+    except PermissionError as exc:
+        raise ToolError(
+            "Permission denied creating output directory: %s. "
+            "Choose a different output location in Settings." % exc
+        ) from exc
+    except OSError as exc:
+        raise ToolError("Failed to create output directory: %s" % exc) from exc
+
+    try:
+        fd, tmp = tempfile.mkstemp(suffix=".lufspot_tmp", dir=dst_dir)
+        os.close(fd)
+    except PermissionError as exc:
+        raise ToolError(
+            "Permission denied writing to output folder: %s. "
+            "Choose a different output location in Settings." % exc
+        ) from exc
+    except OSError as exc:
+        raise ToolError("Failed to create temporary file: %s" % exc) from exc
+
     _register_tmp(tmp)
     try:
         shutil.copy2(src, tmp)
