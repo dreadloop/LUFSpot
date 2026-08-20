@@ -815,12 +815,13 @@ class TestEdgeCases(LUFSpotTestCase):
         self.assertEqual(row1["actual_mp3_gain_db"], row2["actual_mp3_gain_db"])
 
     def test_process_paths_output_root_override(self):
-        """output_root parameter should override auto-computed output."""
+        """output_root parameter should override auto-computed output, with Normalized Audio subdirectory."""
         src = self._gen("override.mp3", "volume=0.5", br=192)
         custom_out = os.path.join(self.tmp, "CustomOutput")
+        expected_out = os.path.join(custom_out, "Normalized Audio")
         rows, out_root = C.process_paths([src], self.tools, output_root=custom_out)
-        self.assertEqual(out_root, custom_out)
-        self.assertTrue(rows[0]["output_path"].startswith(custom_out))
+        self.assertEqual(out_root, expected_out)
+        self.assertTrue(rows[0]["output_path"].startswith(expected_out))
 
     def test_non_mp3_in_folder_skipped(self):
         """Non-MP3 files in a dropped folder should be SKIPPED, not copied."""

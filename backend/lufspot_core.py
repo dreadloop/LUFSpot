@@ -975,7 +975,7 @@ def _collect_items(paths, output_root_override=None):
         base = roots[0] if roots else os.getcwd()
 
     if output_root_override:
-        output_root = output_root_override
+        output_root = os.path.join(output_root_override, OUTPUT_FOLDER_NAME)
     elif len(paths) == 1 and os.path.isdir(os.path.abspath(paths[0])):
         output_root = os.path.join(
             os.path.dirname(os.path.abspath(paths[0])), OUTPUT_FOLDER_NAME)
@@ -1053,7 +1053,7 @@ def _build_destinations(paths, output_root=None):
     paths.
     """
     items, computed_output_root = _collect_items(paths, output_root)
-    output_root = output_root or computed_output_root
+    output_root = computed_output_root
     destinations = []
     used: set[str] = set()
     for fp, cr in items:
