@@ -164,7 +164,7 @@ def _safe_int(val):
 
 def _round_half_away_from_zero(x):
     """Deterministic rounding: round-half-away-from-zero (not banker's rounding).
-    
+
     Python's round() uses round-half-to-even (banker's rounding), which can
     produce non-deterministic results for values exactly halfway between steps
     (e.g., -0.5 rounds to 0 instead of -1). This function ensures consistent
@@ -600,7 +600,7 @@ def _get_frame_count(path, tools):
     ]
     proc = _run(tools, cmd)
     lines = proc.stdout.decode().strip().splitlines()
-    return len([l for l in lines if l])
+    return len([line for line in lines if line])
 
 
 def _compare_id3_frames(original, result):
@@ -629,7 +629,7 @@ def _compare_id3_frames(original, result):
         return False, ["ID3 header missing"], []
 
     # Frames that are allowed to change (gain/ReplayGain tags, encoder info)
-    IGNORE_FRAME_IDS = {
+    ignore_frame_ids = {
         "TXXX:mp3gain_undo",
         "TXXX:mp3gain_minmax",
         "TXXX:replaygain_track_gain",
@@ -658,7 +658,7 @@ def _compare_id3_frames(original, result):
     missing = []
     changed = []
     for frame_id, orig_frame in orig_frames.items():
-        if frame_id in IGNORE_FRAME_IDS:
+        if frame_id in ignore_frame_ids:
             continue
         if frame_id not in result_frames:
             missing.append(frame_id)
@@ -675,7 +675,7 @@ def _compare_id3_frames(original, result):
 
     # Also check for unexpected new frames (not in original, not ignored)
     for frame_id in result_frames:
-        if frame_id not in orig_frames and frame_id not in IGNORE_FRAME_IDS:
+        if frame_id not in orig_frames and frame_id not in ignore_frame_ids:
             # New frame added - could be ok (e.g. new metadata) but flag it
             pass
 
