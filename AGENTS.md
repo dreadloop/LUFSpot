@@ -1,0 +1,45 @@
+# LUFSpot Agent Guide
+
+## Product invariants
+
+- Never modify an input file.
+- Never transcode. Only `mp3rgain` may change MP3 frame/global-gain data.
+- Publish changed output only after every verification check passes.
+- Treat missing/inconclusive verification as failure and remove the candidate.
+- Keep the v1 target fixed at approximately -14 LUFS with a -1 dBTP boost peak
+  ceiling. Do not add limiting, compression, or formats incidentally.
+- Already-normal or immutably peak-capped tracks produce no duplicate copy.
+
+## Contracts
+
+- `lufspot_core.py` owns collection, analysis, gain selection, verification,
+  transactional publication, reporting, and the analysis-cache schema.
+- Cache documents are `{version: 1, entries: {...}}`. Each entry contains the
+  canonical path, size, nanosecond mtime, SHA-256, complete analysis, and probe
+  data. Never reuse it without revalidating the fingerprint.
+- The CLI emits JSON Lines: progress and `file_done` events on stderr, one final
+  `result` on stdout. AppKit must use returned `input_path`/`output_path` mappings
+  rather than reconstructing destinations.
+- Internal CSV/JSON status codes are stable. Translate them only at the UI edge.
+
+## Commands
+
+```sh
+python3 -m pip install -e '.[dev]'
+make check
+make test-integration
+make test-all
+clang -fsyntax-only -fobjc-arc app/main.m
+bash app/build_app.sh
+git diff --check
+```
+
+Fast tests must not require external audio tools. Mark tests using ffmpeg,
+ffprobe, or mp3rgain as `integration`; mark expensive Hypothesis/stress coverage
+as `slow`. Use generated synthetic MP3 fixtures in temporary directories and
+include adversarial truncated, stale-cache, metadata, subprocess, and cleanup
+cases for safety changes.
+
+Before handoff, inspect the exact diff and confirm that tests/builds created no
+tracked artifacts. Do not commit, tag, notarize, or publish unless explicitly
+requested.

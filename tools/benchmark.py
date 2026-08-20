@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Reproducible temporary-file benchmark for LUFSpot's batch pipeline."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
+
+import lufspot_core as C  # noqa: E402
+
+
+def elapsed(callable_):
+    started = time.perf_counter()
+    value = callable_()
+    return time.perf_counter() - started, value
+
+
+def main():
+    tools = C.find_tools()
+    with tempfile.TemporaryDirectory(prefix="lufspot_bench_") as temp:
+        root = Path(temp)
+        sources = []
+        for index, volume in enumerate((0.15, 0.25, 0.4, 0.65)):
+            source = root / f"track_{index}.mp3"
+            subprocess.run(
+                [
+                    tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=44100",
+                    "-af", f"volume={volume}", "-c:a", "libmp3lame", "-b:a", "192k",
+                    str(source),
+                ],
+                check=True,
+                env=tools["env"],
+            )
+            sources.append(str(source))
+
+        analyze_seconds, (preview, _) = elapsed(
+            lambda: C.preview_paths(sources, tools, output_root=str(root / "preview"))
+        )
+        cache = {
+            os.path.realpath(row["input_path"]): row["_analysis_cache_entry"]
+            for row in preview if row.get("_analysis_cache_entry")
+        }
+        cached_seconds, _ = elapsed(
+            lambda: C.process_paths(
+                sources, tools, analysis_cache=cache, output_root=str(root / "cached")
+            )
+        )
+        uncached_seconds, _ = elapsed(
+            lambda: C.process_paths(sources, tools, output_root=str(root / "uncached"))
+        )
+        print(json.dumps({
+            "tracks": len(sources),
+            "duration_seconds_each": 3,
+            "workers": min(max(1, ((os.cpu_count() or 2) + 1) // 2), len(sources), 4),
+            "analyze_seconds": round(analyze_seconds, 3),
+            "apply_cached_seconds": round(cached_seconds, 3),
+            "apply_uncached_seconds": round(uncached_seconds, 3),
+            "cache_saved_seconds": round(uncached_seconds - cached_seconds, 3),
+        }, indent=2))
+
+
+if __name__ == "__main__":
+    main()

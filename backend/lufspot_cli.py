@@ -16,7 +16,10 @@ import json
 import os
 import subprocess
 import sys
+import uuid
+from typing import Any
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lufspot_core as C  # noqa: E402
 
@@ -33,6 +36,8 @@ Options:
   --no-notify        Suppress macOS/Linux notifications
   --cache-json PATH  Path to analysis cache JSON (apply only)
   --output-dir PATH  Output directory for normalized files
+  --check-dependencies
+                     Verify required external tools and exit
   -h, --help         Show this help message and exit
   --version          Show version and exit""", file=file)
 
@@ -70,21 +75,65 @@ def _validate_analysis_cache(cache: dict) -> bool:
     Expected keys per file: 'ok' (bool), 'integrated_lufs' (float),
     'true_peak_dbtp' (float), 'probe_info' (dict).
     """
-    if not isinstance(cache, dict):
+    if not isinstance(cache, dict) or cache.get("version") != C.ANALYSIS_CACHE_VERSION:
         return False
-    for _, entry in cache.items():
-        if not isinstance(entry, dict):
+    entries = cache.get("entries")
+    if not isinstance(entries, dict):
+        return False
+    for path, entry in entries.items():
+        if not isinstance(path, str) or not isinstance(entry, dict):
             return False
-        if not isinstance(entry.get("ok"), bool):
+        fingerprint = entry.get("fingerprint")
+        analysis = entry.get("analysis")
+        if not isinstance(fingerprint, dict) or not isinstance(analysis, dict):
             return False
-        if entry["ok"]:
-            if not isinstance(entry.get("integrated_lufs"), (int, float)):
+        if not all(key in fingerprint for key in ("canonical_path", "size", "mtime_ns", "sha256")):
+            return False
+        if not isinstance(analysis.get("ok"), bool):
+            return False
+        if analysis["ok"]:
+            if not isinstance(analysis.get("integrated_lufs"), (int, float)):
                 return False
-            if not isinstance(entry.get("true_peak_dbtp"), (int, float)):
+            if not isinstance(analysis.get("true_peak_dbtp"), (int, float)):
                 return False
-            if not isinstance(entry.get("probe_info"), dict):
+            if not isinstance(analysis.get("probe_info"), dict):
                 return False
     return True
+
+
+def _parse_args(args):
+    """Parse options anywhere, with ``--`` protecting literal path names."""
+    config: dict[str, Any] = {
+        "no_notify": False, "dry_run": False, "progress": False,
+        "cache_json": None, "output_dir": None, "show_help": False,
+        "show_version": False, "check_dependencies": False, "paths": [],
+    }
+    value_options = {"--cache-json": "cache_json", "--output-dir": "output_dir"}
+    switches = {
+        "--no-notify": "no_notify", "--dry-run": "dry_run",
+        "--progress": "progress", "-h": "show_help", "--help": "show_help",
+        "--version": "show_version", "--check-dependencies": "check_dependencies",
+    }
+    positional_only = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if not positional_only and arg == "--":
+            positional_only = True
+        elif not positional_only and arg in switches:
+            config[switches[arg]] = True
+        elif not positional_only and arg in value_options:
+            if i + 1 >= len(args):
+                raise ValueError(f"{arg} requires a path")
+            i += 1
+            config[value_options[arg]] = args[i]
+        elif not positional_only and arg.startswith("-"):
+            raise ValueError(f"unknown option: {arg}")
+        else:
+            paths: list[str] = config["paths"]
+            paths.append(arg)
+        i += 1
+    return config
 
 
 def _notify(title, message, alert_if_problem=False):
@@ -122,40 +171,22 @@ def _notify(title, message, alert_if_problem=False):
 
 def main(argv):
     args = _decode_drop_args(argv[1:])
-    # Separate known CLI flags from positional file/folder paths in a single
-    # pass.  This avoids the earlier pattern of `in`-checks + list rebuilds,
-    # which would also strip a file whose literal name happens to be e.g.
-    # "--dry-run".  Known flags must start with "--" and match exactly.
-    no_notify = False
-    dry_run = False
-    progress = False
-    cache_json = None
-    output_dir = None
-    show_help = False
-    show_version = False
-    paths = []
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == "--no-notify":
-            no_notify = True
-        elif a == "--dry-run":
-            dry_run = True
-        elif a == "--progress":
-            progress = True
-        elif a == "--cache-json" and i + 1 < len(args):
-            cache_json = args[i + 1]
-            i += 1
-        elif a == "--output-dir" and i + 1 < len(args):
-            output_dir = args[i + 1]
-            i += 1
-        elif a in ("-h", "--help"):
-            show_help = True
-        elif a == "--version":
-            show_version = True
-        else:
-            paths.append(a)
-        i += 1
+    try:
+        config = _parse_args(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        _print_usage(sys.stderr)
+        return 2
+
+    no_notify = config["no_notify"]
+    dry_run = config["dry_run"]
+    progress = config["progress"]
+    cache_json = config["cache_json"]
+    output_dir = config["output_dir"]
+    show_help = config["show_help"]
+    show_version = config["show_version"]
+    check_dependencies = config["check_dependencies"]
+    paths = config["paths"]
 
     if show_help:
         _print_usage(sys.stdout)
@@ -164,8 +195,7 @@ def main(argv):
         print(f"{APP_NAME} {VERSION}")
         return 0
 
-    args = paths
-    if not args:
+    if not paths and not check_dependencies:
         _print_usage(sys.stderr)
         return 1
 
@@ -174,6 +204,9 @@ def main(argv):
     except C.ToolError as exc:
         _notify(f"{APP_NAME} \u2014 setup needed", str(exc), alert_if_problem=True)
         return 1
+    if check_dependencies:
+        print(json.dumps({"type": "dependencies", "ok": True}))
+        return 0
 
     analysis_cache = None
     if cache_json and not dry_run:
@@ -181,7 +214,7 @@ def main(argv):
             with open(cache_json, encoding="utf-8") as f:
                 loaded_cache = json.load(f)
             if _validate_analysis_cache(loaded_cache):
-                analysis_cache = loaded_cache
+                analysis_cache = loaded_cache["entries"]
             else:
                 print(json.dumps({
                     "type": "warning",
@@ -212,7 +245,7 @@ def main(argv):
     if dry_run:
         try:
             preview_rows, output_root = C.preview_paths(
-                args, tools,
+                paths, tools,
                 on_progress=_emit_progress if progress else None,
                 on_result=_emit_file_done if progress else None,
                 output_root=output_dir,
@@ -236,13 +269,20 @@ def main(argv):
                 for r in preview_rows
             ],
             "summary": counts,
+            "analysis_cache": {
+                "version": C.ANALYSIS_CACHE_VERSION,
+                "entries": {
+                    os.path.realpath(r["input_path"]): r["_analysis_cache_entry"]
+                    for r in preview_rows if r.get("_analysis_cache_entry")
+                },
+            },
         }
         print(json.dumps(result, ensure_ascii=False))
         return 0
 
     try:
         rows, output_root = C.process_paths(
-            args, tools,
+            paths, tools,
             on_progress=_emit_progress if progress else None,
             analysis_cache=analysis_cache,
             on_result=_emit_file_done if progress else None,
@@ -253,8 +293,8 @@ def main(argv):
         return 1
 
     os.makedirs(output_root, exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    report_path = os.path.join(output_root, f"{APP_NAME}_report_{stamp}.csv")
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    report_path = os.path.join(output_root, f"{APP_NAME}_report_{stamp}_{uuid.uuid4().hex[:8]}.csv")
     C.write_csv(report_path, rows)
 
     counts, summary = C.summarize(rows)
@@ -267,13 +307,14 @@ def main(argv):
         "output_path": output_root,
         "report_path": report_path,
         "counts": counts,
+        "files": [{key: row.get(key, "") for key in C.REPORT_COLUMNS} for row in rows],
     }, ensure_ascii=False)
     print(result_line)
 
     if not no_notify:
         _notify(APP_NAME, summary, alert_if_problem=(failures > 0 or warnings > 0))
 
-    return 0
+    return 2 if failures else 0
 
 
 if __name__ == "__main__":

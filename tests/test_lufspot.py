@@ -258,8 +258,6 @@ class TestIntegration(LUFSpotTestCase):
         """A verify() exception in process_file must produce FAILED, not raise."""
         src = self._gen("bad.mp3", "volume=0.5", br=192)
         dst = os.path.join(self.tmp, "out", "bad.mp3")
-        original_verify = C.verify
-
         def patched_verify(original, result, plan, tools, original_probe=None):
             raise C.ToolError("simulated probe failure during verify")
 
@@ -280,7 +278,7 @@ class TestIntegration(LUFSpotTestCase):
         original_verify = C.verify
 
         def patched_verify(original, result, plan, tools, original_probe=None):
-            if result.endswith("bad.mp3"):
+            if os.path.basename(original) == "bad.mp3":
                 raise C.ToolError("simulated probe failure during verify")
             return original_verify(original, result, plan, tools,
                                    original_probe=original_probe)
@@ -422,8 +420,6 @@ class TestPreview(LUFSpotTestCase):
 
         # Preview maps NORMALIZED->READY, process maps NORMALIZED->NORMAL;
         # check the "would change" flag is consistent instead of exact string.
-        preview_would_change = preview_row["status"] in ("READY", "CAP_READY")
-        actual_did_change = actual_row["status"] in ("NORMALIZED", "CAP_NORMALIZED")
         # For READY (preview) the equivalent after-apply status is NORMAL;
         # for LIMITED_INC/LIMITED_DONE both sides match. Just verify gain/lufs/tp match.
         self.assertEqual(preview_row["actual_mp3_gain_db"], actual_row["actual_mp3_gain_db"])
@@ -532,7 +528,7 @@ class TestBatchStreaming(unittest.TestCase):
         )
         self.assertEqual(len(prog), 3)
         self.assertEqual(len(done), 3)
-        for i, (c, t, fp, s) in enumerate(prog):
+        for i, (c, _t, _fp, s) in enumerate(prog):
             self.assertEqual(c, i + 1)
             self.assertEqual(s, "processing")
         for i, (_, c, t) in enumerate(done):

@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import csv
+import hashlib
+import itertools
 import json
 import math
 import os
@@ -42,6 +44,12 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from typing import Literal
+
+_MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+_VENDOR_DIR = os.path.join(_MODULE_DIR, "vendor")
+if os.path.isdir(_VENDOR_DIR):
+    import sys
+    sys.path.insert(0, _VENDOR_DIR)
 
 try:
     from mutagen.id3 import ID3, ID3NoHeaderError
@@ -58,6 +66,7 @@ PEAK_CEILING_DBTP = -1.0     # maximum allowed true peak when boosting
 STEP_DB = 1.5                # one MP3 lossless gain step
 MAX_STEPS = 30               # safety cap (~ +45 dB / -45 dB)
 OUTPUT_FOLDER_NAME = "Normalized Audio"
+ANALYSIS_CACHE_VERSION = 1
 # A file whose measured loudness is within this distance of the -14 LUFS
 # target is treated as "already optimal" (do nothing). The natural
 # nearest-step boundary is +/-0.75 LU (half of one 1.5 dB step); this band
@@ -188,6 +197,11 @@ def find_tools() -> dict[str, str | dict[str, str]]:
     directories kept as a macOS convenience fallback. Raises ToolError if a
     tool is missing.
     """
+    if not MUTAGEN_AVAILABLE:
+        raise ToolError(
+            "Required Python dependency not found: mutagen. "
+            "Run ./setup.sh to rebuild LUFSpot with its metadata verifier."
+        )
     env = dict(os.environ)
     search_path = os.pathsep.join([env.get("PATH", "")] + HOMEBREW_PATHS)
     env["PATH"] = search_path
@@ -372,6 +386,59 @@ def analyze(path, tools, _probed_info=None):
             "error": str(exc),
             "probe_info": None,
         }
+
+
+def input_fingerprint(path):
+    """Return a stable identity for safely reusing expensive analysis."""
+    canonical = os.path.realpath(path)
+    stat = os.stat(canonical)
+    digest = hashlib.sha256()
+    with open(canonical, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return {
+        "canonical_path": canonical,
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "sha256": digest.hexdigest(),
+    }
+
+
+def make_analysis_cache_entry(path, analysis):
+    """Build the versioned cache entry shared by CLI and AppKit."""
+    return {
+        "fingerprint": input_fingerprint(path),
+        "analysis": {
+            "ok": bool(analysis.get("ok")),
+            "integrated_lufs": analysis.get("integrated_lufs"),
+            "true_peak_dbtp": analysis.get("true_peak_dbtp"),
+            "error": analysis.get("error"),
+            "probe_info": analysis.get("probe_info"),
+        },
+    }
+
+
+def cached_analysis_for(path, cache):
+    """Return cached analysis only when the current input is byte-identical."""
+    if not isinstance(cache, dict):
+        return None
+    canonical = os.path.realpath(path)
+    entry = cache.get(canonical) or cache.get(path)
+    if not isinstance(entry, dict):
+        return None
+    fingerprint = entry.get("fingerprint")
+    analysis = entry.get("analysis")
+    if not isinstance(fingerprint, dict) or not isinstance(analysis, dict):
+        return None
+    try:
+        if fingerprint != input_fingerprint(path):
+            return None
+    except OSError:
+        return None
+    required = ("ok", "integrated_lufs", "true_peak_dbtp", "probe_info")
+    if not all(key in analysis for key in required) or not analysis.get("ok"):
+        return None
+    return analysis
 
 
 # ---------------------------------------------------------------------------
@@ -637,17 +704,29 @@ def _decode_raw_stream(path, tools):
     # Read and yield chunks of REENCODE_CHUNK_SAMPLES samples
     bytes_per_sample = 4
     chunk_size = REENCODE_CHUNK_SAMPLES * bytes_per_sample
-    while True:
-        chunk = proc.stdout.read(chunk_size)
-        if not chunk:
-            break
-        yield chunk
-    proc.wait()
-    if proc.returncode != 0:
-        stderr_text = ""
+    try:
+        while True:
+            chunk = proc.stdout.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+        proc.wait(timeout=30)
+        if proc.returncode != 0:
+            stderr_text = ""
+            if proc.stderr is not None:
+                stderr_text = proc.stderr.read().decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+            raise ToolError("decode failed: " + stderr_text)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        proc.stdout.close()
         if proc.stderr is not None:
-            stderr_text = proc.stderr.read().decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
-        raise ToolError("decode failed: " + stderr_text)
+            proc.stderr.close()
 
 
 def _get_sample_rate(path, tools):
@@ -681,13 +760,16 @@ def no_reencode_detected(original, result, expected_gain_db, tools):
         g = 10 ** (expected_gain_db / 20.0)
         orig_stream = _decode_raw_stream(original, tools)
         result_stream = _decode_raw_stream(result, tools)
-        for a_chunk, b_chunk in zip(orig_stream, result_stream):
-            n = min(len(a_chunk), len(b_chunk)) // 4
-            if n == 0:
-                continue
-            a_floats = struct.unpack("<%df" % n, a_chunk[:n * 4])
-            b_floats = struct.unpack("<%df" % n, b_chunk[:n * 4])
-            for a, b in zip(a_floats, b_floats):
+        for a_chunk, b_chunk in itertools.zip_longest(
+            orig_stream, result_stream, fillvalue=None
+        ):
+            if a_chunk is None or b_chunk is None:
+                return False
+            if len(a_chunk) != len(b_chunk) or len(a_chunk) % 4:
+                return False
+            a_floats = struct.iter_unpack("<f", a_chunk)
+            b_floats = struct.iter_unpack("<f", b_chunk)
+            for (a,), (b,) in zip(a_floats, b_floats, strict=True):
                 if abs(b - a * g) >= REENCODE_ABS_TOL:
                     return False
         return True
@@ -747,16 +829,12 @@ def _compare_id3_frames(original, result):
 
     orig_frames = {}
     for frame in orig_id3.values():
-        key = frame.FrameID
-        if key == "TXXX":
-            key = "TXXX:%s" % frame.desc
+        key = frame.HashKey
         orig_frames[key] = frame
 
     result_frames = {}
     for frame in result_id3.values():
-        key = frame.FrameID
-        if key == "TXXX":
-            key = "TXXX:%s" % frame.desc
+        key = frame.HashKey
         result_frames[key] = frame
 
     missing = []
@@ -811,7 +889,7 @@ def verify(original, result, plan, tools, original_probe=None):
     bitrate_match = (
         o_bitrate is not None
         and r_bitrate is not None
-        and abs(r_bitrate - o_bitrate) < BITRATE_TOL_BPS
+        and abs(r_bitrate - o_bitrate) <= BITRATE_TOL_BPS
     )
     # Frame count check: lossless gain must not add/remove frames
     o_frames = _get_frame_count(original, tools)
@@ -856,10 +934,14 @@ def verify(original, result, plan, tools, original_probe=None):
     reencode = no_reencode_detected(
         original, result, plan["steps"] * STEP_DB, tools
     )
-    checks["no_reencode"] = reencode if reencode is not None else True
+    checks["no_reencode"] = reencode is True
 
     ok = all([
         checks["codec_mp3"],
+        checks["sample_rate_same"],
+        checks["bitrate_same"],
+        checks["frame_count_same"],
+        checks["reanalyze_ok"],
         checks["gain_matches"],
         checks["true_peak_safe"],
         checks["metadata_ok"],
@@ -884,6 +966,7 @@ def _blank_row(input_path, output_path):
          "resulting_lufs": "",
         "resulting_tp": "",
         "status": "",
+        "reason": "",
         "warnings": "",
     }
 
@@ -918,8 +1001,8 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
         row["warnings"] = "input file not found"
         return row, None, None, None
 
-    cached = (analysis_cache or {}).get(src)
-    if cached and cached.get("ok"):
+    cached = cached_analysis_for(src, analysis_cache)
+    if cached:
         a = cached
     else:
         a = analyze(src, tools)
@@ -948,21 +1031,27 @@ def process_file(src, dst, tools, analysis_cache=None):
     if plan.steps == 0:
         # Idempotent: do not rewrite the file unnecessarily.
         row["status"] = resolve_status(plan, phase="apply", apply_ok=True, verify_ok=True)
-        if plan.reason:
-            warn.append(plan.reason)
+        row["reason"] = plan.reason
         row["warnings"] = "; ".join(warn)
         return row
 
+    candidate = dst + ".lufspot_verify_tmp"
     try:
-        apply_lossless_gain(src, dst, plan.steps, tools)
+        apply_lossless_gain(src, candidate, plan.steps, tools)
+        _register_tmp(candidate)
     except Exception as exc:  # noqa: BLE001
         row["status"] = "FAILED"
         row["warnings"] = str(exc)
         return row
 
     try:
-        ok, checks = verify(src, dst, {"steps": plan.steps, "orig_lufs": a["integrated_lufs"]}, tools, original_probe=a.get("probe_info"))
+        ok, checks = verify(src, candidate, {"steps": plan.steps, "orig_lufs": a["integrated_lufs"]}, tools, original_probe=a.get("probe_info"))
     except Exception as exc:  # noqa: BLE001 — verify must not abort the batch
+        try:
+            os.remove(candidate)
+        except FileNotFoundError:
+            pass
+        _unregister_tmp(candidate)
         row["status"] = "FAILED"
         warn.append("verification error: " + str(exc))
         row["warnings"] = "; ".join(warn)
@@ -976,15 +1065,32 @@ def process_file(src, dst, tools, analysis_cache=None):
     )
 
     if not ok:
+        try:
+            os.remove(candidate)
+        except FileNotFoundError:
+            pass
+        _unregister_tmp(candidate)
         row["status"] = "FAILED"
         failed = [k for k, v in checks.items() if not v]
         warn.append("verification failed: " + ", ".join(failed))
         row["warnings"] = "; ".join(warn)
         return row
 
+    try:
+        os.replace(candidate, dst)
+    except OSError as exc:
+        try:
+            os.remove(candidate)
+        except FileNotFoundError:
+            pass
+        _unregister_tmp(candidate)
+        row["status"] = "FAILED"
+        row["warnings"] = "failed to publish verified output: %s" % exc
+        return row
+    _unregister_tmp(candidate)
+
     row["status"] = resolve_status(plan, phase="apply", apply_ok=True, verify_ok=True)
-    if plan.internal_status == "PEAK_LIMITED" and plan.reason:
-        warn.append(plan.reason)
+    row["reason"] = plan.reason
     row["warnings"] = "; ".join(warn)
     return row
 
@@ -1011,6 +1117,7 @@ def preview_file(src, dst, tools, analysis_cache=None):
     if plan.reason:
         warn.append(plan.reason)
     row["warnings"] = "; ".join(warn)
+    row["_analysis_cache_entry"] = make_analysis_cache_entry(src, a)
     return row
 
 
@@ -1040,22 +1147,11 @@ def _collect_items(paths, output_root_override=None):
     for p in paths:
         p = os.path.abspath(p)
         if os.path.isdir(p):
-            cr = p
-            roots.append(cr)
-            for root, dirs, names in os.walk(p):
-                dirs.sort()
-                names.sort()
-                for n in names:
-                    fp = os.path.join(root, n)
-                    items.append((fp, cr))
+            roots.append(p)
         elif os.path.isfile(p):
-            cr = os.path.dirname(p)
-            roots.append(cr)
-            items.append((p, cr))
+            roots.append(os.path.dirname(p))
         else:
-            cr = os.path.dirname(p) or p
-            roots.append(cr)
-            items.append((p, cr))
+            roots.append(os.path.dirname(p) or p)
 
     try:
         base = os.path.commonpath(roots) if len(roots) > 1 else roots[0]
@@ -1069,6 +1165,34 @@ def _collect_items(paths, output_root_override=None):
             os.path.dirname(os.path.abspath(paths[0])), OUTPUT_FOLDER_NAME)
     else:
         output_root = os.path.join(base, OUTPUT_FOLDER_NAME)
+
+    output_real = os.path.realpath(output_root)
+    seen: set[str] = set()
+    for original in paths:
+        p = os.path.abspath(original)
+        if os.path.isdir(p):
+            cr = p
+            for root, dirs, names in os.walk(p, followlinks=False):
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if os.path.realpath(os.path.join(root, d)) != output_real
+                    and not os.path.realpath(os.path.join(root, d)).startswith(output_real + os.sep)
+                )
+                for name in sorted(names):
+                    if name.endswith((".lufspot_tmp", ".lufspot_verify_tmp")):
+                        continue
+                    fp = os.path.join(root, name)
+                    canonical = os.path.realpath(fp)
+                    if canonical in seen or canonical == output_real or canonical.startswith(output_real + os.sep):
+                        continue
+                    seen.add(canonical)
+                    items.append((fp, cr))
+        else:
+            cr = os.path.dirname(p)
+            canonical = os.path.realpath(p)
+            if canonical not in seen:
+                seen.add(canonical)
+                items.append((p, cr))
 
     return items, output_root
 
@@ -1091,7 +1215,8 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
         return []
 
     if max_workers is None:
-        max_workers = min(os.cpu_count() or 4, total, 8)
+        cpu_count = os.cpu_count() or 2
+        max_workers = min(max(1, (cpu_count + 1) // 2), total, 4)
 
     _done = [0]
     _lock = threading.Lock()
@@ -1207,7 +1332,7 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
 REPORT_COLUMNS = [
     "input_path", "output_path", "original_lufs", "original_tp",
     "ideal_gain_db", "peak_limited_max_gain_db", "actual_mp3_gain_db",
-    "resulting_lufs", "resulting_tp", "status", "warnings",
+    "resulting_lufs", "resulting_tp", "status", "reason", "warnings",
 ]
 
 
@@ -1217,7 +1342,7 @@ def write_csv(report_path, rows):
         w = csv.DictWriter(f, fieldnames=REPORT_COLUMNS)
         w.writeheader()
         for row in rows:
-            w.writerow(row)
+            w.writerow({key: row.get(key, "") for key in REPORT_COLUMNS})
 
 
 def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:

@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    runs-on: macos-15
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: python3 -m pip install -e '.[dev]'
+      - run: python3 -m ruff check backend tests
+      - run: python3 -m mypy backend
+      - run: make test-fast
+      - run: clang -fsyntax-only -fobjc-arc app/main.m
+
+  integration:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: brew install ffmpeg mp3rgain librsvg
+      - run: python3 -m pip install -e '.[dev]'
+      - run: make test-all
+      - run: bash app/build_app.sh
+      - run: test -x LUFSpot.app/Contents/MacOS/LUFSpot
+      - run: test -f LUFSpot.app/Contents/Resources/appicon.icns
+      - run: test -d LUFSpot.app/Contents/Resources/lufspot/vendor/mutagen

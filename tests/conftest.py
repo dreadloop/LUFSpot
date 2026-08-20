@@ -154,14 +154,14 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(config, items):
-    """Auto-mark integration tests based on class name."""
+    """Assign every test to a deterministic tool-free or integration tier."""
     for item in items:
-        # Mark TestIntegration and TestPreview classes as integration
-        if "TestIntegration" in item.nodeid or "TestPreview" in item.nodeid:
+        if "tools" in getattr(item, "fixturenames", ()) or any(
+            name in item.nodeid
+            for name in ("TestIntegration", "TestPreview", "TestEdgeCases", "TestBatchStress")
+        ):
             item.add_marker(pytest.mark.integration)
-        # Mark TestGainSelection as unit (no tools needed)
-        elif "TestGainSelection" in item.nodeid or "TestBatchStreaming" in item.nodeid:
+        else:
             item.add_marker(pytest.mark.unit)
-        # Mark TestProperties as slow
-        elif "TestProperties" in item.nodeid:
+        if "test_properties.py" in item.nodeid:
             item.add_marker(pytest.mark.slow)

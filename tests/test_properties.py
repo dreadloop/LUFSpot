@@ -347,7 +347,7 @@ class TestIntegrationProperties:
 
         # First pass
         dst1 = temp_dir / f"pass1_{iteration}.mp3"
-        row1 = C.process_file(str(src), str(dst1), tools)
+        C.process_file(str(src), str(dst1), tools)
 
         # Second pass on output
         dst2 = temp_dir / f"pass2_{iteration}.mp3"

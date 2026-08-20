@@ -190,6 +190,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, copy) NSString *truePeak;
 @property (nonatomic, copy) NSString *gain;
 @property (nonatomic, copy) NSString *status;
+@property (nonatomic, copy) NSString *outputPath;
 @property (nonatomic, assign) BOOL analyzed;
 @end
 
@@ -202,6 +203,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     e.truePeak = @"";
     e.gain = @"";
     e.status = @"";
+    e.outputPath = @"";
     e.analyzed = NO;
     return e;
 }
@@ -262,6 +264,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     @property (nonatomic, copy) NSString *applyReportPath;
     @property (nonatomic, assign) NSInteger dryRunAnalyzedOffset;
     @property (nonatomic, copy) NSString *analysisCachePath;
+    @property (nonatomic, strong) NSDictionary *analysisCache;
     @property (nonatomic, assign) double displayedProgress; // For smooth progress bar animation
     @end
 
@@ -303,7 +306,11 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSTask *checkTask = [[NSTask alloc] init];
         checkTask.executableURL = [NSURL fileURLWithPath:py];
-        checkTask.arguments = @[backend, @"--version"];
+        checkTask.arguments = @[backend, @"--check-dependencies"];
+        NSMutableDictionary *checkEnvironment = [NSMutableDictionary dictionaryWithDictionary:
+            [[NSProcessInfo processInfo] environment]];
+        checkEnvironment[@"PYTHONDONTWRITEBYTECODE"] = @"1";
+        checkTask.environment = checkEnvironment;
         checkTask.standardOutput = [NSPipe pipe];
         checkTask.standardError = [NSPipe pipe];
         
@@ -328,25 +335,11 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 - (void)showSetupAlertWithError:(NSString *)error {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"LUFSpot \u2014 setup needed";
-    alert.informativeText = [NSString stringWithFormat:@"%@\n\nRun setup.sh to install dependencies (ffmpeg, mp3rgain).", error];
+    alert.informativeText = [NSString stringWithFormat:
+        @"%@\n\nIn the downloaded LUFSpot folder, run ./setup.sh in Terminal, then reopen the app.", error];
     alert.alertStyle = NSAlertStyleWarning;
-    [alert addButtonWithTitle:@"Run setup.sh"];
-    [alert addButtonWithTitle:@"Quit"];
-    NSInteger response = [alert runModal];
-    if (response == NSAlertFirstButtonReturn) {
-        NSString *setupPath = [[[NSBundle mainBundle] resourcePath]
-                               stringByAppendingPathComponent:@"../setup.sh"];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:setupPath]) {
-            NSURL *scriptURL = [NSURL fileURLWithPath:setupPath];
-            NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
-            [[NSWorkspace sharedWorkspace] openURL:scriptURL configuration:config completionHandler:nil];
-        } else {
-            [self alertWithTitle:@"LUFSpot \u2014 error"
-                          message:@"setup.sh not found in app bundle."];
-        }
-    } else {
-        [NSApp terminate:nil];
-    }
+    [alert addButtonWithTitle:@"OK"];
+    [alert runModal];
 }
 
 - (void)sweepOrphanedTempFiles {
@@ -370,7 +363,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                                               options:0
                                                           errorHandler:nil];
         for (NSURL *u in en) {
-            if ([[u lastPathComponent] hasSuffix:@".lufspot_tmp"]) {
+            if ([[u lastPathComponent] hasSuffix:@".lufspot_tmp"] ||
+                [[u lastPathComponent] hasSuffix:@".lufspot_verify_tmp"]) {
                 [fm removeItemAtURL:u error:nil];
             }
         }
@@ -387,16 +381,20 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSDictionary *defaults = @{
         @"LUFSpotDefaultOutputDirectory": defaultDesktop,
         @"LUFSpotAskBeforeApply": @NO,
-        @"LUFSpotShowNotifications": @YES
+        @"LUFSpotShowNotifications": @NO
     };
     [[NSUserDefaults standardUserDefaults] registerDefaults:defaults];
     
     // Load settings
     self.defaultOutputDirectory = [[NSUserDefaults standardUserDefaults] stringForKey:@"LUFSpotDefaultOutputDirectory"];
+    if (!self.defaultOutputDirectory.length) {
+        self.defaultOutputDirectory = defaultDesktop;
+        [[NSUserDefaults standardUserDefaults] setObject:defaultDesktop forKey:@"LUFSpotDefaultOutputDirectory"];
+    }
     self.askBeforeApply = [[NSUserDefaults standardUserDefaults] boolForKey:@"LUFSpotAskBeforeApply"];
     self.showNotifications = [[NSUserDefaults standardUserDefaults] boolForKey:@"LUFSpotShowNotifications"];
     
-    [self setupNotifications];
+    if (self.showNotifications) [self setupNotifications];
     [self buildMenu];
     [self buildWindow];
     
@@ -680,23 +678,23 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.addMoreBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     [self.reviewModeView addSubview:self.addMoreBtn];
 
-    self.dryRunBtn = [NSButton buttonWithTitle:@"Dry Run"
+    self.dryRunBtn = [NSButton buttonWithTitle:@"Analyze"
                                         target:self
                                         action:@selector(performDryRun:)];
     self.dryRunBtn.translatesAutoresizingMaskIntoConstraints = NO;
     self.dryRunBtn.toolTip = @"Preview volume adjustments without modifying files";
-    self.dryRunBtn.accessibilityLabel = @"Dry Run";
+    self.dryRunBtn.accessibilityLabel = @"Analyze";
     self.dryRunBtn.accessibilityHelp = @"Preview volume adjustments without modifying files";
     [self.dryRunBtn setKeyEquivalent:@"r"];
     [self.dryRunBtn setKeyEquivalentModifierMask:NSEventModifierFlagCommand];
     [self.reviewModeView addSubview:self.dryRunBtn];
 
-    self.applyBtn = [NSButton buttonWithTitle:@"Apply"
+    self.applyBtn = [NSButton buttonWithTitle:@"Normalize"
                                        target:self
                                        action:@selector(performApply:)];
     self.applyBtn.translatesAutoresizingMaskIntoConstraints = NO;
     self.applyBtn.toolTip = @"Apply volume normalization to all listed files";
-    self.applyBtn.accessibilityLabel = @"Apply";
+    self.applyBtn.accessibilityLabel = @"Normalize";
     self.applyBtn.accessibilityHelp = @"Apply volume normalization to all listed files";
     [self.applyBtn setKeyEquivalent:@"\r"];
     [self.applyBtn setEnabled:NO];
@@ -1134,6 +1132,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:py];
     task.arguments = fullArgs;
+    NSMutableDictionary *taskEnvironment = [NSMutableDictionary dictionaryWithDictionary:
+        [[NSProcessInfo processInfo] environment]];
+    taskEnvironment[@"PYTHONDONTWRITEBYTECODE"] = @"1";
+    task.environment = taskEnvironment;
     task.standardOutput = [NSPipe pipe];
     task.standardError = [NSPipe pipe];
 
@@ -1272,6 +1274,12 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                 self.applySummary = obj[@"summary"];
                 self.applyOutputPath = obj[@"output_path"];
                 self.applyReportPath = obj[@"report_path"];
+                for (NSDictionary *row in obj[@"files"] ?: @[]) {
+                    NSNumber *index = self.pathIndex[row[@"input_path"]];
+                    if (index && index.unsignedIntegerValue < self.fileList.count) {
+                        self.fileList[index.unsignedIntegerValue].outputPath = row[@"output_path"] ?: @"";
+                    }
+                }
             }
         } else if ([type isEqualToString:@"error"]) {
             // Error from CLI (e.g., apply failure) - log for debugging
@@ -1350,6 +1358,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     } else {
         NSString *st = row[@"status"] ?: @"";
         if (st.length) e.status = st;
+        e.outputPath = row[@"output_path"] ?: @"";
     }
 
     NSUInteger fi = [self.filteredFileList indexOfObject:self.fileList[i]];
@@ -1485,7 +1494,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                             options:0
                         errorHandler:nil];
         for (NSURL *u in en) {
-            if ([[u lastPathComponent] hasSuffix:@".lufspot_tmp"]) {
+            if ([[u lastPathComponent] hasSuffix:@".lufspot_tmp"] ||
+                [[u lastPathComponent] hasSuffix:@".lufspot_verify_tmp"]) {
                 [fm removeItemAtURL:u error:nil];
             }
         }
@@ -1570,7 +1580,18 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     if ([ident isEqualToString:@"lufs"]) return e.lufs;
     if ([ident isEqualToString:@"truePeak"]) return e.truePeak;
     if ([ident isEqualToString:@"gain"]) return e.gain;
-    if ([ident isEqualToString:@"status"]) return e.status;
+    if ([ident isEqualToString:@"status"]) {
+        NSDictionary *labels = @{
+            @"READY": @"Ready", @"CAP_READY": @"Ready (peak-capped)",
+            @"CAP_NORMAL": @"Already safe (peak-capped)", @"NORMAL": @"Already normal — no copy",
+            @"NORMALIZED": @"Normalized", @"CAP_NORMALIZED": @"Normalized (peak-capped)",
+            @"ALREADY_CAP_NORMAL": @"Already safe — no copy",
+            @"ALREADY_NORMAL": @"Already normal — no copy",
+            @"FAILED": @"Failed", @"SKIPPED_NOT_MP3": @"Skipped (not MP3)",
+            @"SKIPPED_NOT_FOUND": @"Skipped (missing)"
+        };
+        return labels[e.status] ?: e.status;
+    }
     return @"";
 }
 
@@ -1650,11 +1671,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSMenuItem *item = (NSMenuItem *)sender;
     FileEntry *entry = item.representedObject;
     if (entry && self.outputRoot && self.outputRoot.length) {
-        NSString *parentDir = [entry.path stringByDeletingLastPathComponent];
-        NSString *relPath = [entry.path substringFromIndex:parentDir.length + 1];
-        NSString *outputPath = [self.outputRoot stringByAppendingPathComponent:relPath];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:outputPath]) {
-            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:outputPath]]];
+        if (entry.outputPath.length && [[NSFileManager defaultManager] fileExistsAtPath:entry.outputPath]) {
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:entry.outputPath]]];
         } else {
             // Fallback: reveal output root
             [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.outputRoot]];
@@ -1843,6 +1861,13 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
 - (void)saveSettings:(id)sender {
     NSString *dirPath = self.settingsDirPathLabel.stringValue;
+    if (!dirPath.length) dirPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
+    BOOL isDirectory = NO;
+    if (dirPath.length &&
+        (![[NSFileManager defaultManager] fileExistsAtPath:dirPath isDirectory:&isDirectory] || !isDirectory)) {
+        [self alertWithTitle:@"Invalid output location" message:@"Choose an existing folder, or leave the field empty to use the Desktop."];
+        return;
+    }
     BOOL askBefore = [self.settingsAskCheckbox state] == NSControlStateValueOn;
     BOOL showNotifications = [self.settingsNotificationsCheckbox state] == NSControlStateValueOn;
     
@@ -1854,6 +1879,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.defaultOutputDirectory = dirPath;
     self.askBeforeApply = askBefore;
     self.showNotifications = showNotifications;
+    if (showNotifications) [self setupNotifications];
     
     [self.window endSheet:self.settingsWindow];
     self.settingsWindow = nil;
@@ -1906,6 +1932,12 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 - (void)handleDryRunResultFromDict:(NSDictionary *)dict {
     NSArray *files = dict[@"files"];
     self.outputRoot = dict[@"output_path"];
+    NSDictionary *newCache = dict[@"analysis_cache"];
+    if ([newCache[@"entries"] isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *entries = [NSMutableDictionary dictionaryWithDictionary:self.analysisCache[@"entries"] ?: @{}];
+        [entries addEntriesFromDictionary:newCache[@"entries"]];
+        self.analysisCache = @{@"version": newCache[@"version"] ?: @1, @"entries": entries};
+    }
 
     // Match results back to fileList by input_path
     NSMutableDictionary *lookup = [NSMutableDictionary dictionary];
@@ -1966,26 +1998,13 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
     NSMutableArray *args = [NSMutableArray array];
 
-    // Build analysis cache from dry-run results so the backend can skip
-    // re-analysing files that were already analysed.
-    NSMutableDictionary *cache = [NSMutableDictionary dictionary];
-    for (FileEntry *e in self.fileList) {
-        if (e.analyzed && e.lufs.length) {
-            cache[e.path] = @{
-                @"ok": @YES,
-                @"integrated_lufs": @(e.lufs.doubleValue),
-                @"true_peak_dbtp": @(e.truePeak.doubleValue),
-            };
-        }
-    }
-
-    if (cache.count) {
+    if ([self.analysisCache[@"entries"] count]) {
         NSString *tmpDir = NSTemporaryDirectory();
         NSString *cachePath = [tmpDir stringByAppendingPathComponent:
             [NSString stringWithFormat:@"lufspot_cache_%d.json",
                 (int)[[NSProcessInfo processInfo] processIdentifier]]];
         self.analysisCachePath = cachePath;
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:cache options:0 error:nil];
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:self.analysisCache options:0 error:nil];
         [jsonData writeToFile:cachePath atomically:YES];
         [args addObject:@"--cache-json"];
         [args addObject:cachePath];
@@ -2015,6 +2034,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         if ([panel runModal] == NSModalResponseOK) {
             outputDir = panel.URL.path;
         } else {
+            if (self.analysisCachePath) {
+                [[NSFileManager defaultManager] removeItemAtPath:self.analysisCachePath error:nil];
+                self.analysisCachePath = nil;
+            }
             return; // User cancelled
         }
     } else if (self.defaultOutputDirectory.length) {

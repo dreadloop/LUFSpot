@@ -1,211 +1,106 @@
 # LUFSpot
 
-A tiny macOS drag-and-drop utility that normalizes **existing MP3 files** so they
-behave like Spotify's *Normal* volume for **Local Files** that Spotify itself
-does not normalize.
+LUFSpot is a small native macOS utility for making MP3 Local Files feel closer
+to Spotify's Normal playback level. Drop MP3 files or folders, review the safe
+lossless gain changes, and create verified copies without re-encoding.
 
-> **Drag MP3 files or folders onto the app → get normalized MP3 copies → done.**
+LUFSpot targets approximately **-14 LUFS** and allows boosts only when the
+measured result remains at or below **-1 dBTP**. These are practical Spotify-like
+targets, not a guarantee of identical playback: Spotify does not publish a
+stable Local Files normalization contract.
 
-No Terminal, no settings, no target selection. The normalization policy is
-hard-coded.
+## Install
 
----
+LUFSpot v1 is a locally built utility. It is not notarized or distributed with
+a private Python runtime.
 
-## What it does (and does not do)
-
-* **Normalizes loudness to ≈ −14 LUFS** (Spotify *Normal* behaviour) using
-  modern **ITU-R BS.1770** analysis (ffmpeg `loudnorm`).
-* **Never re-encodes the MP3 audio.** Gain is applied with `mp3rgain`, which
-  modifies the MP3 frame / global-gain fields **losslessly** in ~1.5 dB steps.
-  There is no `MP3 → PCM → MP3` step anywhere.
-* **Avoids clipping.** When boosting, the gain is capped so the resulting
-  *true peak* stays at or below **−1 dBTP**.
-* **Preserves audio quality, metadata and artwork.** ID3 tags, ReplayGain
-  tags, embedded cover art, lyrics and custom frames are left intact; only the
-  lossless gain is changed (and the MP3Gain undo metadata is updated correctly).
-* **Never modifies your only copy.** It writes **normalized copies** into a
-  `Normalized Audio/` folder and leaves the originals untouched.
-
----
-
-## Setup (one time)
-
-Requirements: [Homebrew](https://brew.sh) plus `ffmpeg` and `mp3rgain`.
+Requirements: macOS 11 or later, Homebrew, and Xcode Command Line Tools. Setup
+installs ffmpeg, mp3rgain, and librsvg (used to build the application icon).
 
 ```sh
 ./setup.sh
 ```
 
-`setup.sh` checks for Homebrew, installs any missing dependencies, verifies the
-tools run, and builds `LUFSpot.app`. It does **not** run on every launch.
+The setup script installs ffmpeg/mp3rgain when missing, bundles the pinned
+Mutagen metadata verifier, builds the native app, and ad-hoc signs it. If
+Gatekeeper blocks the locally built app, right-click `LUFSpot.app` and choose
+Open.
 
-> **Unsigned app note:** `LUFSpot.app` is built locally and is not signed, so
-> macOS Gatekeeper may block the first launch. If you see *"LUFSpot.app cannot
-> be opened"*, right-click the app → **Open**, or clear the quarantine flag:
-> `xattr -dr com.apple.quarantine LUFSpot.app`
+## Use
 
----
+1. Open `LUFSpot.app`.
+2. Drop MP3 files or folders into the window, or choose **Add More...**.
+3. Choose **Analyze** to review measured loudness, true peak, and planned gain.
+4. Choose **Normalize** to create verified copies.
 
-## Normal usage
+By default, output is written to `~/Desktop/Normalized Audio/` so every run has
+one predictable destination. A custom parent folder or a per-run location
+prompt can be selected in Settings.
+Folder contents retain their relative layout, and collisions receive ` (2)`,
+` (3)`, and so on. Existing output folders are excluded when scanning inputs.
 
-**Open `LUFSpot.app` directly** and you get a standard drop-target window:
+Tracks already within 0.8 dB of the target, or unable to accept one safe MP3
+gain step, are not copied. The table labels these as **Already normal - no copy**
+or **Already safe - no copy**. Originals are never modified.
 
-* Drag MP3 files or folders straight onto the dashed **"Drop MP3 files or
-  folders here"** zone, **or**
-* click **Open Files…** / **Open Folder…** to pick them, **or**
-* drag files/folders onto the **app icon** in the Finder/ Dock.
+Notifications are off on fresh installs. Enabling them in Settings triggers the
+standard macOS permission request.
 
-When processing finishes, a result dialog shows the summary and offers buttons
-to reveal the **output folder** or open the **CSV report**.
+Cancelling interrupts outstanding work and removes temporary candidates.
+Outputs that had already completed verification remain valid; the table shows
+which files completed so the batch can be reviewed or run again.
 
-You can keep dropping more files into the window; close the window to quit.
-3. Normalized copies appear in a **`Normalized Audio/`** folder next to
-   whatever you dropped:
+## Audio policy and safety
 
-   * Drop a file `Song.mp3` → `Normalized Audio/Song.mp3`
-   * Drop a folder `Library/` → `Normalized Audio/Artist/Album/Track.mp3`
-     (the dropped folder's *contents* are mirrored; the folder name itself is
-     not repeated)
-   * Filename collisions get a ` (2)` suffix automatically.
+- Integrated loudness is measured with ffmpeg's BS.1770 `loudnorm` analysis.
+- True peak is independently estimated with 4x oversampling and `astats`.
+- MP3 gain is quantized in approximately 1.5 dB steps and applied by `mp3rgain`.
+- Audio is decoded only for measurement and verification; it is never encoded.
+- Attenuation uses the nearest step. Boosts use the nearest step that also keeps
+  true peak within the ceiling. No limiter, compressor, or transcoder is used.
+- Changed audio remains a temporary candidate until codec, sample rate, bitrate,
+  MP3 frame count, metadata/artwork, loudness shift, true peak, and full decoded
+  signal correspondence all pass. An inconclusive check is a failure.
+- Failed or cancelled candidates are deleted. Successfully verified candidates
+  are atomically published into the output tree.
 
-4. When finished, a macOS notification shows the result, e.g.:
+Every completed normalization writes a collision-resistant CSV report. Columns:
 
-   ```
-   53 files scanned — 41 ready — 10 normal — 0 peak-limited (partial) — 2 peak-limited (capped) — 2 skipped — 0 warnings — 0 failed
-   ```
+`input_path`, `output_path`, `original_lufs`, `original_tp`, `ideal_gain_db`,
+`peak_limited_max_gain_db`, `actual_mp3_gain_db`, `resulting_lufs`,
+`resulting_tp`, `status`, `reason`, `warnings`.
 
-5. A machine-readable **CSV report** is written alongside the output, e.g.
-   `Normalized Audio/LUFSpot_report_20260812_160327.csv`.
+Internal/report statuses are `READY`, `CAP_READY`, `CAP_NORMAL`, `NORMAL`,
+`NORMALIZED`, `CAP_NORMALIZED`, `ALREADY_CAP_NORMAL`, `ALREADY_NORMAL`,
+`FAILED`, `SKIPPED_NOT_MP3`, and `SKIPPED_NOT_FOUND`. The app translates these
+into concise user-facing labels.
 
-That's it — no Terminal required after setup.
-
----
-
-## Why −14 LUFS / −1 dBTP?
-
-* **−14 LUFS** approximates Spotify's current *Normal* playback target for Local
-  Files that Spotify does not itself normalize. (This replaces the old
-  ReplayGain 89 dB / MP3Gain 92 dB targets, which are **not** used here.)
-* **−1 dBTP** (true-peak dB below full scale) is a safety margin: it leaves
-  headroom so that inter-sample peaking cannot drive the signal into clipping
-  after the boost.
-
-### Why results are limited to 1.5 dB steps
-
-MP3 has no continuous gain control. The only lossless way to change volume is
-to adjust the codec's **frame / global-gain** values, which are quantized in
-approximately **1.5 dB** increments. A "perfect" −14.00 LUFS value would
-require re-encoding the audio, which would introduce another lossy generation
-— explicitly forbidden by this tool's priorities. So the nearest available
-step is chosen; a result such as −14.5 or −13.7 LUFS is the intended, safe
-outcome.
-
-**Gain-selection rules**
-
-* *Attenuation* (file too loud): choose the 1.5 dB step whose result is closest
-  to −14 LUFS.
-* *Boost* (file too quiet): peak safety wins. The boost is limited to the
-  largest 1.5 dB step that keeps the true peak ≤ −1 dBTP. If even +1.5 dB would
-  be unsafe, **no positive gain is applied** — a naturally quiet, peak-limited
-  song is allowed to stay quieter than −14 LUFS. No limiting/compression is
-  used.
-* *Already optimal*: if the file is already within ≈1 dB of −14 LUFS, **no
-  change is made** (this also makes re-processing an already-normalized file a
-  no-op — idempotent).
-
----
-
-## MP3s are not transcoded — how you can verify
-
-The utility demonstrates the no-re-encode guarantee in two independent ways:
-
-1. **Structural checks after every change:** the output keeps the same codec
-   (`mp3`), sample rate and bitrate, and a decode-and-correlate test confirms
-   the audio is the original signal multiplied by exactly the applied gain
-   (relative error well under 0.05 full-scale). A re-encode would fail this.
-2. **Independent measurement:** integrated loudness uses ffmpeg `loudnorm`
-   (BS.1770) while true peak is measured by a *different* ffmpeg path
-   (4× oversampling + `astats`). The result is re-measured after gain is
-   applied and compared to the expected shift.
-
-You can also sanity-check any output yourself:
+## Development
 
 ```sh
-# integrated loudness + true peak before/after
-ffmpeg -i Song.mp3     -af loudnorm=print_format=json -f null -
-ffmpeg -i Song_norm.mp3 -af loudnorm=print_format=json -f null -
-# codec must stay mp3; bitrate/sample_rate unchanged
-ffprobe -show_entries stream=codec_name,bit_rate,sample_rate Song.mp3
-ffprobe -show_entries stream=codec_name,bit_rate,sample_rate Song_norm.mp3
+python3 -m pip install -e '.[dev]'
+make check             # lint, types, fast tool-free tests
+make test-integration  # real ffmpeg/mp3rgain tests
+make test-all          # complete suite, including property/stress tests
+bash app/build_app.sh  # build and validate LUFSpot.app
 ```
 
----
+The core is in `backend/lufspot_core.py`, the CLI/JSON-lines bridge is in
+`backend/lufspot_cli.py`, and the native AppKit application is in `app/main.m`.
+See `AGENTS.md` for invariants and safe agentic-development guidance.
 
-## Report columns
+## Limitations
 
-`input_path`, `output_path`, `original_lufs`, `original_tp` (true peak),
-`ideal_gain_db`, `peak_limited_max_gain_db`, `actual_mp3_gain_db`,
-`resulting_lufs`, `resulting_tp`, `status`, `warnings`.
+- MP3 only. Other formats are reported as skipped.
+- Lossless MP3 global gain is coarse, so exact -14.00 LUFS results are neither
+  possible nor desirable if they require re-encoding.
+- LUFSpot normalizes each track independently; it does not preserve album-wide
+  loudness relationships.
+- Already-clipped source audio is not repaired.
+- v1 is intended for local building, not public binary redistribution. A public
+  release would additionally require Developer ID signing, notarization, and a
+  supported runtime/installer lifecycle.
 
-**Status values**
-
-| Status | Meaning |
-| --- | --- |
-| `READY` | Dry-run: safe gain application will happen if applied. |
-| `NORMAL` | Track doesn't need changes, or normalization completed. |
-| `LIMITED_INC` | Peak limited but can still be safely partially boosted. |
-| `LIMITED_DONE` | Peak limited, cannot be further modified without clipping. |
-| `FAILED` | Track couldn't be decoded, measured, or verification failed. |
-| `SKIPPED` | Not an MP3 (e.g. a `.txt` inside a dropped folder) or input file not found. |
-
----
-
-## How to interpret warnings
-
-Warnings appear in the CSV `warnings` column and in the notification when
-something is off but processing continued. Common cases:
-
-* **Peak-limited boosts** — a quiet track could not be raised to −14 LUFS
-  without risking clipping, so it was left quieter than −14 LUFS on purpose.
-  This is correct behaviour, not an error.
-* **Suspicious input** — if analysis hints the *source* may already be clipped
-  or abnormal, it is flagged. This tool is a *normalizer*, not a forensic
-  clipping-repair tool; it only guarantees the gain **it** applies is safe.
-* **Desired gain exceeded the safety cap** — an extremely quiet file whose
-  needed boost is implausibly large; the applied gain was clamped.
-
----
-
-## Architecture
-
-* `backend/lufspot_core.py` — all normalization logic (analysis, gain
-  selection, lossless application, verification, reporting). Pure Python, no UI,
-  fully unit-testable.
-* `backend/lufspot_cli.py` — the entry point the droplet calls: finds tools,
-  processes dropped paths, writes the CSV, shows the macOS notification.
-* `LUFSpot.app` — a tiny **native AppKit application** (`app/main.m`, compiled
-  at build time). It shows a drop-target window when opened directly, accepts
-  drops on the app icon or inside the window, and runs the bundled Python
-  backend. No Electron, no web UI, no large framework. The normalization logic
-  is identical whether run from the app or from Terminal.
-* `tests/test_lufspot.py` — automated tests (gain-selection logic + end-to-end
-  pipeline, metadata, failure and idempotency cases).
-
-### Tests
-
-```sh
-python3 tests/test_lufspot.py
-```
-
-(Requires `ffmpeg`, `ffprobe`, `mp3rgain` on `PATH`. Skipped automatically if
-missing.)
-
----
-
-## Safety notes
-
-* Originals are never modified. Failed items leave the source untouched and an
-  incomplete temp file is cleaned up.
-* One malformed MP3 does not abort the rest of a folder.
-* Paths with spaces, quotes, Unicode, emoji and very long names are handled
-  safely (arguments are passed as real strings, never via shell interpolation).
+LUFSpot stores settings in macOS user defaults and writes only the outputs and
+reports the user requests. It has no analytics or network service; setup/build
+may access package repositories to install declared dependencies.

@@ -13,6 +13,7 @@ APP="$ROOT/LUFSpot.app"
 CONTENTS="$APP/Contents"
 MACOS="$CONTENTS/MacOS"
 RES="$CONTENTS/Resources/lufspot"
+VENDOR="$RES/vendor"
 
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RES"
@@ -20,6 +21,24 @@ mkdir -p "$MACOS" "$RES"
 # Copy backend into the bundle (single source of truth lives in backend/).
 cp "$ROOT/backend/lufspot_core.py" "$RES/lufspot_core.py"
 cp "$ROOT/backend/lufspot_cli.py"  "$RES/lufspot_cli.py"
+
+# Bundle the small Python runtime dependency so metadata verification never
+# silently degrades based on whichever Python happens to launch the app.
+python3 -m pip install --disable-pip-version-check --no-compile \
+  --requirement "$ROOT/requirements-runtime.txt" --target "$VENDOR"
+
+# Build a complete .icns from the vector source.
+ICONSET="$CONTENTS/Resources/appicon.iconset"
+mkdir -p "$ICONSET"
+for size in 16 32 128 256 512; do
+  rsvg-convert -w "$size" -h "$size" -o "$ICONSET/icon_${size}x${size}.png" \
+    "$SCRIPT_DIR/appicon.svg"
+  double=$((size * 2))
+  rsvg-convert -w "$double" -h "$double" -o "$ICONSET/icon_${size}x${size}@2x.png" \
+    "$SCRIPT_DIR/appicon.svg"
+done
+iconutil -c icns "$ICONSET" -o "$CONTENTS/Resources/appicon.icns"
+rm -rf "$ICONSET"
 
 # Compile the native drop-target executable.
 echo "==> Compiling native app executable"
@@ -63,10 +82,6 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
             <key>LSItemContentTypes</key>
             <array>
                 <string>public.mp3</string>
-                <string>public.audio</string>
-                <string>public.item</string>
-                <string>public.content</string>
-                <string>public.data</string>
             </array>
         </dict>
         <dict>
@@ -87,9 +102,18 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/pyproject.toml" | head -1)"
+test -n "$VERSION"
+plutil -replace CFBundleVersion -string "$VERSION" "$CONTENTS/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$CONTENTS/Info.plist"
+test -f "$CONTENTS/Resources/appicon.icns"
+test -d "$VENDOR/mutagen"
+
 # Ad-hoc sign so local launches are not quarantined (no Apple ID required).
 if command -v codesign >/dev/null 2>&1; then
   echo "==> Ad-hoc signing"
+  find "$APP" -type d -name __pycache__ -prune -exec rm -rf {} +
+  find "$APP" -type f -name '*.pyc' -delete
   codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || \
     echo "    (codesign unavailable/written; run 'xattr -dr com.apple.quarantine LUFSpot.app' if Gatekeeper blocks)"
 fi

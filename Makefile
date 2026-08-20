@@ -48,27 +48,29 @@ help:
 # ---------------------------------------------------------------------------
 
 # Fast tests: unit tests only, no external tools needed
+PYTHON ?= python3
+
 test-fast:
-	python -m pytest tests/ -m "unit" -x -q --tb=short
+	$(PYTHON) -m pytest tests/ -m "unit and not slow" -x -q --tb=short
 
 # Integration tests: require ffmpeg/mp3rgain
 test-integration:
-	python -m pytest tests/ -m "integration" -x -q --tb=short
+	$(PYTHON) -m pytest tests/ -m "integration" -x -q --tb=short
 
 # Property-based tests (slow)
 test-properties:
-	python -m pytest tests/test_properties.py -x -v --tb=short
+	$(PYTHON) -m pytest tests/test_properties.py -x -v --tb=short
 
 # All tests including slow
 test-all:
-	python -m pytest tests/ -x --tb=short
+	$(PYTHON) -m pytest tests/ -x --tb=short
 
 # Default test: unit + integration (skip slow)
 test: test-fast test-integration
 
 # Coverage report
 cov:
-	python -m pytest tests/ -m "not slow" --cov=backend --cov-report=term-missing --cov-report=html
+	$(PYTHON) -m pytest tests/ -m "not slow" --cov=backend --cov-report=term-missing --cov-report=html
 
 # ---------------------------------------------------------------------------
 # Code Quality
@@ -76,20 +78,20 @@ cov:
 
 # Lint with ruff
 lint:
-	python -m ruff check backend/ tests/
+	$(PYTHON) -m ruff check backend/ tests/
 
 # Format with ruff
 fmt:
-	python -m ruff format backend/ tests/
+	$(PYTHON) -m ruff format backend/ tests/
 
 # Type check with mypy
 typecheck:
-	python -m mypy backend/
+	$(PYTHON) -m mypy backend/
 
 # Mutation testing (slow - runs tests many times)
 mutate:
-	python -m mutmut run --paths-to-mutate=backend/lufspot_core.py --tests-dir=tests/ --runner="python -m pytest tests/ -x --tb=short -q"
-	python -m mutmut results
+	$(PYTHON) -m mutmut run --paths-to-mutate=backend/lufspot_core.py --tests-dir=tests/ --runner="python3 -m pytest tests/ -x --tb=short -q"
+	$(PYTHON) -m mutmut results
 
 # Combined check
 check: lint typecheck test-fast
