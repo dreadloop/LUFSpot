@@ -14,7 +14,6 @@ from __future__ import annotations
 import datetime
 import json
 import os
-import signal
 import subprocess
 import sys
 
@@ -39,15 +38,53 @@ Options:
 
 
 def _decode_drop_args(args):
-    """macOS may hand us file:// URLs or plain POSIX paths; accept both."""
+    """macOS may hand us file:// URLs or plain POSIX paths; accept both.
+
+    Handles file://host/path (RFC 8089) by converting to local path.
+    For non-localhost hosts, logs a warning since remote file:// URLs
+    are rarely accessible locally.
+    """
+    from urllib.parse import unquote, urlparse
     out = []
     for a in args:
         if a.startswith("file://"):
-            from urllib.parse import unquote, urlparse
-            out.append(unquote(urlparse(a).path))
+            parsed = urlparse(a)
+            path = unquote(parsed.path)
+            netloc = parsed.netloc
+            if netloc and netloc not in ("", "localhost", "127.0.0.1", "[::1]"):
+                # file://host/path - remote host, unlikely to be accessible locally
+                # Log warning but use path anyway (may work via network mount)
+                print(json.dumps({
+                    "type": "warning",
+                    "message": f"file:// URL references remote host '{netloc}'; path may not be accessible locally"
+                }, ensure_ascii=False), file=sys.stderr)
+            out.append(path)
         else:
             out.append(a)
     return out
+
+
+def _validate_analysis_cache(cache: dict) -> bool:
+    """Validate that cache has the expected structure for analysis results.
+
+    Expected keys per file: 'ok' (bool), 'integrated_lufs' (float),
+    'true_peak_dbtp' (float), 'probe_info' (dict).
+    """
+    if not isinstance(cache, dict):
+        return False
+    for _, entry in cache.items():
+        if not isinstance(entry, dict):
+            return False
+        if not isinstance(entry.get("ok"), bool):
+            return False
+        if entry["ok"]:
+            if not isinstance(entry.get("integrated_lufs"), (int, float)):
+                return False
+            if not isinstance(entry.get("true_peak_dbtp"), (int, float)):
+                return False
+            if not isinstance(entry.get("probe_info"), dict):
+                return False
+    return True
 
 
 def _notify(title, message, alert_if_problem=False):
@@ -84,13 +121,6 @@ def _notify(title, message, alert_if_problem=False):
 
 
 def main(argv):
-    # Remove any in-flight .lufspot_tmp files when the parent (.app launcher
-    # or Terminal) sends SIGTERM/SIGINT -- e.g. Cancel button, window close,
-    # app quit. Python's default SIGTERM disposition exits without unwinding,
-    # so apply_lossless_gain's own `except BaseException` cleanup cannot run.
-    signal.signal(signal.SIGTERM, C.cleanup_inflight_tmps)
-    signal.signal(signal.SIGINT, C.cleanup_inflight_tmps)
-
     args = _decode_drop_args(argv[1:])
     # Separate known CLI flags from positional file/folder paths in a single
     # pass.  This avoids the earlier pattern of `in`-checks + list rebuilds,
@@ -149,7 +179,14 @@ def main(argv):
     if cache_json and not dry_run:
         try:
             with open(cache_json, encoding="utf-8") as f:
-                analysis_cache = json.load(f)
+                loaded_cache = json.load(f)
+            if _validate_analysis_cache(loaded_cache):
+                analysis_cache = loaded_cache
+            else:
+                print(json.dumps({
+                    "type": "warning",
+                    "message": "analysis cache has invalid structure; ignoring"
+                }, ensure_ascii=False), file=sys.stderr)
         except Exception:  # noqa: BLE001
             analysis_cache = None
 

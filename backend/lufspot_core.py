@@ -268,11 +268,13 @@ def measure_true_peak(path, tools, mult=4, sr=None):
     ]
     proc = _run(tools, cmd)
     text = proc.stderr.decode("utf-8", "replace")
+
     peaks = re.findall(r"Peak level dB:\s*([-\d.eE+inf]+)", text)
     if not peaks:
         raise ToolError("astats returned no peak level")
-    # astats=metadata=1 emits per-frame stats; the true peak is the
-    # maximum across all frames/stages, not the last one.
+
+    # astats=metadata=1 emits per-frame stats; the true peak is the maximum
+    # across all frames/stages, not the last one.
     value = max(float(p) for p in peaks)
     if math.isinf(value) or math.isnan(value):
         # Silent or degenerate file: no measurable peak. Return -inf so
@@ -466,6 +468,12 @@ def cleanup_inflight_tmps(signum=None, frame=None):
     if signum is not None:
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
+
+
+if hasattr(signal, "SIGTERM"):
+    signal.signal(signal.SIGTERM, cleanup_inflight_tmps)
+if hasattr(signal, "SIGINT"):
+    signal.signal(signal.SIGINT, cleanup_inflight_tmps)
 
 
 def apply_lossless_gain(src, dst, steps, tools):
