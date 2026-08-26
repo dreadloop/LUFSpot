@@ -22,6 +22,10 @@ mkdir -p "$MACOS" "$RES"
 cp "$ROOT/backend/lufspot_core.py" "$RES/lufspot_core.py"
 cp "$ROOT/backend/lufspot_cli.py"  "$RES/lufspot_cli.py"
 
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/pyproject.toml" | head -1)"
+test -n "$VERSION"
+printf 'VERSION = "%s"\n' "$VERSION" > "$RES/_lufspot_version.py"
+
 # Bundle the small Python runtime dependency so metadata verification never
 # silently degrades based on whichever Python happens to launch the app.
 python3 -m pip install --disable-pip-version-check --no-compile \
@@ -43,7 +47,7 @@ rm -rf "$ICONSET"
 # Compile the native drop-target executable.
 echo "==> Compiling native app executable"
 clang -framework AppKit -framework Foundation -framework UniformTypeIdentifiers -framework UserNotifications -framework QuartzCore \
-      -fobjc-arc -O2 -o "$MACOS/LUFSpot" "$SCRIPT_DIR/main.m"
+      -fobjc-arc -Wall -Wextra -O2 -o "$MACOS/LUFSpot" "$SCRIPT_DIR/main.m"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -102,8 +106,6 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/pyproject.toml" | head -1)"
-test -n "$VERSION"
 plutil -replace CFBundleVersion -string "$VERSION" "$CONTENTS/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$CONTENTS/Info.plist"
 test -f "$CONTENTS/Resources/appicon.icns"

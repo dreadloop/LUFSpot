@@ -6,12 +6,13 @@
 //    * accepts file/folder drops both on the app icon (NSApplication openFiles:)
 //      and inside the window (ReviewModeView),
 //    * offers "Open Files\u2026" / "Open Folder\u2026" / "Add More\u2026" actions,
-//    * lets the user dry-run to preview changes, then apply them.
+//    * lets the user analyze to preview changes, then normalize them.
 //
 //  No Electron, no web view, no extra framework beyond AppKit.
 //
 #import <Cocoa/Cocoa.h>
 #import <signal.h>
+#import <unistd.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
 #import <QuartzCore/QuartzCore.h>
@@ -191,6 +192,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, copy) NSString *gain;
 @property (nonatomic, copy) NSString *status;
 @property (nonatomic, copy) NSString *outputPath;
+@property (nonatomic, copy) NSString *reason;
+@property (nonatomic, copy) NSString *warnings;
+@property (nonatomic, copy) NSString *resultingLufs;
+@property (nonatomic, copy) NSString *resultingTruePeak;
 @property (nonatomic, assign) BOOL analyzed;
 @end
 
@@ -204,17 +209,54 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     e.gain = @"";
     e.status = @"";
     e.outputPath = @"";
+    e.reason = @"";
+    e.warnings = @"";
+    e.resultingLufs = @"";
+    e.resultingTruePeak = @"";
     e.analyzed = NO;
     return e;
 }
 @end
 
 
+static NSString *LUFSpotStatusLabel(NSString *status) {
+    static NSDictionary<NSString *, NSString *> *labels;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        labels = @{
+            @"READY": @"Ready", @"CAP_READY": @"Ready (peak-capped)",
+            @"CAP_NORMAL": @"Already safe (peak-capped)", @"NORMAL": @"Already normal — no copy",
+            @"NORMALIZED": @"Normalized", @"CAP_NORMALIZED": @"Normalized (peak-capped)",
+            @"ALREADY_CAP_NORMAL": @"Already safe — no copy",
+            @"ALREADY_NORMAL": @"Already normal — no copy",
+            @"FAILED": @"Failed", @"SKIPPED_NOT_MP3": @"Skipped (not MP3)",
+            @"SKIPPED_NOT_FOUND": @"Skipped (missing)"
+        };
+    });
+    return labels[status] ?: status ?: @"Unknown";
+}
+
+static NSArray<NSString *> *LUFSpotStatusOrder(void) {
+    return @[@"READY", @"CAP_READY", @"CAP_NORMAL", @"NORMAL", @"NORMALIZED",
+             @"CAP_NORMALIZED", @"ALREADY_CAP_NORMAL", @"ALREADY_NORMAL",
+             @"SKIPPED_NOT_MP3", @"SKIPPED_NOT_FOUND", @"FAILED"];
+}
+
+static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEntry *> *entries) {
+    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+    for (FileEntry *entry in entries) {
+        NSString *status = entry.status.length ? entry.status : @"FAILED";
+        counts[status] = @([counts[status] unsignedIntegerValue] + 1);
+    }
+    return counts;
+}
+
+
 // ---------------------------------------------------------------------------
 #pragma mark - AppDelegate
 // ---------------------------------------------------------------------------
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, UNUserNotificationCenterDelegate>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, UNUserNotificationCenterDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSMutableArray *pendingFiles;
 
@@ -266,6 +308,11 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     @property (nonatomic, copy) NSString *analysisCachePath;
     @property (nonatomic, strong) NSDictionary *analysisCache;
     @property (nonatomic, assign) double displayedProgress; // For smooth progress bar animation
+    @property (nonatomic, assign) BOOL stdoutEOF;
+    @property (nonatomic, assign) BOOL stderrEOF;
+    @property (nonatomic, assign) BOOL processTerminated;
+    @property (nonatomic, strong) NSTask *terminatedTask;
+    @property (nonatomic, assign) BOOL terminationPending;
     @end
 
 @implementation AppDelegate
@@ -320,8 +367,20 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             if (checkTask.terminationStatus != 0) {
                 NSData *errData = [[checkTask.standardError fileHandleForReading] readDataToEndOfFile];
                 NSString *errStr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
+                NSString *specificError = nil;
+                for (NSString *line in [errStr componentsSeparatedByCharactersInSet:
+                                        [NSCharacterSet newlineCharacterSet]]) {
+                    NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
+                    if (!lineData.length) continue;
+                    NSDictionary *event = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
+                    if ([event[@"type"] isEqualToString:@"error"] && [event[@"error"] isKindOfClass:[NSString class]]) {
+                        specificError = event[@"error"];
+                        break;
+                    }
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf showSetupAlertWithError:errStr ?: @"Required tools (ffmpeg, mp3rgain) not found."];
+                    [weakSelf showSetupAlertWithError:specificError.length ? specificError :
+                        @"Required tools (ffmpeg, mp3rgain) not found."];
                 });
             }
         } else {
@@ -343,11 +402,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (void)sweepOrphanedTempFiles {
-    // Sweep default output locations for .lufspot_tmp orphans
-    NSArray *rootsToCheck = @[
-        [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop/Normalized Audio"],
-        NSTemporaryDirectory()
-    ];
+    // Sweep only known output roots, away from the launch-critical main thread.
+    NSArray *rootsToCheck = @[[NSHomeDirectory() stringByAppendingPathComponent:@"Desktop/Normalized Audio"]];
     
     // Also check the configured default output directory
     if (self.defaultOutputDirectory.length) {
@@ -355,20 +411,22 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         rootsToCheck = [rootsToCheck arrayByAddingObject:customRoot];
     }
     
-    NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *root in rootsToCheck) {
-        NSURL *rootURL = [NSURL fileURLWithPath:root];
-        NSDirectoryEnumerator<NSURL *> *en = [fm enumeratorAtURL:rootURL
-                                              includingPropertiesForKeys:nil
-                                                              options:0
-                                                          errorHandler:nil];
-        for (NSURL *u in en) {
-            if ([[u lastPathComponent] hasSuffix:@".lufspot_tmp"] ||
-                [[u lastPathComponent] hasSuffix:@".lufspot_verify_tmp"]) {
-                [fm removeItemAtURL:u error:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSFileManager *fm = [[NSFileManager alloc] init];
+        for (NSString *root in rootsToCheck) {
+            NSURL *rootURL = [NSURL fileURLWithPath:root];
+            NSDirectoryEnumerator<NSURL *> *en = [fm enumeratorAtURL:rootURL
+                                                  includingPropertiesForKeys:nil
+                                                                  options:0
+                                                             errorHandler:nil];
+            for (NSURL *u in en) {
+                if ([[u lastPathComponent] hasSuffix:@".lufspot_tmp"] ||
+                    [[u lastPathComponent] hasSuffix:@".lufspot_verify_tmp"]) {
+                    [fm removeItemAtURL:u error:nil];
+                }
             }
         }
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +474,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     center.delegate = self;
     [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
                           completionHandler:^(BOOL granted, NSError * _Nullable error) {
+        (void)error;
         if (!granted) {
             NSLog(@"LUFSpot: Notification permission denied");
         }
@@ -427,7 +486,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     UNNotificationAction *showAppAction = [UNNotificationAction actionWithIdentifier:@"SHOW_APP"
         title:@"Show App" options:UNNotificationActionOptionForeground];
     UNNotificationAction *applyAction = [UNNotificationAction actionWithIdentifier:@"DO_APPLY"
-        title:@"Apply" options:UNNotificationActionOptionForeground];
+        title:@"Normalize" options:UNNotificationActionOptionForeground];
     UNNotificationCategory *applyCategory = [UNNotificationCategory categoryWithIdentifier:@"APPLY_COMPLETE"
         actions:@[showAppAction, openFolderAction, openReportAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
     UNNotificationCategory *dryRunCategory = [UNNotificationCategory categoryWithIdentifier:@"DRY_RUN_COMPLETE"
@@ -513,7 +572,35 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
+    (void)app;
     return YES;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    if (!self.activeTask.isRunning) return NSTerminateNow;
+    if (self.terminationPending) return NSTerminateLater;
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"A normalization run is in progress";
+    alert.informativeText = @"Cancel the run and quit, or keep LUFSpot open until it finishes.";
+    [alert addButtonWithTitle:@"Cancel Run and Quit"];
+    [alert addButtonWithTitle:@"Keep Working"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) {
+        [self.window makeKeyAndOrderFront:nil];
+        return NSTerminateCancel;
+    }
+
+    self.terminationPending = YES;
+    NSTask *taskBeingCancelled = self.activeTask;
+    [taskBeingCancelled terminate];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self.terminationPending && self.activeTask == taskBeingCancelled && taskBeingCancelled.isRunning) {
+            kill(taskBeingCancelled.processIdentifier, SIGKILL);
+        }
+    });
+    return NSTerminateLater;
 }
 
 // ---------------------------------------------------------------------------
@@ -693,14 +780,14 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                        target:self
                                        action:@selector(performApply:)];
     self.applyBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.applyBtn.toolTip = @"Apply volume normalization to all listed files";
+    self.applyBtn.toolTip = @"Normalize all listed files";
     self.applyBtn.accessibilityLabel = @"Normalize";
-    self.applyBtn.accessibilityHelp = @"Apply volume normalization to all listed files";
+    self.applyBtn.accessibilityHelp = @"Normalize all listed files";
     [self.applyBtn setKeyEquivalent:@"\r"];
     [self.applyBtn setEnabled:NO];
     [self.reviewModeView addSubview:self.applyBtn];
 
-    // Cancel button (visible only while a dry-run / apply is running, in the
+    // Cancel button (visible only while Analyze / Normalize is running, in the
     // same spot as Apply so the interface doesn't jump around).
     self.cancelBtn = [NSButton buttonWithTitle:@"Cancel"
                                          target:self
@@ -876,7 +963,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                      attribute:NSLayoutAttributeCenterY
                                     multiplier:1.0 constant:0]];
 
-    // Explicit focus chain: table -> Remove -> Add More -> Dry Run -> Apply -> Settings -> Filter
+    // Explicit focus chain: table -> Remove -> Add More -> Analyze -> Normalize -> Settings -> Filter
     self.tableView.nextKeyView = self.removeBtn;
     self.removeBtn.nextKeyView = self.addMoreBtn;
     self.addMoreBtn.nextKeyView = self.dryRunBtn;
@@ -1021,6 +1108,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     // Map filtered indices back to fileList indices
     NSMutableIndexSet *fileListIndices = [NSMutableIndexSet indexSet];
     [selected enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+        (void)stop;
         if (idx < self.filteredFileList.count) {
             FileEntry *entry = self.filteredFileList[idx];
                 NSUInteger fileListIdx = [self.fileList indexOfObject:entry];
@@ -1031,6 +1119,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     }];
 
     [fileListIndices enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+        (void)stop;
         [self.pathSet removeObject:self.fileList[idx].path];
     }];
     [self.fileList removeObjectsAtIndexes:fileListIndices];
@@ -1058,29 +1147,25 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     NSUInteger total = self.fileList.count;
     if (self.applyDone) {
         self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"Apply complete \u2014 %@", self.lastApplySummary ?: @"done"];
+            @"Normalize complete \u2014 %@", self.lastApplySummary ?: @"done"];
     } else if (self.dryRunDone) {
-        // Compute from actual data
-        NSUInteger ready = 0, normal = 0, limInc = 0, limDone = 0, skipped = 0, failed = 0;
-        for (FileEntry *e in self.fileList) {
-            if ([e.status isEqualToString:@"READY"]) ready++;
-            else if ([e.status isEqualToString:@"NORMAL"]) normal++;
-            else if ([e.status isEqualToString:@"LIMITED_INC"]) limInc++;
-            else if ([e.status isEqualToString:@"LIMITED_DONE"]) limDone++;
-            else if ([e.status isEqualToString:@"SKIPPED"]) skipped++;
-            else failed++;
-        }
+        NSDictionary<NSString *, NSNumber *> *counts = LUFSpotStatusCounts(self.fileList);
+        NSUInteger ready = [counts[@"READY"] unsignedIntegerValue] + [counts[@"CAP_READY"] unsignedIntegerValue];
+        NSUInteger normal = [counts[@"NORMAL"] unsignedIntegerValue];
+        NSUInteger capped = [counts[@"CAP_NORMAL"] unsignedIntegerValue];
+        NSUInteger skipped = [counts[@"SKIPPED_NOT_MP3"] unsignedIntegerValue] +
+                             [counts[@"SKIPPED_NOT_FOUND"] unsignedIntegerValue];
+        NSUInteger failed = [counts[@"FAILED"] unsignedIntegerValue];
         self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"%lu files: %lu ready, %lu normal, %lu limited (partial), %lu limited (capped), %lu skipped, %lu failed",
+            @"%lu files: %lu ready, %lu normal, %lu capped, %lu skipped, %lu failed",
             (unsigned long)total, (unsigned long)ready, (unsigned long)normal,
-            (unsigned long)limInc, (unsigned long)limDone,
-            (unsigned long)skipped, (unsigned long)failed];
+            (unsigned long)capped, (unsigned long)skipped, (unsigned long)failed];
     } else if (total == 0) {
         self.statusLabel.stringValue =
             @"Drop MP3 files or folders above, or click Add More\u2026";
     } else {
         self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"%lu file(s) ready \u2014 click Dry Run to preview changes",
+            @"%lu file(s) ready \u2014 click Analyze to preview changes",
             (unsigned long)total];
     }
 }
@@ -1118,6 +1203,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 // ---------------------------------------------------------------------------
 
 - (void)launchStreamingTask:(NSArray *)args isDryRun:(BOOL)isDryRun {
+    if (self.activeTask != nil) return;
     NSString *py = [self findPython];
     NSString *backend = [self backendScript];
 
@@ -1128,6 +1214,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self.taskOutputBuffer = [NSMutableData data];
     self.taskErrorBuffer = [NSMutableData data];
     self.activeTaskIsDryRun = isDryRun;
+    self.stdoutEOF = NO;
+    self.stderrEOF = NO;
+    self.processTerminated = NO;
+    self.terminatedTask = nil;
 
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:py];
@@ -1154,10 +1244,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
     __weak typeof(self) weakSelf = self;
     task.terminationHandler = ^(NSTask *t) {
-        [stdoutHandle readInBackgroundAndNotify];
-        [stderrHandle readInBackgroundAndNotify];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf taskDidTerminate:t];
+            weakSelf.processTerminated = YES;
+            weakSelf.terminatedTask = t;
+            [weakSelf finalizeTaskIfReady];
         });
     };
 
@@ -1184,23 +1274,42 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (void)taskReadAvailableData:(NSNotification *)notification {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self taskReadAvailableData:notification]; });
+        return;
+    }
     NSData *data = notification.userInfo[NSFileHandleNotificationDataItem];
-    if (data.length == 0) return; // EOF, handled by terminationHandler
+    if (data.length == 0) {
+        self.stdoutEOF = YES;
+        [self finalizeTaskIfReady];
+        return;
+    }
     [self.taskOutputBuffer appendData:data];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self processBufferedOutput];
-    });
+    [self processBufferedOutput];
     [notification.object readInBackgroundAndNotify];
 }
 
 - (void)taskReadErrorData:(NSNotification *)notification {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self taskReadErrorData:notification]; });
+        return;
+    }
     NSData *data = notification.userInfo[NSFileHandleNotificationDataItem];
-    if (data.length == 0) return; // EOF, handled by terminationHandler
+    if (data.length == 0) {
+        self.stderrEOF = YES;
+        [self finalizeTaskIfReady];
+        return;
+    }
     [self.taskErrorBuffer appendData:data];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self processBufferedErrorOutput];
-    });
+    [self processBufferedErrorOutput];
     [notification.object readInBackgroundAndNotify];
+}
+
+- (void)finalizeTaskIfReady {
+    if (!self.processTerminated || !self.stdoutEOF || !self.stderrEOF || !self.terminatedTask) return;
+    NSTask *task = self.terminatedTask;
+    self.terminatedTask = nil;
+    [self taskDidTerminate:task];
 }
 
 - (void)processBufferedErrorOutput {
@@ -1234,7 +1343,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         } else if ([type isEqualToString:@"file_done"]) {
             [self handleFileDone:obj];
         } else if ([type isEqualToString:@"error"]) {
-            // Error from CLI (e.g., dry-run failure) - log for debugging
+            // Error from CLI (e.g., Analyze failure) - log for debugging
             NSLog(@"LUFSpot CLI error: %@", obj[@"error"]);
         }
     }
@@ -1277,7 +1386,14 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                 for (NSDictionary *row in obj[@"files"] ?: @[]) {
                     NSNumber *index = self.pathIndex[row[@"input_path"]];
                     if (index && index.unsignedIntegerValue < self.fileList.count) {
-                        self.fileList[index.unsignedIntegerValue].outputPath = row[@"output_path"] ?: @"";
+                        FileEntry *entry = self.fileList[index.unsignedIntegerValue];
+                        entry.outputPath = row[@"output_path"] ?: @"";
+                        entry.reason = row[@"reason"] ?: @"";
+                        entry.warnings = row[@"warnings"] ?: @"";
+                        entry.resultingLufs = row[@"resulting_lufs"] ?: @"";
+                        entry.resultingTruePeak = row[@"resulting_tp"] ?: @"";
+                        if (entry.resultingLufs.length) entry.lufs = entry.resultingLufs;
+                        if (entry.resultingTruePeak.length) entry.truePeak = entry.resultingTruePeak;
                     }
                 }
             }
@@ -1296,7 +1412,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
     if (!current || !total) return;
 
-    // During a partial dry-run (only unanalyzed files are sent to the CLI),
+    // During a partial Analyze (only unanalyzed files are sent to the CLI),
     // shift the CLI's current/total by the number already analyzed so the
     // label reflects the full list rather than just the subset.
     NSInteger offset = self.activeTaskIsDryRun ? self.dryRunAnalyzedOffset : 0;
@@ -1354,11 +1470,21 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
         e.truePeak = row[@"original_tp"] ?: @"";
         e.gain = row[@"actual_mp3_gain_db"] ?: @"";
         e.status = row[@"status"] ?: @"";
+        e.reason = row[@"reason"] ?: @"";
+        e.warnings = row[@"warnings"] ?: @"";
+        e.resultingLufs = @"";
+        e.resultingTruePeak = @"";
         e.analyzed = YES;
     } else {
         NSString *st = row[@"status"] ?: @"";
         if (st.length) e.status = st;
         e.outputPath = row[@"output_path"] ?: @"";
+        e.reason = row[@"reason"] ?: @"";
+        e.warnings = row[@"warnings"] ?: @"";
+        e.resultingLufs = row[@"resulting_lufs"] ?: @"";
+        e.resultingTruePeak = row[@"resulting_tp"] ?: @"";
+        if (e.resultingLufs.length) e.lufs = e.resultingLufs;
+        if (e.resultingTruePeak.length) e.truePeak = e.resultingTruePeak;
     }
 
     NSUInteger fi = [self.filteredFileList indexOfObject:self.fileList[i]];
@@ -1384,7 +1510,6 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 - (void)taskDidTerminate:(NSTask *)t {
-    __weak typeof(self) weakSelf = self;
     NSFileHandle *stdoutHandle = [t.standardOutput fileHandleForReading];
     NSFileHandle *stderrHandle = [t.standardError fileHandleForReading];
     [[NSNotificationCenter defaultCenter] removeObserver:self
@@ -1395,24 +1520,9 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                               object:stderrHandle];
     self.activeTask = nil;
 
-    // Final synchronous read of any remaining stdout/stderr data.
-    // The async readInBackgroundAndNotify in the terminationHandler may not deliver
-    // its notification when called from a thread without a run loop.
-    if (self.taskOutputBuffer) {
-        NSData *remaining = [stdoutHandle readDataToEndOfFile];
-        if (remaining.length > 0) {
-            [self.taskOutputBuffer appendData:remaining];
-        }
-    }
-    if (self.taskErrorBuffer) {
-        NSData *remaining = [stderrHandle readDataToEndOfFile];
-        if (remaining.length > 0) {
-            [self.taskErrorBuffer appendData:remaining];
-        }
-    }
-
     [self processBufferedOutput];
     [self processBufferedErrorOutput];
+    BOOL quitting = self.terminationPending;
 
     if (!self.activeTaskIsDryRun) {
         // Build the completion message from the captured result line.
@@ -1435,38 +1545,34 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                 outStr = [[NSString alloc] initWithData:self.taskErrorBuffer encoding:NSUTF8StringEncoding];
             }
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf setBusy:NO];
-            if (cancelled) {
-                [weakSelf cancelCompleted];
-            } else if (crashed) {
+        [self setBusy:NO];
+        if (quitting || cancelled) {
+            [self cancelCompleted];
+        } else if (crashed) {
                 // Backend crashed (SIGABRT, SIGSEGV, etc.) - show alert with stderr
                 NSString *errStr = @"";
-                if (weakSelf.taskErrorBuffer && weakSelf.taskErrorBuffer.length) {
-                    errStr = [[NSString alloc] initWithData:weakSelf.taskErrorBuffer encoding:NSUTF8StringEncoding];
+                if (self.taskErrorBuffer && self.taskErrorBuffer.length) {
+                    errStr = [[NSString alloc] initWithData:self.taskErrorBuffer encoding:NSUTF8StringEncoding];
                 }
-                if (!errStr.length && weakSelf.taskOutputBuffer && weakSelf.taskOutputBuffer.length) {
-                    errStr = [[NSString alloc] initWithData:weakSelf.taskOutputBuffer encoding:NSUTF8StringEncoding];
+                if (!errStr.length && self.taskOutputBuffer && self.taskOutputBuffer.length) {
+                    errStr = [[NSString alloc] initWithData:self.taskOutputBuffer encoding:NSUTF8StringEncoding];
                 }
                 // Truncate to reasonable length
                 if (errStr.length > 800) {
                     errStr = [errStr substringToIndex:800];
                     errStr = [errStr stringByAppendingString:@"\n… (truncated)"];
                 }
-                [weakSelf alertWithTitle:@"LUFSpot \u2014 backend crashed"
+                [self alertWithTitle:@"LUFSpot \u2014 backend crashed"
                               message:[NSString stringWithFormat:@"The normalization backend terminated unexpectedly (signal %ld).\n\n%@",
                                        (long)t.terminationStatus, errStr]];
-            } else {
-                weakSelf.lastApplySummary = applySummaryCopy;
-                [weakSelf showResult:outStr ? outStr : @"(no output)"];
-            }
-        });
+        } else {
+            self.lastApplySummary = applySummaryCopy;
+            [self showResult:outStr ? outStr : @"(no output)"];
+        }
     } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf setBusy:NO];
-            [weakSelf resetInFlightStatus];
-            if (!weakSelf.dryRunDone) [weakSelf updateStatusForCount];
-        });
+        [self setBusy:NO];
+        [self resetInFlightStatus];
+        if (!self.dryRunDone) [self updateStatusForCount];
     }
     self.taskOutputBuffer = nil;
     self.taskErrorBuffer = nil;
@@ -1478,6 +1584,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     if (self.analysisCachePath) {
         [[NSFileManager defaultManager] removeItemAtPath:self.analysisCachePath error:nil];
         self.analysisCachePath = nil;
+    }
+    if (quitting) {
+        self.terminationPending = NO;
+        [NSApp replyToApplicationShouldTerminate:YES];
     }
 }
 
@@ -1500,7 +1610,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             }
         }
     }
-    self.statusLabel.stringValue = @"Cancelled \u2014 apply interrupted";
+    self.statusLabel.stringValue = @"Cancelled \u2014 normalization interrupted";
     self.dryRunDone = NO;
     self.applyDone = NO;
     self.lastApplySummary = nil;
@@ -1580,19 +1690,29 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     if ([ident isEqualToString:@"lufs"]) return e.lufs;
     if ([ident isEqualToString:@"truePeak"]) return e.truePeak;
     if ([ident isEqualToString:@"gain"]) return e.gain;
-    if ([ident isEqualToString:@"status"]) {
-        NSDictionary *labels = @{
-            @"READY": @"Ready", @"CAP_READY": @"Ready (peak-capped)",
-            @"CAP_NORMAL": @"Already safe (peak-capped)", @"NORMAL": @"Already normal — no copy",
-            @"NORMALIZED": @"Normalized", @"CAP_NORMALIZED": @"Normalized (peak-capped)",
-            @"ALREADY_CAP_NORMAL": @"Already safe — no copy",
-            @"ALREADY_NORMAL": @"Already normal — no copy",
-            @"FAILED": @"Failed", @"SKIPPED_NOT_MP3": @"Skipped (not MP3)",
-            @"SKIPPED_NOT_FOUND": @"Skipped (missing)"
-        };
-        return labels[e.status] ?: e.status;
-    }
+    if ([ident isEqualToString:@"status"]) return LUFSpotStatusLabel(e.status);
     return @"";
+}
+
+- (NSString *)tableView:(NSTableView *)tableView
+          toolTipForCell:(NSCell *)cell
+                    rect:(NSRectPointer)rect
+             tableColumn:(NSTableColumn *)tableColumn
+                     row:(NSInteger)row
+           mouseLocation:(NSPoint)mouseLocation {
+    (void)tableView;
+    (void)cell;
+    (void)rect;
+    (void)tableColumn;
+    (void)mouseLocation;
+    if (row < 0 || row >= (NSInteger)self.filteredFileList.count) return nil;
+    FileEntry *entry = self.filteredFileList[(NSUInteger)row];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (entry.reason.length) [parts addObject:entry.reason];
+    if (entry.warnings.length) [parts addObject:entry.warnings];
+    NSString *tooltip = [parts componentsJoinedByString:@"\n"];
+    if (tooltip.length > 500) tooltip = [[tooltip substringToIndex:499] stringByAppendingString:@"…"];
+    return tooltip.length ? tooltip : nil;
 }
 
 - (void)tableView:(NSTableView *)tableView
@@ -1634,7 +1754,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
 - (NSMenu *)tableView:(NSTableView *)tableView menuForEvent:(NSEvent *)event {
     NSInteger row = [tableView rowAtPoint:[tableView convertPoint:event.locationInWindow fromView:nil]];
-    if (row < 0 || row >= self.filteredFileList.count) return nil;
+    if (row < 0 || row >= (NSInteger)self.filteredFileList.count) return nil;
     
     FileEntry *entry = self.filteredFileList[row];
     
@@ -1767,7 +1887,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     // Ask before apply checkbox
     self.settingsAskCheckbox = [[NSButton alloc] initWithFrame:NSZeroRect];
     [self.settingsAskCheckbox setButtonType:NSButtonTypeSwitch];
-    self.settingsAskCheckbox.title = @"Ask for save location before applying";
+    self.settingsAskCheckbox.title = @"Ask for save location before normalizing";
     self.settingsAskCheckbox.font = [NSFont systemFontOfSize:12];
     self.settingsAskCheckbox.state = self.askBeforeApply ? NSControlStateValueOn : NSControlStateValueOff;
     self.settingsAskCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1840,9 +1960,19 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
     self.settingsWindow.title = @"Settings";
+    self.settingsWindow.delegate = self;
     self.settingsWindow.contentView = contentView;
     self.settingsWindow.releasedWhenClosed = NO;
-    [self.window beginSheet:self.settingsWindow completionHandler:nil];
+    NSWindow *settingsSheet = self.settingsWindow;
+    __weak typeof(self) weakSelf = self;
+    [self.window beginSheet:settingsSheet completionHandler:^(NSModalResponse returnCode) {
+        (void)returnCode;
+        if (weakSelf.settingsWindow == settingsSheet) weakSelf.settingsWindow = nil;
+    }];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    if (notification.object == self.settingsWindow) self.settingsWindow = nil;
 }
 
 - (void)chooseDirectory:(id)sender {
@@ -1890,6 +2020,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 // ---------------------------------------------------------------------------
 
 - (void)performDryRun:(id)sender {
+    if (self.activeTask != nil) return;
     if (!self.fileList.count) return;
 
     // Only analyze files that haven't been analyzed yet. Files already in the
@@ -1902,12 +2033,12 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 
     if (!args.count) {
         // Everything currently in the list has already been analyzed, so the
-        // preview is up to date and Apply can proceed.
+        // preview is up to date and Normalize can proceed.
         self.applyDone = NO;
         self.lastApplySummary = nil;
         self.dryRunDone = YES;
         [self updateStatusForCount];
-        self.statusLabel.stringValue = @"All files already analyzed — click Apply to write changes";
+        self.statusLabel.stringValue = @"All files already analyzed — click Normalize to write changes";
         [self.applyBtn setEnabled:YES];
         return;
     }
@@ -1952,6 +2083,10 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
             e.truePeak = info[@"original_tp"] ?: @"";
             e.gain = info[@"actual_mp3_gain_db"] ?: @"";
             e.status = info[@"status"] ?: @"";
+            e.reason = info[@"reason"] ?: @"";
+            e.warnings = info[@"warnings"] ?: @"";
+            e.resultingLufs = @"";
+            e.resultingTruePeak = @"";
             e.analyzed = YES;
         }
     }
@@ -1963,22 +2098,20 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     [self updateStatusForCount];
     [self setBusy:NO];
 
-    // Post dry run completion notification
+    // Post Analyze completion notification
     if (self.showNotifications) {
-        NSMutableDictionary *statusCounts = [NSMutableDictionary dictionary];
-        for (FileEntry *e in self.fileList) {
-            NSString *status = e.status ?: @"unknown";
-            statusCounts[status] = @([statusCounts[status] integerValue] + 1);
-        }
-
+        NSDictionary<NSString *, NSNumber *> *statusCounts = LUFSpotStatusCounts(self.fileList);
         NSMutableArray *summaryParts = [NSMutableArray array];
-        for (NSString *status in statusCounts) {
-            [summaryParts addObject:[NSString stringWithFormat:@"%@ %@", statusCounts[status], status]];
+        for (NSString *status in LUFSpotStatusOrder()) {
+            NSNumber *count = statusCounts[status];
+            if (count.unsignedIntegerValue > 0) {
+                [summaryParts addObject:[NSString stringWithFormat:@"%@ %@", count, LUFSpotStatusLabel(status)]];
+            }
         }
         NSString *summaryBody = [summaryParts componentsJoinedByString:@", "];
 
         UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-        content.title = @"LUFSpot \u2014 Dry run complete";
+        content.title = @"LUFSpot \u2014 Analyze complete";
         content.body = [NSString stringWithFormat:@"%lu file(s): %@", (unsigned long)self.fileList.count, summaryBody];
         content.sound = [UNNotificationSound defaultSound];
         content.categoryIdentifier = @"DRY_RUN_COMPLETE";
@@ -1994,6 +2127,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 // ---------------------------------------------------------------------------
 
 - (void)performApply:(id)sender {
+    if (self.activeTask != nil) return;
     if (!self.fileList.count) return;
 
     NSMutableArray *args = [NSMutableArray array];
@@ -2050,7 +2184,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     }
 
     [self setBusy:YES];
-    self.statusLabel.stringValue = @"Applying changes\u2026";
+    self.statusLabel.stringValue = @"Normalizing files\u2026";
 
     [self launchStreamingTask:args isDryRun:NO];
 }
@@ -2123,6 +2257,8 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 @end
 
 int main(int argc, const char *argv[]) {
+    (void)argc;
+    (void)argv;
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         AppDelegate *del = [[AppDelegate alloc] init];

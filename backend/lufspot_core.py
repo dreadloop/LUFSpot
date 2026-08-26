@@ -623,10 +623,12 @@ def cleanup_inflight_tmps(signum=None, frame=None):
         os.kill(os.getpid(), signum)
 
 
-if hasattr(signal, "SIGTERM"):
-    signal.signal(signal.SIGTERM, cleanup_inflight_tmps)
-if hasattr(signal, "SIGINT"):
-    signal.signal(signal.SIGINT, cleanup_inflight_tmps)
+def install_signal_handlers():
+    """Install CLI cleanup handlers without changing embedders at import time."""
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, cleanup_inflight_tmps)
+    if hasattr(signal, "SIGINT"):
+        signal.signal(signal.SIGINT, cleanup_inflight_tmps)
 
 
 def apply_lossless_gain(src, dst, steps, tools):

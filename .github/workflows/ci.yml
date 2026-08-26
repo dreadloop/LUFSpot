@@ -20,7 +20,7 @@ jobs:
       - run: python3 -m ruff check backend tests
       - run: python3 -m mypy backend
       - run: make test-fast
-      - run: clang -fsyntax-only -fobjc-arc app/main.m
+      - run: clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror app/main.m
 
   integration:
     runs-on: macos-15

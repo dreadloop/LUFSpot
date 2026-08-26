@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -125,3 +126,111 @@ def test_cli_help_is_black_box_stable():
     )
     assert proc.returncode == 0
     assert "--check-dependencies" in proc.stdout
+
+
+def test_dependency_check_success_is_structured(capsys):
+    with (
+        patch.object(CLI.C, "install_signal_handlers"),
+        patch.object(CLI.C, "find_tools", return_value={}),
+        patch.object(CLI, "_notify") as notify,
+    ):
+        assert CLI.main(["lufspot_cli.py", "--check-dependencies"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert '"type": "dependencies"' in captured.out
+    notify.assert_not_called()
+
+
+def test_dependency_check_failure_is_one_structured_error(capsys):
+    with (
+        patch.object(CLI.C, "install_signal_handlers"),
+        patch.object(CLI.C, "find_tools", side_effect=C.ToolError("ffmpeg missing")),
+        patch.object(CLI, "_notify") as notify,
+    ):
+        assert CLI.main(["lufspot_cli.py", "--check-dependencies"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert '"type": "error"' in captured.err
+    assert '"error": "ffmpeg missing"' in captured.err
+    notify.assert_not_called()
+
+
+def test_core_import_does_not_replace_signal_handlers():
+    script = """
+import signal
+before = signal.getsignal(signal.SIGINT)
+import lufspot_core
+assert signal.getsignal(signal.SIGINT) is before
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(C.__file__).parent))
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True,
+        check=False, env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_install_signal_handlers_is_explicit():
+    with patch.object(signal, "signal") as install:
+        C.install_signal_handlers()
+    installed = {call.args[0]: call.args[1] for call in install.call_args_list}
+    assert installed[signal.SIGINT] is C.cleanup_inflight_tmps
+    assert installed[signal.SIGTERM] is C.cleanup_inflight_tmps
+
+
+def test_cli_version_uses_installed_project_metadata():
+    project_version = next(
+        line.split('"')[1]
+        for line in (Path(__file__).parents[1] / "pyproject.toml").read_text().splitlines()
+        if line.startswith("version = ")
+    )
+    assert CLI.VERSION == project_version
+
+
+def test_appkit_source_contracts_use_current_status_vocabulary():
+    source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
+    for status in (
+        "READY", "CAP_READY", "CAP_NORMAL", "NORMAL", "NORMALIZED",
+        "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "ALREADY_NORMAL",
+        "SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND", "FAILED",
+    ):
+        assert f'@"{status}"' in source
+    assert "LIMITED_INC" not in source
+    assert "LIMITED_DONE" not in source
+    assert '@"SKIPPED"' not in source
+    assert "click Dry Run" not in source
+    assert "Dry run complete" not in source
+    assert "LUFSpotStatusLabel" in source
+    assert "LUFSpotStatusCounts" in source
+    assert "LUFSpotStatusOrder" in source
+
+
+def test_appkit_source_contracts_guard_tasks_and_wait_for_both_pipes():
+    source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
+    assert source.count("if (self.activeTask != nil) return;") >= 3
+    assert "!self.processTerminated || !self.stdoutEOF || !self.stderrEOF" in source
+    task_finalizer = source.split("- (void)taskDidTerminate:", 1)[1].split("- (void)cancelCompleted", 1)[0]
+    assert "readDataToEndOfFile" not in task_finalizer
+    termination_handler = source.split("task.terminationHandler =", 1)[1].split("};", 1)[0]
+    assert "readInBackgroundAndNotify" not in termination_handler
+    assert "NSTerminateLater" in source
+    assert "replyToApplicationShouldTerminate:YES" in source
+
+
+def test_appkit_source_contracts_retain_diagnostics_and_results():
+    source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
+    assert "toolTipForCell" in source
+    for field in ("reason", "warnings", "resultingLufs", "resultingTruePeak"):
+        assert field in source
+    assert "Reveal Output in Finder" in source
+
+
+def test_build_and_ci_enable_warning_hygiene_and_bundle_project_version():
+    root = Path(__file__).parents[1]
+    build = (root / "app" / "build_app.sh").read_text()
+    ci = (root / ".github" / "workflows" / "ci.yml").read_text()
+    assert "-Wall -Wextra -O2" in build
+    assert "-Wall -Wextra -Werror app/main.m" in ci
+    assert '_lufspot_version.py' in build
+    assert 'plutil -replace CFBundleVersion -string "$VERSION"' in build
+    assert 'plutil -replace CFBundleShortVersionString -string "$VERSION"' in build

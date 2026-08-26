@@ -12,8 +12,10 @@ No Terminal interaction is required for normal use.
 from __future__ import annotations
 
 import datetime
+import importlib.metadata
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
@@ -24,7 +26,27 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lufspot_core as C  # noqa: E402
 
 APP_NAME = "LUFSpot"
-VERSION = "1.0"
+
+
+def _resolve_version() -> str:
+    """Resolve the project version, including the generated app-bundle value."""
+    try:
+        bundled_version = importlib.import_module("_lufspot_version")
+    except ModuleNotFoundError:
+        try:
+            return importlib.metadata.version("lufspot")
+        except importlib.metadata.PackageNotFoundError:
+            pyproject = os.path.join(os.path.dirname(os.path.dirname(__file__)), "pyproject.toml")
+            try:
+                with open(pyproject, encoding="utf-8") as project_file:
+                    match = re.search(r'^version\s*=\s*"([^"]+)"', project_file.read(), re.MULTILINE)
+            except OSError:
+                match = None
+            return match.group(1) if match else "development"
+    return str(bundled_version.VERSION)
+
+
+VERSION = _resolve_version()
 
 
 def _print_usage(file=sys.stdout):
@@ -199,10 +221,17 @@ def main(argv):
         _print_usage(sys.stderr)
         return 1
 
+    C.install_signal_handlers()
+
     try:
         tools = C.find_tools()
     except C.ToolError as exc:
-        _notify(f"{APP_NAME} \u2014 setup needed", str(exc), alert_if_problem=True)
+        print(json.dumps({
+            "type": "error",
+            "error": str(exc),
+        }, ensure_ascii=False), file=sys.stderr)
+        if not check_dependencies and not no_notify:
+            _notify(f"{APP_NAME} \u2014 setup needed", str(exc), alert_if_problem=True)
         return 1
     if check_dependencies:
         print(json.dumps({"type": "dependencies", "ok": True}))
