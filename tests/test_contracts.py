@@ -234,3 +234,5 @@ def test_build_and_ci_enable_warning_hygiene_and_bundle_project_version():
     assert '_lufspot_version.py' in build
     assert 'plutil -replace CFBundleVersion -string "$VERSION"' in build
     assert 'plutil -replace CFBundleShortVersionString -string "$VERSION"' in build
+    assert "iconutil rejected the iconset; falling back to actool" in build
+    assert "xcrun actool --compile" in build

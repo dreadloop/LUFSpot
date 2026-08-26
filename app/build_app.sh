@@ -41,7 +41,48 @@ for size in 16 32 128 256 512; do
   rsvg-convert -w "$double" -h "$double" -o "$ICONSET/icon_${size}x${size}@2x.png" \
     "$SCRIPT_DIR/appicon.svg"
 done
-iconutil -c icns "$ICONSET" -o "$CONTENTS/Resources/appicon.icns"
+
+if ! iconutil -c icns "$ICONSET" -o "$CONTENTS/Resources/appicon.icns" 2>/dev/null; then
+  echo "==> iconutil rejected the iconset; falling back to actool"
+  ASSET_TMP="$(mktemp -d "${TMPDIR:-/tmp}/lufspot-assets.XXXXXX")"
+  ASSET_CATALOG="$ASSET_TMP/LUFSpotAssets.xcassets"
+  APPICONSET="$ASSET_CATALOG/AppIcon.appiconset"
+  mkdir -p "$APPICONSET" "$ASSET_TMP/out"
+  cp "$ICONSET"/*.png "$APPICONSET/"
+
+  cat > "$ASSET_CATALOG/Contents.json" <<'JSON'
+{"info":{"author":"xcode","version":1}}
+JSON
+  cat > "$APPICONSET/Contents.json" <<'JSON'
+{
+  "images": [
+    {"filename":"icon_16x16.png","idiom":"mac","scale":"1x","size":"16x16"},
+    {"filename":"icon_16x16@2x.png","idiom":"mac","scale":"2x","size":"16x16"},
+    {"filename":"icon_32x32.png","idiom":"mac","scale":"1x","size":"32x32"},
+    {"filename":"icon_32x32@2x.png","idiom":"mac","scale":"2x","size":"32x32"},
+    {"filename":"icon_128x128.png","idiom":"mac","scale":"1x","size":"128x128"},
+    {"filename":"icon_128x128@2x.png","idiom":"mac","scale":"2x","size":"128x128"},
+    {"filename":"icon_256x256.png","idiom":"mac","scale":"1x","size":"256x256"},
+    {"filename":"icon_256x256@2x.png","idiom":"mac","scale":"2x","size":"256x256"},
+    {"filename":"icon_512x512.png","idiom":"mac","scale":"1x","size":"512x512"},
+    {"filename":"icon_512x512@2x.png","idiom":"mac","scale":"2x","size":"512x512"}
+  ],
+  "info":{"author":"xcode","version":1}
+}
+JSON
+
+  if ! xcrun actool --compile "$ASSET_TMP/out" \
+      --platform macosx --minimum-deployment-target 11.0 \
+      --app-icon AppIcon --output-partial-info-plist "$ASSET_TMP/partial.plist" \
+      "$ASSET_CATALOG" >/dev/null 2>"$ASSET_TMP/actool.log"; then
+    cat "$ASSET_TMP/actool.log" >&2
+    rm -rf "$ASSET_TMP"
+    echo "error: both iconutil and actool failed to compile the app icon" >&2
+    exit 1
+  fi
+  cp "$ASSET_TMP/out/AppIcon.icns" "$CONTENTS/Resources/appicon.icns"
+  rm -rf "$ASSET_TMP"
+fi
 rm -rf "$ICONSET"
 
 # Compile the native drop-target executable.
