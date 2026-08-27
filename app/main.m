@@ -236,6 +236,17 @@ static NSString *LUFSpotStatusLabel(NSString *status) {
     return labels[status] ?: status ?: @"Unknown";
 }
 
+static NSString *LUFSpotStatusMessage(FileEntry *entry) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSString *label = LUFSpotStatusLabel(entry.status);
+    if (label.length) [parts addObject:label];
+    if (entry.reason.length) [parts addObject:entry.reason];
+    if (entry.warnings.length && ![entry.warnings isEqualToString:entry.reason]) {
+        [parts addObject:entry.warnings];
+    }
+    return [parts componentsJoinedByString:@" — "];
+}
+
 static NSArray<NSString *> *LUFSpotStatusOrder(void) {
     return @[@"READY", @"CAP_READY", @"CAP_NORMAL", @"NORMAL", @"NORMALIZED",
              @"CAP_NORMALIZED", @"ALREADY_CAP_NORMAL", @"ALREADY_NORMAL",
@@ -671,7 +682,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     self.tableView.focusRingType = NSFocusRingTypeNone;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
-    self.tableView.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
+    self.tableView.columnAutoresizingStyle = NSTableViewNoColumnAutoresizing;
     // The table view is managed as the scroll view's document view, so its frame
     // is set by NSScrollView directly. Leaving translatesAutoresizingMaskIntoConstraints
     // at its default YES would create auto-layout width constraints from the
@@ -712,6 +723,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     colStatus.title = @"Status";
     colStatus.width = 120;
     colStatus.minWidth = 90;
+    colStatus.resizingMask = NSTableColumnUserResizingMask;
     [self.tableView addTableColumn:colStatus];
 
     self.scrollView.documentView = self.tableView;
@@ -1501,6 +1513,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                 NSIndexSet *rows = [NSIndexSet indexSetWithIndex:fi];
                 NSIndexSet *cols = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.tableView.numberOfColumns)];
                 [self.tableView reloadDataForRowIndexes:rows columnIndexes:cols];
+                [self updateStatusColumnWidth];
             }
         }
     }
@@ -1559,6 +1572,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         NSIndexSet *rows = [NSIndexSet indexSetWithIndex:fi];
         NSIndexSet *cols = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.tableView.numberOfColumns)];
         [self.tableView reloadDataForRowIndexes:rows columnIndexes:cols];
+        [self updateStatusColumnWidth];
     }
 
     NSNumber *current = dict[@"current"];
@@ -1735,6 +1749,21 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
             break;
     }
     [self.tableView reloadData];
+    [self updateStatusColumnWidth];
+}
+
+- (void)updateStatusColumnWidth {
+    NSTableColumn *statusColumn = [self.tableView tableColumnWithIdentifier:@"status"];
+    if (!statusColumn) return;
+
+    NSDictionary<NSAttributedStringKey, id> *attributes = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:[NSFont systemFontSize]]
+    };
+    CGFloat width = [statusColumn.title sizeWithAttributes:attributes].width;
+    for (FileEntry *entry in self.filteredFileList) {
+        width = MAX(width, [LUFSpotStatusMessage(entry) sizeWithAttributes:attributes].width);
+    }
+    statusColumn.width = ceil(width) + 24.0;
 }
 
 - (void)filterChanged:(id)sender {
@@ -1758,7 +1787,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     if ([ident isEqualToString:@"lufs"]) return e.lufs;
     if ([ident isEqualToString:@"truePeak"]) return e.truePeak;
     if ([ident isEqualToString:@"gain"]) return e.gain;
-    if ([ident isEqualToString:@"status"]) return LUFSpotStatusLabel(e.status);
+    if ([ident isEqualToString:@"status"]) return LUFSpotStatusMessage(e);
     return @"";
 }
 
