@@ -53,6 +53,7 @@ def audio_analysis_strategy(draw):
 # Core invariant tests for choose_gain()
 # ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 class TestChooseGainProperties:
     """Property-based tests for the gain selection algorithm."""
 
@@ -171,16 +172,6 @@ class TestChooseGainProperties:
         plan2 = C.choose_gain(lufs, tp)
         assert plan1 == plan2
 
-    @given(lufs=st.floats(-60, 0, allow_nan=False, allow_infinity=False),
-           tp=st.floats(-30, 0, allow_nan=False, allow_infinity=False))
-    @settings(max_examples=100)
-    def test_half_step_boundary_behavior(self, lufs, tp):
-        """Test exact half-step boundaries round away from zero."""
-        # This tests the _round_half_away_from_zero behavior
-        # We can't easily hit exact boundaries with random floats,
-        # but we can verify the rounding function directly
-        pass  # Covered by unit tests in test_lufspot.py
-
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
     @settings(max_examples=200)
     def test_warnings_are_strings(self, lufs, tp):
@@ -204,6 +195,7 @@ class TestChooseGainProperties:
 # Property tests for _round_half_away_from_zero
 # ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 class TestRoundingProperties:
     """Test the deterministic rounding function."""
 
@@ -214,13 +206,6 @@ class TestRoundingProperties:
         r1 = C._round_half_away_from_zero(x)
         r2 = C._round_half_away_from_zero(r1)
         assert r1 == r2
-
-    @given(st.floats(-100, 100, allow_nan=False, allow_infinity=False))
-    @settings(max_examples=200)
-    def test_round_towards_infinity_for_half(self, x):
-        """Values exactly at n.5 round away from zero."""
-        # Test specific half-integer values
-        pass  # Covered by explicit examples below
 
     @pytest.mark.parametrize("x,expected", [
         (0.5, 1),
@@ -256,38 +241,6 @@ class TestApplyLosslessGainProperties:
         # Missing mp3rgain key should raise KeyError
         with pytest.raises(KeyError):
             C.apply_lossless_gain(str(src), str(dst), 0, {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe"})
-
-    def test_apply_lossless_gain_rejects_invalid_steps(self):
-        """Steps outside MAX_STEPS should be caught by choose_gain, not here."""
-        # This function trusts the caller; validation is in choose_gain
-        pass
-
-
-# ---------------------------------------------------------------------------
-# Property tests for verify() - structural
-# ---------------------------------------------------------------------------
-
-class TestVerifyProperties:
-    """Property tests for verification logic."""
-
-    def test_verify_requires_both_files(self):
-        """verify requires original and result paths."""
-        # Structural test - actual verification needs real files
-        pass
-
-
-# ---------------------------------------------------------------------------
-# Property tests for _probe_all / analysis
-# ---------------------------------------------------------------------------
-
-class TestProbeProperties:
-    """Property tests for unified probe."""
-
-    def test_probe_returns_expected_keys(self):
-        """_probe_all returns dict with expected structure."""
-        # This would need a real file; structural test only
-        pass
-
 
 # ---------------------------------------------------------------------------
 # Integration property tests (require ffmpeg) - marked slow
@@ -363,6 +316,7 @@ class TestIntegrationProperties:
 # Regression property tests (specific bug patterns)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 class TestRegressionProperties:
     """Tests for specific regression patterns we want to prevent."""
 
@@ -510,24 +464,3 @@ class TestBatchProcessingProperties:
         assert len(calls) == 3
         currents = [c for _, c, _ in calls]
         assert currents == [1, 2, 3]
-
-
-# ---------------------------------------------------------------------------
-# CLI streaming properties
-# ---------------------------------------------------------------------------
-
-class TestCLIStreamingProperties:
-    """Properties of the JSON streaming output."""
-
-    def test_progress_json_structure(self):
-        """Progress events have required fields."""
-        # Tested via CLI integration tests
-        pass
-
-    def test_file_done_json_structure(self):
-        """File done events have required fields."""
-        pass
-
-    def test_result_json_structure(self):
-        """Final result event has required fields."""
-        pass

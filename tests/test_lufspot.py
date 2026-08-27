@@ -33,7 +33,6 @@ def tools_available():
         return False
 
 
-@unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
 class TestGainSelection(unittest.TestCase):
     """Pure-logic tests for the 1.5 dB step selection and peak rules."""
 
@@ -89,6 +88,20 @@ class TestGainSelection(unittest.TestCase):
     def test_sub_075_boost_optimal(self):
         # ideal +0.5 dB -> no step
         self.assertPlan(-14.4, -8.0, 0, "ALREADY_OPTIMAL")
+
+    def test_gain_cap_at_max_steps(self):
+        plan = C.choose_gain(-70.0, -100.0)
+        self.assertEqual(plan.steps, C.MAX_STEPS)
+        self.assertEqual(plan.steps * C.STEP_DB, C.MAX_STEPS * C.STEP_DB)
+        self.assertTrue(any("ideal boost" in warning and "exceeds cap" in warning
+                            for warning in plan.warnings))
+
+    def test_negative_gain_cap_at_max_steps(self):
+        plan = C.choose_gain(32.0, -3.0)
+        self.assertEqual(plan.steps, -C.MAX_STEPS)
+        self.assertEqual(plan.steps * C.STEP_DB, -C.MAX_STEPS * C.STEP_DB)
+        self.assertTrue(any("ideal attenuation" in warning and "exceeds cap" in warning
+                            for warning in plan.warnings))
 
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
@@ -795,21 +808,21 @@ class TestEdgeCases(LUFSpotTestCase):
     def test_analysis_cache_reuse(self):
         """analysis_cache should skip re-analysis on preview->process."""
         src = self._gen("cache.mp3", "volume=0.4", br=192)
-
-        # Preview first (populates cache implicitly if we use preview_paths)
-        cache = {}
         dst1 = os.path.join(self.tmp, "out1", "cache.mp3")
-        row1 = C.preview_file(src, dst1, self.tools, analysis_cache=cache)
-
-        # Process with same cache
+        row1 = C.preview_file(src, dst1, self.tools)
+        cache = {os.path.realpath(src): row1["_analysis_cache_entry"]}
         dst2 = os.path.join(self.tmp, "out2", "cache.mp3")
-        row2 = C.process_file(src, dst2, self.tools, analysis_cache=cache)
-
-        # Results should match
+        with patch.object(C, "analyze", side_effect=AssertionError("cache was not reused")):
+            row2 = C.preview_file(src, dst2, self.tools, analysis_cache=cache)
         self.assertEqual(row1["original_lufs"], row2["original_lufs"])
         self.assertEqual(row1["original_tp"], row2["original_tp"])
         self.assertEqual(row1["ideal_gain_db"], row2["ideal_gain_db"])
         self.assertEqual(row1["actual_mp3_gain_db"], row2["actual_mp3_gain_db"])
+
+        os.utime(src, None)
+        with patch.object(C, "analyze", wraps=C.analyze) as analyze_call:
+            C.preview_file(src, dst2, self.tools, analysis_cache=cache)
+        analyze_call.assert_called_once()
 
     def test_process_paths_output_root_override(self):
         """output_root parameter should override auto-computed output, with Normalized Audio subdirectory."""
@@ -850,25 +863,6 @@ class TestEdgeCases(LUFSpotTestCase):
         # but we verify the check exists
         self.assertTrue(hasattr(C, "no_reencode_detected"))
         self.assertTrue(hasattr(C, "_compare_id3_frames"))
-
-    def test_gain_cap_at_max_steps(self):
-        """Ideal gain exceeding MAX_STEPS should be capped."""
-        # Very quiet file: -50 LUFS -> ideal +36 dB -> capped at MAX_STEPS * STEP_DB
-        plan = C.choose_gain(-50.0, -20.0)
-        # Should be capped at +45 dB (30 * 1.5)
-        max_gain = C.MAX_STEPS * C.STEP_DB
-        if plan.ideal_gain_db > max_gain:
-            assert plan.steps == C.MAX_STEPS
-            assert any("exceeds cap" in w for w in plan.warnings)
-
-    def test_negative_gain_cap_at_max_steps(self):
-        """Ideal attenuation exceeding MAX_STEPS should be capped."""
-        # Very loud file: -2 LUFS -> ideal -12 dB (within cap)
-        # But test the logic
-        plan = C.choose_gain(-2.0, -3.0)
-        # -2 LUFS -> ideal -12 dB -> 8 steps (-12 dB) within 30 step cap
-        self.assertGreaterEqual(plan.steps, -C.MAX_STEPS)
-
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
 class TestBatchStress(LUFSpotTestCase):

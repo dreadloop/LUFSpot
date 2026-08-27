@@ -90,7 +90,7 @@ typecheck:
 
 # Mutation testing (slow - runs tests many times)
 mutate:
-	$(PYTHON) -m mutmut run --paths-to-mutate=backend/lufspot_core.py --tests-dir=tests/ --runner="python3 -m pytest tests/ -x --tb=short -q"
+	$(PYTHON) -m mutmut run
 	$(PYTHON) -m mutmut results
 
 # Combined check
@@ -101,7 +101,7 @@ check: lint typecheck test-fast
 # ---------------------------------------------------------------------------
 
 install-dev:
-	pip install -r requirements-dev.txt
+	$(PYTHON) -m pip install -e '.[dev]'
 
 # ---------------------------------------------------------------------------
 # Cleanup

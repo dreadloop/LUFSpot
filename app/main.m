@@ -270,6 +270,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     @property (nonatomic, strong) NSButton *addMoreBtn;
 @property (nonatomic, strong) NSButton *dryRunBtn;
 @property (nonatomic, strong) NSButton *applyBtn;
+@property (nonatomic, strong) NSButton *openOutputBtn;
 @property (nonatomic, strong) NSButton *cancelBtn;
 @property (nonatomic, strong) NSProgressIndicator *spinner;
 @property (nonatomic, strong) NSProgressIndicator *progressBar;
@@ -322,10 +323,33 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 // ---------------------------------------------------------------------------
 
 - (NSString *)findPython {
-    NSArray *cands = @[@"/opt/homebrew/bin/python3", @"/usr/local/bin/python3", @"/usr/bin/python3"];
-    for (NSString *c in cands)
-        if ([[NSFileManager defaultManager] fileExistsAtPath:c]) return c;
-    return @"python3";
+    NSMutableArray<NSString *> *cands = [NSMutableArray arrayWithArray:
+        @[@"/opt/homebrew/bin/python3", @"/usr/local/bin/python3", @"/usr/bin/python3"]];
+    for (NSString *dir in [[[[NSProcessInfo processInfo] environment] objectForKey:@"PATH"]
+                               componentsSeparatedByString:@":"]) {
+        if (dir.length) [cands addObject:[dir stringByAppendingPathComponent:@"python3"]];
+    }
+
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSString *candidate in cands) {
+        NSString *path = [candidate stringByStandardizingPath];
+        if ([seen containsObject:path] ||
+            ![[NSFileManager defaultManager] isExecutableFileAtPath:path]) continue;
+        [seen addObject:path];
+
+        NSTask *probe = [[NSTask alloc] init];
+        probe.executableURL = [NSURL fileURLWithPath:path];
+        probe.arguments = @[@"-c", @"import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"];
+        probe.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        probe.standardError = [NSFileHandle fileHandleWithNullDevice];
+        NSError *error = nil;
+        if ([probe launchAndReturnError:&error]) {
+            [probe waitUntilExit];
+            if (probe.terminationReason == NSTaskTerminationReasonExit &&
+                probe.terminationStatus == 0) return path;
+        }
+    }
+    return nil;
 }
 
 - (NSString *)backendScript {
@@ -335,9 +359,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
 - (void)checkDependenciesOnLaunch {
     NSString *py = [self findPython];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:py]) {
+    if (!py.length) {
         [self alertWithTitle:@"LUFSpot \u2014 setup needed"
-                      message:@"Python 3 was not found. Please run setup.sh first."];
+                      message:@"Python 3.10 or newer was not found. Please run setup.sh first."];
         return;
     }
     NSString *backend = [self backendScript];
@@ -584,9 +608,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"A normalization run is in progress";
     alert.informativeText = @"Cancel the run and quit, or keep LUFSpot open until it finishes.";
-    [alert addButtonWithTitle:@"Cancel Run and Quit"];
     [alert addButtonWithTitle:@"Keep Working"];
-    if ([alert runModal] != NSAlertFirstButtonReturn) {
+    [alert addButtonWithTitle:@"Cancel Run and Quit"];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
         [self.window makeKeyAndOrderFront:nil];
         return NSTerminateCancel;
     }
@@ -787,6 +811,16 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     [self.applyBtn setEnabled:NO];
     [self.reviewModeView addSubview:self.applyBtn];
 
+    self.openOutputBtn = [NSButton buttonWithTitle:@"Open Output Folder"
+                                            target:self
+                                            action:@selector(openOutputFolder:)];
+    self.openOutputBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.openOutputBtn.toolTip = @"Open the completed run's output folder in Finder";
+    self.openOutputBtn.accessibilityLabel = @"Open Output Folder";
+    self.openOutputBtn.accessibilityHelp = @"Open the completed run's output folder in Finder";
+    self.openOutputBtn.hidden = YES;
+    [self.reviewModeView addSubview:self.openOutputBtn];
+
     // Cancel button (visible only while Analyze / Normalize is running, in the
     // same spot as Apply so the interface doesn't jump around).
     self.cancelBtn = [NSButton buttonWithTitle:@"Cancel"
@@ -867,6 +901,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         @"remove": self.removeBtn,
         @"add": self.addMoreBtn,
         @"dry": self.dryRunBtn,
+        @"openOutput": self.openOutputBtn,
         @"apply": self.applyBtn,
         @"status": self.statusLabel,
         @"spin": self.spinner,
@@ -894,7 +929,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                                                 options:0 metrics:nil views:rv]];
 
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[settings]-[remove]-[add]-[dry]-[apply]-20-|"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[settings]-[remove]-[add]-[dry]-[openOutput]-[apply]-20-|"
                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraint:
         [NSLayoutConstraint constraintWithItem:self.settingsBtn attribute:NSLayoutAttributeCenterY
@@ -918,6 +953,11 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                                     multiplier:1.0 constant:0]];
     [self.reviewModeView addConstraint:
         [NSLayoutConstraint constraintWithItem:self.dryRunBtn attribute:NSLayoutAttributeTop
+                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
+                                     attribute:NSLayoutAttributeTop
+                                    multiplier:1.0 constant:0]];
+    [self.reviewModeView addConstraint:
+        [NSLayoutConstraint constraintWithItem:self.openOutputBtn attribute:NSLayoutAttributeTop
                                      relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
                                      attribute:NSLayoutAttributeTop
                                     multiplier:1.0 constant:0]];
@@ -963,11 +1003,12 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                                      attribute:NSLayoutAttributeCenterY
                                     multiplier:1.0 constant:0]];
 
-    // Explicit focus chain: table -> Remove -> Add More -> Analyze -> Normalize -> Settings -> Filter
+    // Explicit focus chain: table -> Remove -> Add More -> Analyze -> Open Output -> Normalize -> Settings -> Filter
     self.tableView.nextKeyView = self.removeBtn;
     self.removeBtn.nextKeyView = self.addMoreBtn;
     self.addMoreBtn.nextKeyView = self.dryRunBtn;
-    self.dryRunBtn.nextKeyView = self.applyBtn;
+    self.dryRunBtn.nextKeyView = self.openOutputBtn;
+    self.openOutputBtn.nextKeyView = self.applyBtn;
     self.applyBtn.nextKeyView = self.settingsBtn;
     self.settingsBtn.nextKeyView = self.filterControl;
     self.filterControl.nextKeyView = self.tableView;
@@ -1002,6 +1043,15 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     return [self.pathSet containsObject:path];
 }
 
+- (NSString *)canonicalInputPath:(NSString *)path {
+    return [[path stringByStandardizingPath] stringByResolvingSymlinksInPath];
+}
+
+- (BOOL)isPath:(NSString *)path insideOutputRoot:(NSString *)outputRoot {
+    return [path isEqualToString:outputRoot] ||
+           [path hasPrefix:[outputRoot stringByAppendingString:@"/"]];
+}
+
 - (void)rebuildPathIndex {
     NSMutableDictionary *pIdx = [NSMutableDictionary dictionaryWithCapacity:self.fileList.count];
     NSMutableDictionary *nIdx = [NSMutableDictionary dictionaryWithCapacity:self.fileList.count];
@@ -1018,9 +1068,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     if (!files.count) return;
 
     NSString *py = [self findPython];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:py]) {
+    if (!py.length) {
         [self alertWithTitle:@"LUFSpot \u2014 setup needed"
-                      message:@"Python 3 was not found. Please run setup.sh first."];
+                      message:@"Python 3.10 or newer was not found. Please run setup.sh first."];
         return;
     }
     NSString *backend = [self backendScript];
@@ -1031,6 +1081,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     }
 
     if (!self.pathSet) self.pathSet = [NSMutableSet set];
+    NSSet<NSString *> *existingPaths = [self.pathSet copy];
+    NSString *configuredOutputRoot = [self canonicalInputPath:
+        [self.defaultOutputDirectory stringByAppendingPathComponent:@"Normalized Audio"]];
 
     // Dispatch file validation to a background queue to avoid stalling the
     // main thread on large drops (each fileExistsAtPath: is a stat syscall).
@@ -1039,6 +1092,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
             NSFileManager *fm = [NSFileManager defaultManager];
             NSMutableArray *filePaths = [NSMutableArray array];
             NSMutableArray *dirPaths = [NSMutableArray array];
+            NSMutableSet<NSString *> *seenPaths = [NSMutableSet setWithSet:existingPaths];
 
             for (NSString *path in files) {
                 BOOL isDir = NO;
@@ -1053,8 +1107,12 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
             // Collect MP3s from individual files (filter by extension).
             NSMutableArray *mp3Files = [NSMutableArray array];
             for (NSString *path in filePaths) {
-                if ([[path pathExtension].lowercaseString isEqualToString:@"mp3"]) {
-                    [mp3Files addObject:path];
+                NSString *canonical = [self canonicalInputPath:path];
+                if ([[canonical pathExtension].lowercaseString isEqualToString:@"mp3"] &&
+                    ![self isPath:canonical insideOutputRoot:configuredOutputRoot] &&
+                    ![seenPaths containsObject:canonical]) {
+                    [seenPaths addObject:canonical];
+                    [mp3Files addObject:canonical];
                 }
             }
 
@@ -1067,8 +1125,14 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                     BOOL isDir = NO;
                     NSString *fullPath = [folderPath stringByAppendingPathComponent:fileName];
                     [fm fileExistsAtPath:fullPath isDirectory:&isDir];
-                    if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"]) {
-                        [folderMP3s addObject:fullPath];
+                    NSString *canonical = [self canonicalInputPath:fullPath];
+                    if (isDir && [self isPath:canonical insideOutputRoot:configuredOutputRoot]) {
+                        [enumerator skipDescendants];
+                    } else if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"] &&
+                               ![self isPath:canonical insideOutputRoot:configuredOutputRoot] &&
+                               ![seenPaths containsObject:canonical]) {
+                        [seenPaths addObject:canonical];
+                        [folderMP3s addObject:canonical];
                     }
                 }
             }
@@ -1091,6 +1155,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                 self.applyDone = NO;
                 self.lastApplySummary = nil;
                 self.outputRoot = nil;
+                self.openOutputBtn.hidden = YES;
                 [self.applyBtn setEnabled:NO];
                 [self.removeBtn setEnabled:self.fileList.count > 0];
                 [self updateStatusForCount];
@@ -1129,6 +1194,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     self.applyDone = NO;
     self.lastApplySummary = nil;
     self.outputRoot = nil;
+    self.openOutputBtn.hidden = YES;
     [self.applyBtn setEnabled:NO];
     [self updateFilteredFileList];
 
@@ -1383,6 +1449,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                 self.applySummary = obj[@"summary"];
                 self.applyOutputPath = obj[@"output_path"];
                 self.applyReportPath = obj[@"report_path"];
+                self.outputRoot = self.applyOutputPath;
                 for (NSDictionary *row in obj[@"files"] ?: @[]) {
                     NSNumber *index = self.pathIndex[row[@"input_path"]];
                     if (index && index.unsignedIntegerValue < self.fileList.count) {
@@ -1614,6 +1681,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     self.dryRunDone = NO;
     self.applyDone = NO;
     self.lastApplySummary = nil;
+    self.openOutputBtn.hidden = YES;
     [self.applyBtn setEnabled:NO];
 }
 
@@ -2130,6 +2198,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     if (self.activeTask != nil) return;
     if (!self.fileList.count) return;
 
+    self.openOutputBtn.hidden = YES;
+    self.outputRoot = nil;
+
     NSMutableArray *args = [NSMutableArray array];
 
     if ([self.analysisCache[@"entries"] count]) {
@@ -2217,8 +2288,15 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     // Keep the file list intact so the user can review results or re-apply.
     self.applyDone = YES;
     self.dryRunDone = NO;
+    self.openOutputBtn.hidden = !self.outputRoot.length;
     [self updateFilteredFileList];
     [self updateStatusForCount];
+}
+
+- (void)openOutputFolder:(id)sender {
+    (void)sender;
+    if (!self.outputRoot.length) return;
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.outputRoot]];
 }
 
 // ---------------------------------------------------------------------------

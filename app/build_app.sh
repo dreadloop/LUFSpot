@@ -157,8 +157,11 @@ if command -v codesign >/dev/null 2>&1; then
   echo "==> Ad-hoc signing"
   find "$APP" -type d -name __pycache__ -prune -exec rm -rf {} +
   find "$APP" -type f -name '*.pyc' -delete
-  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || \
-    echo "    (codesign unavailable/written; run 'xattr -dr com.apple.quarantine LUFSpot.app' if Gatekeeper blocks)"
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict "$APP"
+else
+  echo "ERROR: codesign is required to build LUFSpot.app on macOS." >&2
+  exit 1
 fi
 
 echo "Built $APP"

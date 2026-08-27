@@ -163,5 +163,3 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.integration)
         else:
             item.add_marker(pytest.mark.unit)
-        if "test_properties.py" in item.nodeid:
-            item.add_marker(pytest.mark.slow)

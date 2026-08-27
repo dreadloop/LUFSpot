@@ -11,6 +11,16 @@ set -euo pipefail
 
 echo "==> LUFSpot setup"
 
+# The backend intentionally uses Python 3.10 language/runtime features.  Check
+# this before installing anything so older stock developer-tool Pythons fail
+# with an actionable message instead of an import traceback on first launch.
+if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+  detected="$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null || echo "not found")"
+  echo "ERROR: LUFSpot requires Python 3.10 or newer (found: $detected)." >&2
+  echo "Install a current Python 3 with Homebrew, then re-run this script." >&2
+  exit 1
+fi
+
 # 1. Homebrew must be present.
 if ! command -v brew >/dev/null 2>&1; then
   echo "ERROR: Homebrew is not installed." >&2
@@ -21,8 +31,10 @@ echo "    Homebrew: $(brew --prefix)"
 
 # 2. Install any missing dependencies.
 for pkg in ffmpeg mp3rgain librsvg; do
-  if command -v "$pkg" >/dev/null 2>&1; then
-    echo "    $pkg: already installed ($(command -v $pkg))"
+  binary="$pkg"
+  if [ "$pkg" = "librsvg" ]; then binary="rsvg-convert"; fi
+  if command -v "$binary" >/dev/null 2>&1; then
+    echo "    $pkg: already installed ($(command -v "$binary"))"
   else
     echo "    Installing $pkg ..."
     brew install "$pkg"
@@ -36,9 +48,9 @@ ffprobe -hide_banner -version >/dev/null 2>&1 || { echo "ERROR: ffprobe failed t
 mp3rgain --version >/dev/null 2>&1 || { echo "ERROR: mp3rgain failed to run" >&2; exit 1; }
 rsvg-convert --version >/dev/null 2>&1 || { echo "ERROR: rsvg-convert failed to run" >&2; exit 1; }
 
-echo "    ffmpeg  : $(ffmpeg -version 2>&1 | head -1)"
-echo "    mp3rgain: $(mp3rgain --version 2>&1 | head -1)"
-echo "    librsvg : $(rsvg-convert --version 2>&1 | head -1)"
+echo "    ffmpeg  : $(ffmpeg -version 2>&1 | sed -n '1p')"
+echo "    mp3rgain: $(mp3rgain --version 2>&1 | sed -n '1p')"
+echo "    librsvg : $(rsvg-convert --version 2>&1 | sed -n '1p')"
 python3 -m pip --version >/dev/null 2>&1 || {
   echo "ERROR: Python 3 with pip is required to bundle the metadata verifier." >&2
   exit 1
