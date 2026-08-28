@@ -25,6 +25,7 @@ def elapsed(callable_):
 
 def main():
     tools = C.find_tools()
+    duration_seconds = 30
     with tempfile.TemporaryDirectory(prefix="lufspot_bench_") as temp:
         root = Path(temp)
         sources = []
@@ -33,7 +34,8 @@ def main():
             subprocess.run(
                 [
                     tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=44100",
+                    "-f", "lavfi", "-i",
+                    f"sine=frequency=440:duration={duration_seconds}:sample_rate=44100",
                     "-af", f"volume={volume}", "-c:a", "libmp3lame", "-b:a", "192k",
                     str(source),
                 ],
@@ -41,6 +43,10 @@ def main():
                 env=tools["env"],
             )
             sources.append(str(source))
+
+        fingerprint_seconds, _ = elapsed(
+            lambda: [C.input_fingerprint(source) for source in sources]
+        )
 
         analyze_seconds, (preview, _) = elapsed(
             lambda: C.preview_paths(sources, tools, output_root=str(root / "preview"))
@@ -59,9 +65,10 @@ def main():
         )
         print(json.dumps({
             "tracks": len(sources),
-            "duration_seconds_each": 3,
+            "duration_seconds_each": duration_seconds,
             "workers": min(max(1, ((os.cpu_count() or 2) + 1) // 2), len(sources), 4),
             "analyze_seconds": round(analyze_seconds, 3),
+            "fingerprint_seconds": round(fingerprint_seconds, 3),
             "apply_cached_seconds": round(cached_seconds, 3),
             "apply_uncached_seconds": round(uncached_seconds, 3),
             "cache_saved_seconds": round(uncached_seconds - cached_seconds, 3),

@@ -1,8 +1,13 @@
 # Performance
 
-Run `python3 tools/benchmark.py` to generate four temporary 3-second 192 kbps
-MP3 fixtures and compare cached and uncached Apply paths. The benchmark writes
-only beneath the system temporary directory.
+Run `python3 tools/benchmark.py` to generate four temporary 30-second 192 kbps
+MP3 fixtures and compare cached and uncached Apply paths. It also reports the
+standalone SHA-256 fingerprint cost so cache-validation I/O remains visible.
+The benchmark writes only beneath the system temporary directory.
+
+Full-file ffmpeg analysis and decoded verification use a deadline of twice the
+probed media duration, with a five-minute minimum. Short probes and tools keep
+the five-minute fixed deadline; missing or invalid durations use that default.
 
 The default batch policy uses half the logical CPUs, capped at four workers.
 Each worker can launch CPU- and I/O-heavy ffmpeg decodes, so higher fan-out was

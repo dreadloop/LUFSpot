@@ -29,6 +29,12 @@ test -n "$VERSION"
 # silently degrades based on whichever Python happens to launch the app.
 python3 -m pip install --disable-pip-version-check --no-compile \
   --requirement "$ROOT/requirements-runtime.txt" --target "$VENDOR"
+rm -rf "$VENDOR/bin" "$VENDOR/share"
+find "$VENDOR" -type d -name __pycache__ -prune -exec rm -rf {} +
+test -d "$VENDOR/mutagen"
+test ! -d "$VENDOR/bin"
+test ! -d "$VENDOR/share"
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$VENDOR" python3 -c 'import mutagen'
 
 # Build a complete .icns from the vector source.
 ICONSET="$CONTENTS/Resources/appicon.iconset"

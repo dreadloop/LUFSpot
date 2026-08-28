@@ -17,7 +17,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import <QuartzCore/QuartzCore.h>
 
-static const NSInteger LUFSpotWorkerProtocolVersion = 1;
+static const NSInteger LUFSpotWorkerProtocolVersion = 2;
 static const NSUInteger LUFSpotMaxEventBytes = 64 * 1024 * 1024;
 static const NSUInteger LUFSpotMaxDiagnosticBytes = 64 * 1024;
 
@@ -295,6 +295,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     @property (nonatomic, strong) NSMutableArray<FileEntry *> *fileList;
     @property (nonatomic, strong) NSMutableArray<FileEntry *> *filteredFileList;
     @property (nonatomic, strong) NSMutableSet<NSString *> *pathSet;
+    @property (nonatomic, strong) NSMutableSet *fileIdentitySet;
     @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *pathIndex;
     @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *nameIndex;
     @property (nonatomic, assign) BOOL dryRunDone;
@@ -464,6 +465,11 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         NSString *customRoot = [self.defaultOutputDirectory stringByAppendingPathComponent:@"Normalized Audio"];
         rootsToCheck = [rootsToCheck arrayByAddingObject:customRoot];
     }
+    NSString *activeRoot = [[NSUserDefaults standardUserDefaults]
+        stringForKey:@"LUFSpotActiveOutputRoot"];
+    if (activeRoot.length && ![rootsToCheck containsObject:activeRoot]) {
+        rootsToCheck = [rootsToCheck arrayByAddingObject:activeRoot];
+    }
     
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSFileManager *fm = [[NSFileManager alloc] init];
@@ -479,6 +485,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                     [fm removeItemAtURL:u error:nil];
                 }
             }
+        }
+        if (activeRoot.length) {
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"LUFSpotActiveOutputRoot"];
         }
     });
 }
@@ -676,6 +685,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
     self.fileList = [NSMutableArray array];
     self.pathSet = [NSMutableSet set];
+    self.fileIdentitySet = [NSMutableSet set];
     self.pathIndex = [NSMutableDictionary dictionary];
     self.dryRunDone = NO;
     self.applyDone = NO;
@@ -1071,16 +1081,55 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 // ---------------------------------------------------------------------------
 
 - (BOOL)alreadyHasFile:(NSString *)path {
-    return [self.pathSet containsObject:path];
+    id identity = [self fileIdentityForPath:path];
+    return (identity && [self.fileIdentitySet containsObject:identity]) ||
+           [self.pathSet containsObject:path];
 }
 
 - (NSString *)canonicalInputPath:(NSString *)path {
     return [[path stringByStandardizingPath] stringByResolvingSymlinksInPath];
 }
 
+- (id)fileIdentityForPath:(NSString *)path {
+    NSURL *url = [NSURL fileURLWithPath:[self canonicalInputPath:path]];
+    id identifier = nil;
+    NSError *error = nil;
+    if ([url getResourceValue:&identifier forKey:NSURLFileResourceIdentifierKey error:&error] &&
+        identifier) {
+        return identifier;
+    }
+    NSNumber *caseSensitive = nil;
+    [url getResourceValue:&caseSensitive
+                   forKey:NSURLVolumeSupportsCaseSensitiveNamesKey
+                    error:nil];
+    NSString *fallback = [self canonicalInputPath:path];
+    if (![caseSensitive boolValue]) {
+        fallback = fallback.precomposedStringWithCanonicalMapping.lowercaseString;
+    }
+    return [@"path:" stringByAppendingString:fallback];
+}
+
 - (BOOL)isPath:(NSString *)path insideOutputRoot:(NSString *)outputRoot {
-    return [path isEqualToString:outputRoot] ||
-           [path hasPrefix:[outputRoot stringByAppendingString:@"/"]];
+    NSURL *pathURL = [NSURL fileURLWithPath:[self canonicalInputPath:path]];
+    NSURL *rootURL = [NSURL fileURLWithPath:[self canonicalInputPath:outputRoot]];
+    NSURLRelationship relationship = NSURLRelationshipOther;
+    if ([[NSFileManager defaultManager] getRelationship:&relationship
+                                       ofDirectoryAtURL:rootURL
+                                              toItemAtURL:pathURL
+                                                   error:nil]) {
+        return relationship == NSURLRelationshipSame || relationship == NSURLRelationshipContains;
+    }
+    id pathIdentity = [self fileIdentityForPath:path];
+    id rootIdentity = [self fileIdentityForPath:outputRoot];
+    if ([pathIdentity isKindOfClass:[NSString class]] &&
+        [rootIdentity isKindOfClass:[NSString class]]) {
+        NSString *pathKey = pathIdentity;
+        NSString *rootKey = rootIdentity;
+        if (![pathKey hasPrefix:@"path:"] || ![rootKey hasPrefix:@"path:"]) return NO;
+        return [pathKey isEqualToString:rootKey] ||
+               [pathKey hasPrefix:[rootKey stringByAppendingString:@"/"]];
+    }
+    return NO;
 }
 
 - (void)rebuildPathIndex {
@@ -1112,7 +1161,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     }
 
     if (!self.pathSet) self.pathSet = [NSMutableSet set];
+    if (!self.fileIdentitySet) self.fileIdentitySet = [NSMutableSet set];
     NSSet<NSString *> *existingPaths = [self.pathSet copy];
+    NSSet *existingIdentities = [self.fileIdentitySet copy];
     NSString *configuredOutputRoot = [self canonicalInputPath:
         [self.defaultOutputDirectory stringByAppendingPathComponent:@"Normalized Audio"]];
 
@@ -1124,6 +1175,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
             NSMutableArray *filePaths = [NSMutableArray array];
             NSMutableArray *dirPaths = [NSMutableArray array];
             NSMutableSet<NSString *> *seenPaths = [NSMutableSet setWithSet:existingPaths];
+            NSMutableSet *seenIdentities = [NSMutableSet setWithSet:existingIdentities];
 
             for (NSString *path in files) {
                 BOOL isDir = NO;
@@ -1139,10 +1191,13 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
             NSMutableArray *mp3Files = [NSMutableArray array];
             for (NSString *path in filePaths) {
                 NSString *canonical = [self canonicalInputPath:path];
+                id identity = [self fileIdentityForPath:canonical];
                 if ([[canonical pathExtension].lowercaseString isEqualToString:@"mp3"] &&
                     ![self isPath:canonical insideOutputRoot:configuredOutputRoot] &&
-                    ![seenPaths containsObject:canonical]) {
+                    ![seenPaths containsObject:canonical] &&
+                    ![seenIdentities containsObject:identity]) {
                     [seenPaths addObject:canonical];
+                    if (identity) [seenIdentities addObject:identity];
                     [mp3Files addObject:canonical];
                 }
             }
@@ -1157,12 +1212,15 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                     NSString *fullPath = [folderPath stringByAppendingPathComponent:fileName];
                     [fm fileExistsAtPath:fullPath isDirectory:&isDir];
                     NSString *canonical = [self canonicalInputPath:fullPath];
+                    id identity = [self fileIdentityForPath:canonical];
                     if (isDir && [self isPath:canonical insideOutputRoot:configuredOutputRoot]) {
                         [enumerator skipDescendants];
                     } else if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"] &&
                                ![self isPath:canonical insideOutputRoot:configuredOutputRoot] &&
-                               ![seenPaths containsObject:canonical]) {
+                               ![seenPaths containsObject:canonical] &&
+                               ![seenIdentities containsObject:identity]) {
                         [seenPaths addObject:canonical];
+                        if (identity) [seenIdentities addObject:identity];
                         [folderMP3s addObject:canonical];
                     }
                 }
@@ -1173,12 +1231,14 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                     if (![self alreadyHasFile:path]) {
                         [self.fileList addObject:[FileEntry withPath:path]];
                         [self.pathSet addObject:path];
+                        [self.fileIdentitySet addObject:[self fileIdentityForPath:path]];
                     }
                 }
                 for (NSString *path in folderMP3s) {
                     if (![self alreadyHasFile:path]) {
                         [self.fileList addObject:[FileEntry withPath:path]];
                         [self.pathSet addObject:path];
+                        [self.fileIdentitySet addObject:[self fileIdentityForPath:path]];
                     }
                 }
                 [self rebuildPathIndex];
@@ -1217,6 +1277,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     [fileListIndices enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
         (void)stop;
         [self.pathSet removeObject:self.fileList[idx].path];
+        [self.fileIdentitySet removeObject:[self fileIdentityForPath:self.fileList[idx].path]];
     }];
     [self.fileList removeObjectsAtIndexes:fileListIndices];
     [self rebuildPathIndex];
@@ -1372,6 +1433,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         self.taskErrorBuffer = nil;
         self.activeOperation = nil;
         self.activeRequestPaths = nil;
+        if (!isDryRun) {
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"LUFSpotActiveOutputRoot"];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf setBusy:NO];
             [weakSelf alertWithTitle:@"LUFSpot \u2014 error"
@@ -1507,19 +1571,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                 self.applyOutputPath = obj[@"output_path"];
                 self.applyReportPath = obj[@"report_path"];
                 self.outputRoot = self.applyOutputPath;
-                for (NSDictionary *row in obj[@"files"] ?: @[]) {
-                    NSNumber *index = self.pathIndex[row[@"input_path"]];
-                    if (index && index.unsignedIntegerValue < self.fileList.count) {
-                        FileEntry *entry = self.fileList[index.unsignedIntegerValue];
-                        entry.outputPath = row[@"output_path"] ?: @"";
-                        entry.reason = row[@"reason"] ?: @"";
-                        entry.warnings = row[@"warnings"] ?: @"";
-                        entry.resultingLufs = row[@"resulting_lufs"] ?: @"";
-                        entry.resultingTruePeak = row[@"resulting_tp"] ?: @"";
-                        if (entry.resultingLufs.length) entry.lufs = entry.resultingLufs;
-                        if (entry.resultingTruePeak.length) entry.truePeak = entry.resultingTruePeak;
-                    }
-                }
             }
         } else if ([type isEqualToString:@"fatal_error"]) {
             if (self.terminalEventReceived) self.workerProtocolError = @"Worker emitted more than one terminal event.";
@@ -1608,6 +1659,13 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         e.resultingLufs = @"";
         e.resultingTruePeak = @"";
         e.analyzed = YES;
+        NSDictionary *cacheEntry = dict[@"analysis_cache_entry"];
+        if ([cacheEntry isKindOfClass:[NSDictionary class]]) {
+            NSMutableDictionary *entries = [NSMutableDictionary dictionaryWithDictionary:
+                self.analysisCache[@"entries"] ?: @{}];
+            entries[inputPath] = cacheEntry;
+            self.analysisCache = @{@"version": @1, @"entries": entries};
+        }
     } else {
         NSString *st = row[@"status"] ?: @"";
         if (st.length) e.status = st;
@@ -1717,6 +1775,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         }
         NSString *applySummaryCopy = [self.applySummary copy];
         self.lastApplySummary = applySummaryCopy;
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"LUFSpotActiveOutputRoot"];
         [self showResult:outStr ? outStr : @"(no output)"];
     } else {
         [self resetInFlightStatus];
@@ -1755,6 +1814,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
             }
         }
     }
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"LUFSpotActiveOutputRoot"];
     self.statusLabel.stringValue = @"Cancelled \u2014 normalization interrupted";
     self.dryRunDone = NO;
     self.applyDone = NO;
@@ -2222,35 +2282,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 }
 
 - (void)handleDryRunResultFromDict:(NSDictionary *)dict {
-    NSArray *files = dict[@"files"];
     self.outputRoot = dict[@"output_path"];
-    NSDictionary *newCache = dict[@"analysis_cache"];
-    if ([newCache[@"entries"] isKindOfClass:[NSDictionary class]]) {
-        NSMutableDictionary *entries = [NSMutableDictionary dictionaryWithDictionary:self.analysisCache[@"entries"] ?: @{}];
-        [entries addEntriesFromDictionary:newCache[@"entries"]];
-        self.analysisCache = @{@"version": newCache[@"version"] ?: @1, @"entries": entries};
-    }
-
-    // Match results back to fileList by input_path
-    NSMutableDictionary *lookup = [NSMutableDictionary dictionary];
-    for (NSDictionary *f in files) {
-        lookup[f[@"input_path"]] = f;
-    }
-
-    for (FileEntry *e in self.fileList) {
-        NSDictionary *info = lookup[e.path];
-        if (info) {
-            e.lufs = info[@"original_lufs"] ?: @"";
-            e.truePeak = info[@"original_tp"] ?: @"";
-            e.gain = info[@"actual_mp3_gain_db"] ?: @"";
-            e.status = info[@"status"] ?: @"";
-            e.reason = info[@"reason"] ?: @"";
-            e.warnings = info[@"warnings"] ?: @"";
-            e.resultingLufs = @"";
-            e.resultingTruePeak = @"";
-            e.analyzed = YES;
-        }
-    }
 
     self.applyDone = NO;
     self.lastApplySummary = nil;
@@ -2335,6 +2367,14 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         @"output_dir": outputDir ?: [NSNull null],
     } mutableCopy];
     if ([self.analysisCache[@"entries"] count]) request[@"analysis_cache"] = self.analysisCache;
+    NSString *outputBase = outputDir ?: self.defaultOutputDirectory;
+    NSString *activeOutputRoot = outputBase.length ?
+        [[outputBase stringByAppendingPathComponent:@"Normalized Audio"] stringByStandardizingPath] : nil;
+    if (activeOutputRoot.length) {
+        [[NSUserDefaults standardUserDefaults] setObject:activeOutputRoot
+                                                  forKey:@"LUFSpotActiveOutputRoot"];
+        self.outputRoot = activeOutputRoot;
+    }
     [self launchWorkerWithRequest:request isDryRun:NO];
 }
 

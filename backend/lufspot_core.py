@@ -30,18 +30,21 @@ from __future__ import annotations
 
 import concurrent.futures
 import csv
+import errno
 import hashlib
 import itertools
 import json
 import math
 import os
 import re
+import selectors
 import shutil
 import signal
 import struct
 import subprocess
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -96,6 +99,7 @@ BITRATE_TOL_BPS = 0
 
 # Maximum number of characters kept from a subprocess error message.
 ERROR_SNIPPET_LEN = 600
+SHORT_TOOL_TIMEOUT_SECONDS = 300
 
 HOMEBREW_PATHS = [
     "/opt/homebrew/bin",
@@ -185,6 +189,21 @@ class ToolError(Exception):
     """Raised when a required external tool is missing or misbehaves."""
 
 
+def _filesystem_tool_error(action, exc):
+    """Translate common filesystem failures without exposing opaque errno text."""
+    if exc.errno == errno.ENOSPC:
+        message = "Disk full — free space or choose another output folder"
+    elif exc.errno == errno.ENAMETOOLONG:
+        message = "Filename too long — shorten the file or folder names"
+    elif exc.errno in (errno.EACCES, errno.EPERM):
+        message = "Permission denied — choose a writable output folder"
+    elif exc.errno == errno.EROFS:
+        message = "Output volume is read-only — choose another output folder"
+    else:
+        message = f"{action}: {exc}"
+    return ToolError(message)
+
+
 # ---------------------------------------------------------------------------
 # Tool discovery
 # ---------------------------------------------------------------------------
@@ -220,10 +239,32 @@ def find_tools() -> dict[str, str | dict[str, str]]:
     return tools
 
 
-def _run(tools, cmd, timeout=300, **kw):
-    return subprocess.run(
-        cmd, env=tools["env"], capture_output=True, timeout=timeout, **kw
-    )
+def _duration_timeout(duration):
+    """Return a bounded minimum deadline for a full-file audio operation."""
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        if math.isfinite(duration) and duration > 0:
+            return max(SHORT_TOOL_TIMEOUT_SECONDS, int(math.ceil(duration * 2)))
+    return SHORT_TOOL_TIMEOUT_SECONDS
+
+
+def _max_audio_duration(*values):
+    durations = [
+        value for value in values
+        if isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    ]
+    return max(durations) if durations else None
+
+
+def _run(tools, cmd, timeout=SHORT_TOOL_TIMEOUT_SECONDS, operation="tool", **kw):
+    try:
+        return subprocess.run(
+            cmd, env=tools["env"], capture_output=True, timeout=timeout, **kw
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ToolError(f"{operation} timed out after {timeout} seconds") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +299,7 @@ def _probe_all(path, tools):
     """
     cmd = [
         tools["ffprobe"], "-v", "error",
-        "-show_entries", "stream=codec_name,sample_rate,bit_rate,codec_type,disposition,attached_pic",
+        "-show_entries", "stream=codec_name,sample_rate,bit_rate,codec_type,disposition,attached_pic:format=duration:format_tags",
         "-show_format",
         "-of", "json", path,
     ]
@@ -278,11 +319,20 @@ def _probe_all(path, tools):
                 has_artwork = True
         elif s.get("codec_type") == "video":
             has_artwork = True
-    fmt_tags = (data.get("format") or {}).get("tags") or {}
+    fmt = data.get("format") or {}
+    fmt_tags = fmt.get("tags") or {}
+    duration: float | None
+    try:
+        duration = float(str(fmt.get("duration")))
+        if not math.isfinite(duration) or duration <= 0:
+            duration = None
+    except (TypeError, ValueError):
+        duration = None
     return {
         "codec": (audio or {}).get("codec_name"),
         "sample_rate": _safe_int(audio.get("sample_rate")) if audio else None,
         "bit_rate": _safe_int(audio.get("bit_rate")) if audio else None,
+        "duration": duration,
         "tags": {k.lower(): v for k, v in fmt_tags.items()},
         "has_artwork": has_artwork,
     }
@@ -292,13 +342,16 @@ def _probe_all(path, tools):
 # Analysis (audio is decoded to PCM only for measurement)
 # ---------------------------------------------------------------------------
 
-def measure_integrated_lufs(path, tools):
+def measure_integrated_lufs(path, tools, duration=None):
     """Integrated loudness (LUFS) via ffmpeg's BS.1770 loudnorm (analysis)."""
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-nostats", "-i", path,
         "-af", "loudnorm=print_format=json", "-f", "null", "-",
     ]
-    proc = _run(tools, cmd)
+    proc = _run(
+        tools, cmd, timeout=_duration_timeout(duration),
+        operation="integrated loudness analysis",
+    )
     if proc.returncode != 0:
         snippet = proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
         raise ToolError(
@@ -314,7 +367,7 @@ def measure_integrated_lufs(path, tools):
     return float(value)
 
 
-def measure_true_peak(path, tools, mult=4, sr=None):
+def measure_true_peak(path, tools, mult=4, sr=None, duration=None):
     """Independent true-peak estimate: oversample then measure peak.
 
     This is intentionally a *different* ffmpeg code path from the loudnorm
@@ -343,7 +396,10 @@ def measure_true_peak(path, tools, mult=4, sr=None):
         tools["ffmpeg"], "-hide_banner", "-nostats", "-i", path,
         "-af", "aresample=%d,astats=metadata=1" % osr, "-f", "null", "-",
     ]
-    proc = _run(tools, cmd)
+    proc = _run(
+        tools, cmd, timeout=_duration_timeout(duration),
+        operation="true-peak analysis",
+    )
     text = proc.stderr.decode("utf-8", "replace")
 
     peaks = re.findall(r"Peak level dB:\s*([-\d.eE+inf]+)", text)
@@ -369,8 +425,9 @@ def analyze(path, tools, _probed_info=None):
     try:
         info = _probed_info or _probe_all(path, tools)
         sr = info["sample_rate"]
-        lufs = measure_integrated_lufs(path, tools)
-        tp = measure_true_peak(path, tools, sr=sr)
+        duration = info.get("duration")
+        lufs = measure_integrated_lufs(path, tools, duration=duration)
+        tp = measure_true_peak(path, tools, sr=sr, duration=duration)
         return {
             "ok": True,
             "integrated_lufs": lufs,
@@ -388,19 +445,23 @@ def analyze(path, tools, _probed_info=None):
         }
 
 
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def input_fingerprint(path):
     """Return a stable identity for safely reusing expensive analysis."""
     canonical = os.path.realpath(path)
     stat = os.stat(canonical)
-    digest = hashlib.sha256()
-    with open(canonical, "rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
     return {
         "canonical_path": canonical,
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
-        "sha256": digest.hexdigest(),
+        "sha256": _sha256(canonical),
     }
 
 
@@ -481,7 +542,14 @@ def cached_analysis_for(path, cache):
     if not isinstance(fingerprint, dict) or not isinstance(analysis, dict):
         return None
     try:
-        if fingerprint != input_fingerprint(path):
+        stat = os.stat(canonical)
+        if (
+            fingerprint.get("canonical_path") != canonical
+            or fingerprint.get("size") != stat.st_size
+            or fingerprint.get("mtime_ns") != stat.st_mtime_ns
+        ):
+            return None
+        if fingerprint.get("sha256") != _sha256(canonical):
             return None
     except OSError:
         return None
@@ -506,6 +574,15 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
         reason               human readable explanation
         warnings             list of warning strings
     """
+    if not isinstance(integrated_lufs, (int, float)) or isinstance(integrated_lufs, bool):
+        raise ValueError("integrated loudness must be a finite number")
+    if not math.isfinite(integrated_lufs):
+        raise ValueError("integrated loudness must be a finite number")
+    if not isinstance(true_peak_dbtp, (int, float)) or isinstance(true_peak_dbtp, bool):
+        raise ValueError("true peak must be finite or -inf")
+    if math.isnan(true_peak_dbtp) or true_peak_dbtp == float("inf"):
+        raise ValueError("true peak must be finite or -inf")
+
     # Silent/degenerate file: true peak is -inf, cannot measure peak safely.
     # Reject any positive gain (boosting) to avoid massive unsafe amplification.
     if true_peak_dbtp == float("-inf") or math.isinf(true_peak_dbtp):
@@ -690,28 +767,21 @@ def apply_lossless_gain(src, dst, steps, tools):
     dst_dir = os.path.dirname(dst) or "."
     try:
         os.makedirs(dst_dir, exist_ok=True)
-    except PermissionError as exc:
-        raise ToolError(
-            "Permission denied creating output directory: %s. "
-            "Choose a different output location in Settings." % exc
-        ) from exc
     except OSError as exc:
-        raise ToolError("Failed to create output directory: %s" % exc) from exc
+        raise _filesystem_tool_error("Failed to create output directory", exc) from exc
 
     try:
         fd, tmp = tempfile.mkstemp(suffix=".lufspot_tmp", dir=dst_dir)
         os.close(fd)
-    except PermissionError as exc:
-        raise ToolError(
-            "Permission denied writing to output folder: %s. "
-            "Choose a different output location in Settings." % exc
-        ) from exc
     except OSError as exc:
-        raise ToolError("Failed to create temporary file: %s" % exc) from exc
+        raise _filesystem_tool_error("Failed to create temporary file", exc) from exc
 
     _register_tmp(tmp)
     try:
-        shutil.copy2(src, tmp)
+        try:
+            shutil.copy2(src, tmp)
+        except OSError as exc:
+            raise _filesystem_tool_error("Failed to copy input", exc) from exc
         cmd = [tools["mp3rgain"], "-g", str(int(steps)), "-p", tmp]
         proc = _run(tools, cmd)
         if proc.returncode != 0:
@@ -738,7 +808,7 @@ def apply_lossless_gain(src, dst, steps, tools):
 
 
 
-def _decode_raw_stream(path, tools):
+def _decode_raw_stream(path, tools, duration=None):
     """Decode full audio to raw float32 PCM at native sample rate, yielding chunks.
 
     Yields (chunk_bytes, sample_rate) where chunk_bytes is a bytes object
@@ -749,26 +819,73 @@ def _decode_raw_stream(path, tools):
         "-f", "f32le", "-acodec", "pcm_f32le", "-",
     ]
     proc = subprocess.Popen(
-        cmd, env=tools["env"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        cmd, env=tools["env"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        bufsize=0,
     )
     if proc.stdout is None:
         raise ToolError("decode failed (no stdout)")
-    # Read and yield chunks of REENCODE_CHUNK_SAMPLES samples
+    stderr_buffer = bytearray()
+
+    def drain_stderr():
+        if proc.stderr is None:
+            return
+        while True:
+            data = proc.stderr.read(8192)
+            if not data:
+                return
+            remaining = ERROR_SNIPPET_LEN - len(stderr_buffer)
+            if remaining > 0:
+                stderr_buffer.extend(data[:remaining])
+
+    stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    # Read and yield chunks of REENCODE_CHUNK_SAMPLES samples.
     bytes_per_sample = 4
     chunk_size = REENCODE_CHUNK_SAMPLES * bytes_per_sample
+    deadline_seconds = _duration_timeout(duration)
+    deadline = time.monotonic() + deadline_seconds
+    selector = selectors.DefaultSelector()
+    selector.register(proc.stdout, selectors.EVENT_READ)
+    pending = bytearray()
     try:
-        while True:
-            chunk = proc.stdout.read(chunk_size)
-            if not chunk:
-                break
-            yield chunk
-        proc.wait(timeout=30)
+        stdout_open = True
+        while stdout_open:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ToolError(
+                    f"decoded-audio verification timed out after {deadline_seconds} seconds"
+                )
+            events = selector.select(timeout=min(0.25, remaining))
+            if not events:
+                if proc.poll() is not None:
+                    data = os.read(proc.stdout.fileno(), chunk_size)
+                    if data:
+                        pending.extend(data)
+                    stdout_open = False
+                continue
+            data = os.read(proc.stdout.fileno(), chunk_size)
+            if not data:
+                stdout_open = False
+            else:
+                pending.extend(data)
+                while len(pending) >= chunk_size:
+                    yield bytes(pending[:chunk_size])
+                    del pending[:chunk_size]
+        if pending:
+            yield bytes(pending)
+        remaining = max(0.01, deadline - time.monotonic())
+        proc.wait(timeout=remaining)
+        stderr_thread.join(timeout=1)
         if proc.returncode != 0:
-            stderr_text = ""
-            if proc.stderr is not None:
-                stderr_text = proc.stderr.read().decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+            stderr_text = stderr_buffer.decode("utf-8", "replace")
             raise ToolError("decode failed: " + stderr_text)
+    except subprocess.TimeoutExpired as exc:
+        raise ToolError(
+            f"decoded-audio verification timed out after {deadline_seconds} seconds"
+        ) from exc
     finally:
+        selector.close()
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -779,6 +896,7 @@ def _decode_raw_stream(path, tools):
         proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
+        stderr_thread.join(timeout=1)
 
 
 def _get_sample_rate(path, tools):
@@ -795,7 +913,7 @@ def _get_sample_rate(path, tools):
     return int(out.splitlines()[0])
 
 
-def no_reencode_detected(original, result, expected_gain_db, tools):
+def no_reencode_detected(original, result, expected_gain_db, tools, duration=None):
     """Confirm the change is pure multiplicative gain, i.e. no re-encode.
 
     Returns True if no re-encode detected, False if re-encode detected,
@@ -810,20 +928,26 @@ def no_reencode_detected(original, result, expected_gain_db, tools):
         if orig_sr != result_sr:
             return False  # Sample rate change = re-encode
         g = 10 ** (expected_gain_db / 20.0)
-        orig_stream = _decode_raw_stream(original, tools)
-        result_stream = _decode_raw_stream(result, tools)
-        for a_chunk, b_chunk in itertools.zip_longest(
-            orig_stream, result_stream, fillvalue=None
-        ):
-            if a_chunk is None or b_chunk is None:
-                return False
-            if len(a_chunk) != len(b_chunk) or len(a_chunk) % 4:
-                return False
-            a_floats = struct.iter_unpack("<f", a_chunk)
-            b_floats = struct.iter_unpack("<f", b_chunk)
-            for (a,), (b,) in zip(a_floats, b_floats, strict=True):
-                if abs(b - a * g) >= REENCODE_ABS_TOL:
+        orig_stream = _decode_raw_stream(original, tools, duration=duration)
+        result_stream = _decode_raw_stream(result, tools, duration=duration)
+        try:
+            for a_chunk, b_chunk in itertools.zip_longest(
+                orig_stream, result_stream, fillvalue=None
+            ):
+                if a_chunk is None or b_chunk is None:
                     return False
+                if len(a_chunk) != len(b_chunk) or len(a_chunk) % 4:
+                    return False
+                a_floats = struct.iter_unpack("<f", a_chunk)
+                b_floats = struct.iter_unpack("<f", b_chunk)
+                for (a,), (b,) in zip(a_floats, b_floats, strict=True):
+                    if abs(b - a * g) >= REENCODE_ABS_TOL:
+                        return False
+        finally:
+            for stream in (orig_stream, result_stream):
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
         return True
     except Exception:  # noqa: BLE001
         return None
@@ -984,7 +1108,8 @@ def verify(original, result, plan, tools, original_probe=None):
         checks["metadata_missing"] = missing
 
     reencode = no_reencode_detected(
-        original, result, plan["steps"] * STEP_DB, tools
+        original, result, plan["steps"] * STEP_DB, tools,
+        duration=_max_audio_duration(o_probe.get("duration"), r_probe.get("duration")),
     )
     checks["no_reencode"] = reencode is True
 
@@ -1066,7 +1191,12 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
     row["original_lufs"] = "%.2f" % a["integrated_lufs"]
     row["original_tp"] = "%.2f" % a["true_peak_dbtp"]
 
-    plan = choose_gain(a["integrated_lufs"], a["true_peak_dbtp"])
+    try:
+        plan = choose_gain(a["integrated_lufs"], a["true_peak_dbtp"])
+    except (TypeError, ValueError) as exc:
+        row["status"] = "FAILED"
+        row["warnings"] = "invalid audio analysis: " + str(exc)
+        return row, None, None, None
     row["ideal_gain_db"] = "%+.2f" % plan.ideal_gain_db
     row["peak_limited_max_gain_db"] = "%+.2f" % plan.peak_limited_max_db
     row["actual_mp3_gain_db"] = "%+.2f" % (plan.steps * STEP_DB)
@@ -1137,7 +1267,9 @@ def process_file(src, dst, tools, analysis_cache=None):
             pass
         _unregister_tmp(candidate)
         row["status"] = "FAILED"
-        row["warnings"] = "failed to publish verified output: %s" % exc
+        row["warnings"] = str(
+            _filesystem_tool_error("failed to publish verified output", exc)
+        )
         return row
     _unregister_tmp(candidate)
 
@@ -1219,7 +1351,47 @@ def _collect_items(paths, output_root_override=None):
         output_root = os.path.join(base, OUTPUT_FOLDER_NAME)
 
     output_real = os.path.realpath(output_root)
-    seen: set[str] = set()
+
+    def identity(path):
+        try:
+            stat = os.stat(path)
+            return (stat.st_dev, stat.st_ino)
+        except OSError:
+            return None
+
+    output_identity = identity(output_real)
+
+    def inside_output(path):
+        canonical = os.path.realpath(path)
+        if canonical == output_real or canonical.startswith(output_real + os.sep):
+            return True
+        if output_identity is None:
+            return False
+        current = canonical
+        while True:
+            if identity(current) == output_identity:
+                return True
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+
+    seen_identities: set[tuple[int, int]] = set()
+    seen_fallback_paths: set[str] = set()
+
+    def already_seen(path):
+        file_identity = identity(path)
+        if file_identity is not None:
+            if file_identity in seen_identities:
+                return True
+            seen_identities.add(file_identity)
+            return False
+        canonical = os.path.realpath(path)
+        if canonical in seen_fallback_paths:
+            return True
+        seen_fallback_paths.add(canonical)
+        return False
+
     for original in paths:
         p = os.path.abspath(original)
         if os.path.isdir(p):
@@ -1227,23 +1399,18 @@ def _collect_items(paths, output_root_override=None):
             for root, dirs, names in os.walk(p, followlinks=False):
                 dirs[:] = sorted(
                     d for d in dirs
-                    if os.path.realpath(os.path.join(root, d)) != output_real
-                    and not os.path.realpath(os.path.join(root, d)).startswith(output_real + os.sep)
+                    if not inside_output(os.path.join(root, d))
                 )
                 for name in sorted(names):
                     if name.endswith((".lufspot_tmp", ".lufspot_verify_tmp")):
                         continue
                     fp = os.path.join(root, name)
-                    canonical = os.path.realpath(fp)
-                    if canonical in seen or canonical == output_real or canonical.startswith(output_real + os.sep):
+                    if inside_output(fp) or already_seen(fp):
                         continue
-                    seen.add(canonical)
                     items.append((fp, cr))
         else:
             cr = os.path.dirname(p)
-            canonical = os.path.realpath(p)
-            if canonical not in seen:
-                seen.add(canonical)
+            if not inside_output(p) and not already_seen(p):
                 items.append((p, cr))
 
     return items, output_root
@@ -1389,12 +1556,15 @@ REPORT_COLUMNS = [
 
 
 def write_csv(report_path, rows):
-    os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
-    with open(report_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=REPORT_COLUMNS)
-        w.writeheader()
-        for row in rows:
-            w.writerow({key: row.get(key, "") for key in REPORT_COLUMNS})
+    try:
+        os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
+        with open(report_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=REPORT_COLUMNS)
+            w.writeheader()
+            for row in rows:
+                w.writerow({key: row.get(key, "") for key in REPORT_COLUMNS})
+    except OSError as exc:
+        raise _filesystem_tool_error("Failed to write report", exc) from exc
 
 
 def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:

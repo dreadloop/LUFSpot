@@ -3,10 +3,17 @@ LUFSpot.app/
 app/LUFSpot
 __pycache__/
 *.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+htmlcov/
+.coverage
 .DS_Store
 
 # Temp files from crash/interrupt
 *.lufspot_tmp
+*.lufspot_verify_tmp
 
 # Environment / secrets
 .env

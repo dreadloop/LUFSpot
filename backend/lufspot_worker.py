@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lufspot_core as C  # noqa: E402
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 OPERATIONS = {"check_dependencies", "analyze", "normalize"}
 
 
@@ -100,13 +100,14 @@ def run(request: dict[str, Any]) -> int:
 
     def emit_file_done(row, current, total):
         columns = C.PREVIEW_COLUMNS if operation == "analyze" else C.REPORT_COLUMNS
-        _emit(
-            operation,
-            "file_done",
-            current=current,
-            total=total,
-            row={key: value for key, value in row.items() if key in columns},
-        )
+        fields = {
+            "current": current,
+            "total": total,
+            "row": {key: value for key, value in row.items() if key in columns},
+        }
+        if operation == "analyze" and row.get("_analysis_cache_entry"):
+            fields["analysis_cache_entry"] = row["_analysis_cache_entry"]
+        _emit(operation, "file_done", **fields)
 
     if operation == "analyze":
         rows, output_root = C.preview_paths(
@@ -123,16 +124,7 @@ def run(request: dict[str, Any]) -> int:
             operation,
             "result",
             output_path=output_root,
-            files=[{key: row.get(key, "") for key in C.PREVIEW_COLUMNS} for row in rows],
             summary=counts,
-            analysis_cache={
-                "version": C.ANALYSIS_CACHE_VERSION,
-                "entries": {
-                    os.path.realpath(row["input_path"]): row["_analysis_cache_entry"]
-                    for row in rows
-                    if row.get("_analysis_cache_entry")
-                },
-            },
         )
         return 2 if counts.get("FAILED", 0) else 0
 
@@ -146,11 +138,23 @@ def run(request: dict[str, Any]) -> int:
         on_result=emit_file_done,
         output_root=output_dir,
     )
-    os.makedirs(output_root, exist_ok=True)
+    try:
+        os.makedirs(output_root, exist_ok=True)
+    except OSError as exc:
+        raise C._filesystem_tool_error("Failed to create report directory", exc) from exc
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    report_path = os.path.join(output_root, f"LUFSpot_report_{stamp}_{uuid.uuid4().hex[:8]}.csv")
-    C.write_csv(report_path, rows)
+    report_candidate = os.path.join(
+        output_root, f"LUFSpot_report_{stamp}_{uuid.uuid4().hex[:8]}.csv"
+    )
+    report_path: str | None = report_candidate
     counts, summary = C.summarize(rows)
+    report_error = None
+    try:
+        C.write_csv(report_candidate, rows)
+    except C.ToolError as exc:
+        report_path = None
+        report_error = str(exc)
+        summary += "; report not written: " + report_error
     _emit(
         operation,
         "result",
@@ -158,7 +162,7 @@ def run(request: dict[str, Any]) -> int:
         output_path=output_root,
         report_path=report_path,
         counts=counts,
-        files=[{key: row.get(key, "") for key in C.REPORT_COLUMNS} for row in rows],
+        report_error=report_error,
     )
     return 2 if counts.get("FAILED", 0) else 0
 

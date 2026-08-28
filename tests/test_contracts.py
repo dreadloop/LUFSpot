@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 from csv import DictReader
 from io import StringIO
 from pathlib import Path
@@ -21,7 +22,7 @@ import pytest
 
 def test_worker_request_accepts_absolute_unicode_and_flag_like_paths(tmp_path):
     request = W._validate_request({
-        "protocol_version": 1,
+        "protocol_version": 2,
         "operation": "analyze",
         "paths": [str(tmp_path / "--dry-run.mp3"), str(tmp_path / "canción.mp3")],
         "output_dir": None,
@@ -31,12 +32,12 @@ def test_worker_request_accepts_absolute_unicode_and_flag_like_paths(tmp_path):
 
 @pytest.mark.parametrize("worker_request, message", [
     ({}, "unsupported protocol"),
-    ({"protocol_version": 2, "operation": "analyze", "paths": ["/a"]}, "unsupported protocol"),
-    ({"protocol_version": 1, "operation": "other"}, "unknown operation"),
-    ({"protocol_version": 1, "operation": "analyze", "paths": []}, "requires at least one"),
-    ({"protocol_version": 1, "operation": "analyze", "paths": ["relative.mp3"]}, "absolute"),
-    ({"protocol_version": 1, "operation": "check_dependencies", "paths": ["/a"]}, "does not accept"),
-    ({"protocol_version": 1, "operation": "check_dependencies", "extra": True}, "unknown request field"),
+    ({"protocol_version": 1, "operation": "analyze", "paths": ["/a"]}, "unsupported protocol"),
+    ({"protocol_version": 2, "operation": "other"}, "unknown operation"),
+    ({"protocol_version": 2, "operation": "analyze", "paths": []}, "requires at least one"),
+    ({"protocol_version": 2, "operation": "analyze", "paths": ["relative.mp3"]}, "absolute"),
+    ({"protocol_version": 2, "operation": "check_dependencies", "paths": ["/a"]}, "does not accept"),
+    ({"protocol_version": 2, "operation": "check_dependencies", "extra": True}, "unknown request field"),
 ])
 def test_worker_rejects_invalid_requests(worker_request, message):
     with pytest.raises(W.RequestError, match=message):
@@ -58,6 +59,55 @@ def test_versioned_cache_rejects_changed_input(tmp_path):
     assert C.cached_analysis_for(str(source), cache) == analysis
     source.write_bytes(b"second")
     assert C.cached_analysis_for(str(source), cache) is None
+
+
+def test_cache_rejects_stat_mismatch_without_hashing(tmp_path):
+    source = tmp_path / "song.mp3"
+    source.write_bytes(b"first")
+    analysis = {
+        "ok": True, "integrated_lufs": -18.0, "true_peak_dbtp": -4.0,
+        "error": None, "probe_info": {"codec": "mp3"},
+    }
+    entry = C.make_analysis_cache_entry(str(source), analysis)
+    entry["fingerprint"]["size"] += 1
+    with patch.object(C, "_sha256", side_effect=AssertionError("must not hash")):
+        assert C.cached_analysis_for(str(source), {os.path.realpath(source): entry}) is None
+
+
+def test_cache_matching_stat_still_requires_sha256(tmp_path):
+    source = tmp_path / "song.mp3"
+    source.write_bytes(b"first")
+    analysis = {
+        "ok": True, "integrated_lufs": -18.0, "true_peak_dbtp": -4.0,
+        "error": None, "probe_info": {"codec": "mp3"},
+    }
+    entry = C.make_analysis_cache_entry(str(source), analysis)
+    with patch.object(C, "_sha256", return_value="0" * 64) as digest:
+        assert C.cached_analysis_for(str(source), {os.path.realpath(source): entry}) is None
+    digest.assert_called_once_with(os.path.realpath(source))
+
+
+@pytest.mark.parametrize("lufs,tp", [
+    (float("nan"), -4.0), (float("inf"), -4.0), (-18.0, float("nan")),
+    (-18.0, float("inf")),
+])
+def test_choose_gain_rejects_inconclusive_numbers(lufs, tp):
+    with pytest.raises(ValueError):
+        C.choose_gain(lufs, tp)
+
+
+def test_invalid_analysis_becomes_failed_row():
+    analysis = {
+        "ok": True, "integrated_lufs": -18.0, "true_peak_dbtp": float("nan"),
+        "error": None, "probe_info": {"codec": "mp3"},
+    }
+    with (
+        patch.object(C.os.path, "isfile", return_value=True),
+        patch.object(C, "analyze", return_value=analysis),
+    ):
+        row = C.preview_file("/song.mp3", "/out.mp3", {})
+    assert row["status"] == "FAILED"
+    assert "invalid audio analysis" in row["warnings"]
 
 
 def test_cache_schema_validation():
@@ -92,6 +142,37 @@ def test_collection_deduplicates_overlapping_and_symlinked_inputs(tmp_path):
     assert [os.path.realpath(path) for path, _ in items] == [os.path.realpath(song)]
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS filesystem spelling contract")
+def test_collection_deduplicates_unicode_and_case_spellings_of_same_file(tmp_path):
+    decomposed = unicodedata.normalize("NFD", "café.mp3")
+    source = tmp_path / decomposed
+    source.write_bytes(b"audio")
+    alternate_unicode = tmp_path / unicodedata.normalize("NFC", "café.mp3")
+    alternate_case = tmp_path / decomposed.upper()
+    if not alternate_unicode.exists() or not alternate_case.exists():
+        pytest.skip("test volume is case- or normalization-sensitive")
+    items, _ = C._collect_items([str(source), str(alternate_unicode), str(alternate_case)])
+    assert len(items) == 1
+
+
+def test_collection_keeps_distinct_files_with_distinct_identities(tmp_path):
+    first = tmp_path / "first.mp3"
+    second = tmp_path / "second.mp3"
+    first.write_bytes(b"same bytes")
+    second.write_bytes(b"same bytes")
+    items, _ = C._collect_items([str(first), str(second)])
+    assert [Path(path).name for path, _ in items] == ["first.mp3", "second.mp3"]
+
+
+def test_duration_timeout_policy():
+    assert C._duration_timeout(None) == 300
+    assert C._duration_timeout(float("nan")) == 300
+    assert C._duration_timeout(30) == 300
+    assert C._duration_timeout(200) == 400
+    assert C._max_audio_duration(None, float("nan"), -1) is None
+    assert C._max_audio_duration(30, 31.5) == 31.5
+
+
 def test_no_reencode_rejects_unequal_decoded_lengths():
     tools = {"env": {}}
     with (
@@ -99,6 +180,73 @@ def test_no_reencode_rejects_unequal_decoded_lengths():
         patch.object(C, "_decode_raw_stream", side_effect=[iter([b"\0" * 8]), iter([b"\0" * 4])]),
     ):
         assert C.no_reencode_detected("a", "b", 0.0, tools) is False
+
+
+def _fake_decoder(tmp_path, body):
+    script = tmp_path / "fake_ffmpeg.py"
+    script.write_text("#!/usr/bin/env python3\n" + body)
+    script.chmod(0o755)
+    return str(script)
+
+
+def test_decode_drains_large_stderr_without_deadlock(tmp_path):
+    decoder = _fake_decoder(
+        tmp_path,
+        "import os\n"
+        "os.write(2, b'x' * 200000)\n"
+        "os.write(1, b'\\0' * 16)\n",
+    )
+    chunks = list(C._decode_raw_stream("ignored.mp3", {"ffmpeg": decoder, "env": {}}))
+    assert chunks == [b"\0" * 16]
+
+
+def test_decode_nonzero_exit_preserves_bounded_diagnostic(tmp_path):
+    decoder = _fake_decoder(
+        tmp_path,
+        "import os, sys\n"
+        "os.write(2, b'useful diagnostic' + b'x' * 200000)\n"
+        "sys.exit(7)\n",
+    )
+    with pytest.raises(C.ToolError, match="useful diagnostic") as error:
+        list(C._decode_raw_stream("ignored.mp3", {"ffmpeg": decoder, "env": {}}))
+    assert len(str(error.value)) <= C.ERROR_SNIPPET_LEN + len("decode failed: ")
+
+
+def test_decode_timeout_terminates_child(tmp_path):
+    pid_path = tmp_path / "pid"
+    decoder = _fake_decoder(
+        tmp_path,
+        "import os, time\n"
+        "open(os.environ['FAKE_PID_PATH'], 'w').write(str(os.getpid()))\n"
+        "time.sleep(30)\n",
+    )
+    tools = {"ffmpeg": decoder, "env": {"FAKE_PID_PATH": str(pid_path)}}
+    with patch.object(C, "_duration_timeout", return_value=1):
+        with pytest.raises(C.ToolError, match="timed out after 1 seconds"):
+            list(C._decode_raw_stream("ignored.mp3", tools))
+    pid = int(pid_path.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_closing_decode_generator_terminates_child(tmp_path):
+    pid_path = tmp_path / "pid"
+    decoder = _fake_decoder(
+        tmp_path,
+        "import os, time\n"
+        "open(os.environ['FAKE_PID_PATH'], 'w').write(str(os.getpid()))\n"
+        "while True:\n"
+        " os.write(1, b'\\0' * 262144)\n"
+        " time.sleep(0.01)\n",
+    )
+    stream = C._decode_raw_stream(
+        "ignored.mp3", {"ffmpeg": decoder, "env": {"FAKE_PID_PATH": str(pid_path)}}
+    )
+    assert len(next(stream)) == C.REENCODE_CHUNK_SAMPLES * 4
+    stream.close()
+    pid = int(pid_path.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
 
 
 def test_verify_verdict_includes_every_structural_check():
@@ -305,7 +453,7 @@ def test_worker_rejects_command_line_use_and_malformed_stdin():
     assert proc.returncode == 1
     event = json.loads(proc.stdout)
     assert event["type"] == "fatal_error"
-    assert event["protocol_version"] == 1
+    assert event["protocol_version"] == 2
     assert "Usage:" not in proc.stdout
 
 
@@ -314,18 +462,18 @@ def test_dependency_check_success_is_structured(capsys):
         patch.object(W.C, "install_signal_handlers"),
         patch.object(W.C, "find_tools", return_value={}),
     ):
-        assert W.run({"protocol_version": 1, "operation": "check_dependencies"}) == 0
+        assert W.run({"protocol_version": 2, "operation": "check_dependencies"}) == 0
     captured = capsys.readouterr()
     assert captured.err == ""
     event = json.loads(captured.out)
     assert event == {
-        "protocol_version": 1, "operation": "check_dependencies", "type": "result", "ok": True
+        "protocol_version": 2, "operation": "check_dependencies", "type": "result", "ok": True
     }
 
 
 def test_dependency_check_failure_is_one_structured_error(capsys):
     with (
-        patch.object(W, "_read_request", return_value={"protocol_version": 1, "operation": "check_dependencies"}),
+        patch.object(W, "_read_request", return_value={"protocol_version": 2, "operation": "check_dependencies"}),
         patch.object(W.C, "install_signal_handlers"),
         patch.object(W.C, "find_tools", side_effect=C.ToolError("ffmpeg missing")),
     ):
@@ -364,13 +512,15 @@ def test_worker_analyze_streams_ordered_events_and_terminal_result(tmp_path, cap
         patch.object(W.C, "find_tools", return_value={}),
         patch.object(W.C, "preview_paths", side_effect=preview),
     ):
-        code = W.run({"protocol_version": 1, "operation": "analyze", "paths": [source]})
+        code = W.run({"protocol_version": 2, "operation": "analyze", "paths": [source]})
 
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert code == 0
     assert [event["type"] for event in events] == ["progress", "file_done", "result"]
-    assert all(event["protocol_version"] == 1 and event["operation"] == "analyze" for event in events)
-    assert events[-1]["analysis_cache"]["entries"][source] == cache_entry
+    assert all(event["protocol_version"] == 2 and event["operation"] == "analyze" for event in events)
+    assert events[1]["analysis_cache_entry"] == cache_entry
+    assert "files" not in events[-1]
+    assert "analysis_cache" not in events[-1]
 
 
 def test_worker_normalize_returns_result_and_exit_two_for_file_failure(tmp_path, capsys):
@@ -383,13 +533,33 @@ def test_worker_normalize_returns_result_and_exit_two_for_file_failure(tmp_path,
         patch.object(W.C, "find_tools", return_value={}),
         patch.object(W.C, "process_paths", return_value=([row], str(output))),
     ):
-        code = W.run({"protocol_version": 1, "operation": "normalize", "paths": [source]})
+        code = W.run({"protocol_version": 2, "operation": "normalize", "paths": [source]})
 
     event = json.loads(capsys.readouterr().out)
     assert code == 2
     assert event["type"] == "result"
     assert event["counts"]["FAILED"] == 1
+    assert "files" not in event
     assert Path(event["report_path"]).is_file()
+
+
+def test_worker_report_failure_is_a_structured_result(tmp_path, capsys):
+    source = str(tmp_path / "song.mp3")
+    output = tmp_path / "out"
+    row = {**C._blank_row(source, str(output / "song.mp3")), "status": "NORMALIZED"}
+    with (
+        patch.object(W.C, "install_signal_handlers"),
+        patch.object(W.C, "find_tools", return_value={}),
+        patch.object(W.C, "process_paths", return_value=([row], str(output))),
+        patch.object(W.C, "write_csv", side_effect=C.ToolError("Disk full")),
+    ):
+        code = W.run({"protocol_version": 2, "operation": "normalize", "paths": [source]})
+    event = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert event["type"] == "result"
+    assert event["report_path"] is None
+    assert event["report_error"] == "Disk full"
+    assert "report not written" in event["summary"]
 
 
 def test_core_import_does_not_replace_signal_handlers():
@@ -518,6 +688,9 @@ def test_appkit_uses_private_worker_protocol_without_temp_cache_bridge():
     assert "standardInput = inputPipe" in source
     assert '@"protocol_version"' in source
     assert '@"fatal_error"' in source
+    assert "LUFSpotWorkerProtocolVersion = 2" in source
+    assert '@"analysis_cache_entry"' in source
+    assert '@"LUFSpotActiveOutputRoot"' in source
     assert "analysisCachePath" not in source
     for removed_flag in ("--dry-run", "--progress", "--cache-json", "--output-dir", "--no-notify"):
         assert removed_flag not in source
