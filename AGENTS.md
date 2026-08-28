@@ -17,9 +17,10 @@
 - Cache documents are `{version: 1, entries: {...}}`. Each entry contains the
   canonical path, size, nanosecond mtime, SHA-256, complete analysis, and probe
   data. Never reuse it without revalidating the fingerprint.
-- The CLI emits JSON Lines: progress and `file_done` events on stderr, one final
-  `result` on stdout. AppKit must use returned `input_path`/`output_path` mappings
-  rather than reconstructing destinations.
+- The private worker accepts one versioned JSON request on stdin and emits
+  versioned JSON Lines on stdout, ending with exactly one `result` or
+  `fatal_error`. Stderr is diagnostic-only. AppKit must use returned
+  `input_path`/`output_path` mappings rather than reconstructing destinations.
 - Internal CSV/JSON status codes are stable. Translate them only at the UI edge.
 
 ## Commands

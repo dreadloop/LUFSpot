@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Private JSON-lines worker used only by the bundled LUFSpot AppKit app."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import sys
+import uuid
+from typing import Any, TextIO
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lufspot_core as C  # noqa: E402
+
+PROTOCOL_VERSION = 1
+OPERATIONS = {"check_dependencies", "analyze", "normalize"}
+
+
+class RequestError(ValueError):
+    """Raised when AppKit sends an invalid private-protocol request."""
+
+
+def _emit(operation: str, event_type: str, **fields: Any) -> None:
+    event = {
+        "protocol_version": PROTOCOL_VERSION,
+        "operation": operation,
+        "type": event_type,
+        **fields,
+    }
+    print(json.dumps(event, ensure_ascii=False), flush=True)
+
+
+def _read_request(stream: TextIO) -> dict[str, Any]:
+    try:
+        request = json.load(stream)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RequestError(f"invalid JSON request: {exc}") from exc
+    if not isinstance(request, dict):
+        raise RequestError("request must be a JSON object")
+    return request
+
+
+def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"protocol_version", "operation", "paths", "output_dir", "analysis_cache"}
+    unknown = set(request) - allowed
+    if unknown:
+        raise RequestError(f"unknown request field: {sorted(unknown)[0]}")
+    if request.get("protocol_version") != PROTOCOL_VERSION:
+        raise RequestError("unsupported protocol version")
+    operation = request.get("operation")
+    if operation not in OPERATIONS:
+        raise RequestError("unknown operation")
+
+    paths = request.get("paths", [])
+    if operation == "check_dependencies":
+        if paths:
+            raise RequestError("dependency check does not accept paths")
+    elif not isinstance(paths, list) or not paths:
+        raise RequestError(f"{operation} requires at least one path")
+    if not isinstance(paths, list) or any(not isinstance(path, str) or not os.path.isabs(path) for path in paths):
+        raise RequestError("paths must be absolute strings")
+
+    output_dir = request.get("output_dir")
+    if output_dir is not None and (not isinstance(output_dir, str) or not os.path.isabs(output_dir)):
+        raise RequestError("output_dir must be null or an absolute path")
+
+    cache = request.get("analysis_cache")
+    if cache is not None:
+        if operation != "normalize":
+            raise RequestError("analysis_cache is accepted only for normalize")
+        if not C.validate_analysis_cache_document(cache):
+            raise RequestError("analysis_cache has invalid structure")
+    return request
+
+
+def run(request: dict[str, Any]) -> int:
+    request = _validate_request(request)
+    operation = request["operation"]
+    C.install_signal_handlers()
+    tools = C.find_tools()
+    if operation == "check_dependencies":
+        _emit(operation, "result", ok=True)
+        return 0
+
+    paths = request["paths"]
+    output_dir = request.get("output_dir")
+
+    def emit_progress(current, total, path, status):
+        _emit(
+            operation,
+            "progress",
+            current=current,
+            total=total,
+            file=os.path.basename(path),
+            path=path,
+            status=status,
+        )
+
+    def emit_file_done(row, current, total):
+        columns = C.PREVIEW_COLUMNS if operation == "analyze" else C.REPORT_COLUMNS
+        _emit(
+            operation,
+            "file_done",
+            current=current,
+            total=total,
+            row={key: value for key, value in row.items() if key in columns},
+        )
+
+    if operation == "analyze":
+        rows, output_root = C.preview_paths(
+            paths,
+            tools,
+            on_progress=emit_progress,
+            on_result=emit_file_done,
+            output_root=output_dir,
+        )
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[row["status"]] = counts.get(row["status"], 0) + 1
+        _emit(
+            operation,
+            "result",
+            output_path=output_root,
+            files=[{key: row.get(key, "") for key in C.PREVIEW_COLUMNS} for row in rows],
+            summary=counts,
+            analysis_cache={
+                "version": C.ANALYSIS_CACHE_VERSION,
+                "entries": {
+                    os.path.realpath(row["input_path"]): row["_analysis_cache_entry"]
+                    for row in rows
+                    if row.get("_analysis_cache_entry")
+                },
+            },
+        )
+        return 2 if counts.get("FAILED", 0) else 0
+
+    cache_document = request.get("analysis_cache")
+    analysis_cache = cache_document["entries"] if cache_document else None
+    rows, output_root = C.process_paths(
+        paths,
+        tools,
+        on_progress=emit_progress,
+        analysis_cache=analysis_cache,
+        on_result=emit_file_done,
+        output_root=output_dir,
+    )
+    os.makedirs(output_root, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    report_path = os.path.join(output_root, f"LUFSpot_report_{stamp}_{uuid.uuid4().hex[:8]}.csv")
+    C.write_csv(report_path, rows)
+    counts, summary = C.summarize(rows)
+    _emit(
+        operation,
+        "result",
+        summary=summary,
+        output_path=output_root,
+        report_path=report_path,
+        counts=counts,
+        files=[{key: row.get(key, "") for key in C.REPORT_COLUMNS} for row in rows],
+    )
+    return 2 if counts.get("FAILED", 0) else 0
+
+
+def main() -> int:
+    operation = "unknown"
+    try:
+        request = _read_request(sys.stdin)
+        candidate_operation = request.get("operation")
+        if isinstance(candidate_operation, str):
+            operation = candidate_operation
+        return run(request)
+    except (RequestError, C.ToolError) as exc:
+        _emit(operation, "fatal_error", error=str(exc))
+        return 1
+    except Exception as exc:  # noqa: BLE001 - worker must terminate with one structured error
+        print(f"worker failure: {exc}", file=sys.stderr)
+        _emit(operation, "fatal_error", error=str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

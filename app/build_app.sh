@@ -20,11 +20,10 @@ mkdir -p "$MACOS" "$RES"
 
 # Copy backend into the bundle (single source of truth lives in backend/).
 cp "$ROOT/backend/lufspot_core.py" "$RES/lufspot_core.py"
-cp "$ROOT/backend/lufspot_cli.py"  "$RES/lufspot_cli.py"
+cp "$ROOT/backend/lufspot_worker.py" "$RES/lufspot_worker.py"
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/pyproject.toml" | head -1)"
 test -n "$VERSION"
-printf 'VERSION = "%s"\n' "$VERSION" > "$RES/_lufspot_version.py"
 
 # Bundle the small Python runtime dependency so metadata verification never
 # silently degrades based on whichever Python happens to launch the app.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -13,21 +14,33 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import lufspot_cli as CLI
 import lufspot_core as C
+import lufspot_worker as W
 import pytest
 
 
-def test_cli_parser_requires_values_and_supports_literal_flag_paths():
-    try:
-        CLI._parse_args(["--output-dir"])
-    except ValueError as exc:
-        assert "requires a path" in str(exc)
-    else:
-        raise AssertionError("missing option value was accepted")
-    parsed = CLI._parse_args(["--", "--dry-run", "song.mp3"])
-    assert parsed["dry_run"] is False
-    assert parsed["paths"] == ["--dry-run", "song.mp3"]
+def test_worker_request_accepts_absolute_unicode_and_flag_like_paths(tmp_path):
+    request = W._validate_request({
+        "protocol_version": 1,
+        "operation": "analyze",
+        "paths": [str(tmp_path / "--dry-run.mp3"), str(tmp_path / "canción.mp3")],
+        "output_dir": None,
+    })
+    assert request["paths"][0].endswith("--dry-run.mp3")
+
+
+@pytest.mark.parametrize("worker_request, message", [
+    ({}, "unsupported protocol"),
+    ({"protocol_version": 2, "operation": "analyze", "paths": ["/a"]}, "unsupported protocol"),
+    ({"protocol_version": 1, "operation": "other"}, "unknown operation"),
+    ({"protocol_version": 1, "operation": "analyze", "paths": []}, "requires at least one"),
+    ({"protocol_version": 1, "operation": "analyze", "paths": ["relative.mp3"]}, "absolute"),
+    ({"protocol_version": 1, "operation": "check_dependencies", "paths": ["/a"]}, "does not accept"),
+    ({"protocol_version": 1, "operation": "check_dependencies", "extra": True}, "unknown request field"),
+])
+def test_worker_rejects_invalid_requests(worker_request, message):
+    with pytest.raises(W.RequestError, match=message):
+        W._validate_request(worker_request)
 
 
 def test_versioned_cache_rejects_changed_input(tmp_path):
@@ -48,8 +61,10 @@ def test_versioned_cache_rejects_changed_input(tmp_path):
 
 
 def test_cache_schema_validation():
-    assert not CLI._validate_analysis_cache({})
-    assert not CLI._validate_analysis_cache({"version": C.ANALYSIS_CACHE_VERSION, "entries": {"x": {}}})
+    assert not C.validate_analysis_cache_document({})
+    assert not C.validate_analysis_cache_document(
+        {"version": C.ANALYSIS_CACHE_VERSION, "entries": {"x": {}}}
+    )
 
 
 def test_collection_excludes_existing_output_and_temp_files(tmp_path):
@@ -282,40 +297,99 @@ C.apply_lossless_gain(
                 pass
 
 
-def test_cli_help_is_black_box_stable():
+def test_worker_rejects_command_line_use_and_malformed_stdin():
     proc = subprocess.run(
-        [sys.executable, str(Path(CLI.__file__)), "--help"],
-        capture_output=True, text=True, check=False,
+        [sys.executable, str(Path(W.__file__)), "--help"],
+        input="not-json", capture_output=True, text=True, check=False,
     )
-    assert proc.returncode == 0
-    assert "--check-dependencies" in proc.stdout
+    assert proc.returncode == 1
+    event = json.loads(proc.stdout)
+    assert event["type"] == "fatal_error"
+    assert event["protocol_version"] == 1
+    assert "Usage:" not in proc.stdout
 
 
 def test_dependency_check_success_is_structured(capsys):
     with (
-        patch.object(CLI.C, "install_signal_handlers"),
-        patch.object(CLI.C, "find_tools", return_value={}),
-        patch.object(CLI, "_notify") as notify,
+        patch.object(W.C, "install_signal_handlers"),
+        patch.object(W.C, "find_tools", return_value={}),
     ):
-        assert CLI.main(["lufspot_cli.py", "--check-dependencies"]) == 0
+        assert W.run({"protocol_version": 1, "operation": "check_dependencies"}) == 0
     captured = capsys.readouterr()
     assert captured.err == ""
-    assert '"type": "dependencies"' in captured.out
-    notify.assert_not_called()
+    event = json.loads(captured.out)
+    assert event == {
+        "protocol_version": 1, "operation": "check_dependencies", "type": "result", "ok": True
+    }
 
 
 def test_dependency_check_failure_is_one_structured_error(capsys):
     with (
-        patch.object(CLI.C, "install_signal_handlers"),
-        patch.object(CLI.C, "find_tools", side_effect=C.ToolError("ffmpeg missing")),
-        patch.object(CLI, "_notify") as notify,
+        patch.object(W, "_read_request", return_value={"protocol_version": 1, "operation": "check_dependencies"}),
+        patch.object(W.C, "install_signal_handlers"),
+        patch.object(W.C, "find_tools", side_effect=C.ToolError("ffmpeg missing")),
     ):
-        assert CLI.main(["lufspot_cli.py", "--check-dependencies"]) == 1
+        assert W.main() == 1
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert '"type": "error"' in captured.err
-    assert '"error": "ffmpeg missing"' in captured.err
-    notify.assert_not_called()
+    assert captured.err == ""
+    event = json.loads(captured.out)
+    assert event["type"] == "fatal_error"
+    assert event["error"] == "ffmpeg missing"
+
+
+def test_worker_analyze_streams_ordered_events_and_terminal_result(tmp_path, capsys):
+    source = str(tmp_path / "song.mp3")
+    cache_entry = {
+        "fingerprint": {
+            "canonical_path": source, "size": 1, "mtime_ns": 1, "sha256": "a" * 64,
+        },
+        "analysis": {
+            "ok": True, "integrated_lufs": -18.0, "true_peak_dbtp": -4.0,
+            "error": None, "probe_info": {"codec": "mp3"},
+        },
+    }
+    row = {
+        **C._blank_row(source, str(tmp_path / "out.mp3")),
+        "status": "READY",
+        "_analysis_cache_entry": cache_entry,
+    }
+
+    def preview(paths, tools, on_progress, on_result, output_root):
+        on_progress(1, 1, paths[0], "processing")
+        on_result(row, 1, 1)
+        return [row], str(tmp_path / "out")
+
+    with (
+        patch.object(W.C, "install_signal_handlers"),
+        patch.object(W.C, "find_tools", return_value={}),
+        patch.object(W.C, "preview_paths", side_effect=preview),
+    ):
+        code = W.run({"protocol_version": 1, "operation": "analyze", "paths": [source]})
+
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert code == 0
+    assert [event["type"] for event in events] == ["progress", "file_done", "result"]
+    assert all(event["protocol_version"] == 1 and event["operation"] == "analyze" for event in events)
+    assert events[-1]["analysis_cache"]["entries"][source] == cache_entry
+
+
+def test_worker_normalize_returns_result_and_exit_two_for_file_failure(tmp_path, capsys):
+    source = str(tmp_path / "song.mp3")
+    output = tmp_path / "out"
+    row = {**C._blank_row(source, ""), "status": "FAILED", "warnings": "bad input"}
+
+    with (
+        patch.object(W.C, "install_signal_handlers"),
+        patch.object(W.C, "find_tools", return_value={}),
+        patch.object(W.C, "process_paths", return_value=([row], str(output))),
+    ):
+        code = W.run({"protocol_version": 1, "operation": "normalize", "paths": [source]})
+
+    event = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert event["type"] == "result"
+    assert event["counts"]["FAILED"] == 1
+    assert Path(event["report_path"]).is_file()
 
 
 def test_core_import_does_not_replace_signal_handlers():
@@ -339,15 +413,6 @@ def test_install_signal_handlers_is_explicit():
     installed = {call.args[0]: call.args[1] for call in install.call_args_list}
     assert installed[signal.SIGINT] is C.cleanup_inflight_tmps
     assert installed[signal.SIGTERM] is C.cleanup_inflight_tmps
-
-
-def test_cli_version_uses_installed_project_metadata():
-    project_version = next(
-        line.split('"')[1]
-        for line in (Path(__file__).parents[1] / "pyproject.toml").read_text().splitlines()
-        if line.startswith("version = ")
-    )
-    assert CLI.VERSION == project_version
 
 
 def test_appkit_source_contracts_use_current_status_vocabulary():
@@ -419,7 +484,9 @@ def test_build_and_ci_enable_warning_hygiene_and_bundle_project_version():
     ci = (root / ".github" / "workflows" / "ci.yml").read_text()
     assert "-Wall -Wextra -O2" in build
     assert "-Wall -Wextra -Werror app/main.m" in ci
-    assert '_lufspot_version.py' in build
+    assert "lufspot_worker.py" in build
+    assert "lufspot_cli.py" not in build
+    assert "_lufspot_version.py" not in build
     assert 'plutil -replace CFBundleVersion -string "$VERSION"' in build
     assert 'plutil -replace CFBundleShortVersionString -string "$VERSION"' in build
     assert "iconutil rejected the iconset; falling back to actool" in build
@@ -440,3 +507,17 @@ def test_setup_and_development_tooling_contracts():
     assert '"mutmut>=3.7,<4"' in project
     assert "pip install -e '.[dev]'" in makefile
     assert not (root / "requirements-dev.txt").exists()
+
+
+def test_appkit_uses_private_worker_protocol_without_temp_cache_bridge():
+    root = Path(__file__).parents[1]
+    source = (root / "app" / "main.m").read_text()
+    assert "lufspot_worker.py" in source
+    assert "lufspot_cli.py" not in source
+    assert "launchWorkerWithRequest" in source
+    assert "standardInput = inputPipe" in source
+    assert '@"protocol_version"' in source
+    assert '@"fatal_error"' in source
+    assert "analysisCachePath" not in source
+    for removed_flag in ("--dry-run", "--progress", "--cache-json", "--output-dir", "--no-notify"):
+        assert removed_flag not in source

@@ -85,8 +85,10 @@ make test-all          # complete suite, including property/stress tests
 bash app/build_app.sh  # build and validate LUFSpot.app
 ```
 
-The core is in `backend/lufspot_core.py`, the CLI/JSON-lines bridge is in
-`backend/lufspot_cli.py`, and the native AppKit application is in `app/main.m`.
+The core is in `backend/lufspot_core.py`, the private app-worker bridge is in
+`backend/lufspot_worker.py`, and the native AppKit application is in `app/main.m`.
+The worker protocol is an internal implementation detail; LUFSpot does not
+provide or support a command-line interface.
 See `AGENTS.md` for invariants and safe agentic-development guidance.
 
 ## Limitations

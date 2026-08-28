@@ -405,7 +405,7 @@ def input_fingerprint(path):
 
 
 def make_analysis_cache_entry(path, analysis):
-    """Build the versioned cache entry shared by CLI and AppKit."""
+    """Build the versioned cache entry shared by the worker and AppKit."""
     return {
         "fingerprint": input_fingerprint(path),
         "analysis": {
@@ -416,6 +416,56 @@ def make_analysis_cache_entry(path, analysis):
             "probe_info": analysis.get("probe_info"),
         },
     }
+
+
+def validate_analysis_cache_document(cache):
+    """Return whether *cache* is a complete versioned analysis-cache document."""
+    if not isinstance(cache, dict) or cache.get("version") != ANALYSIS_CACHE_VERSION:
+        return False
+    entries = cache.get("entries")
+    if not isinstance(entries, dict):
+        return False
+    for path, entry in entries.items():
+        if not isinstance(path, str) or not os.path.isabs(path) or not isinstance(entry, dict):
+            return False
+        fingerprint = entry.get("fingerprint")
+        analysis = entry.get("analysis")
+        if not isinstance(fingerprint, dict) or not isinstance(analysis, dict):
+            return False
+        if not all(key in fingerprint for key in ("canonical_path", "size", "mtime_ns", "sha256")):
+            return False
+        if not isinstance(fingerprint["canonical_path"], str) or not os.path.isabs(fingerprint["canonical_path"]):
+            return False
+        if os.path.realpath(path) != fingerprint["canonical_path"]:
+            return False
+        if not isinstance(fingerprint["size"], int) or isinstance(fingerprint["size"], bool):
+            return False
+        if fingerprint["size"] < 0:
+            return False
+        if not isinstance(fingerprint["mtime_ns"], int) or isinstance(fingerprint["mtime_ns"], bool):
+            return False
+        if fingerprint["mtime_ns"] < 0:
+            return False
+        if not isinstance(fingerprint["sha256"], str) or not re.fullmatch(
+            r"[0-9a-f]{64}", fingerprint["sha256"]
+        ):
+            return False
+        if not isinstance(analysis.get("ok"), bool):
+            return False
+        if analysis["ok"]:
+            integrated_lufs = analysis.get("integrated_lufs")
+            true_peak_dbtp = analysis.get("true_peak_dbtp")
+            if isinstance(integrated_lufs, bool) or not isinstance(integrated_lufs, (int, float)):
+                return False
+            if isinstance(true_peak_dbtp, bool) or not isinstance(true_peak_dbtp, (int, float)):
+                return False
+            if not math.isfinite(integrated_lufs):
+                return False
+            if not math.isfinite(true_peak_dbtp) and true_peak_dbtp != float("-inf"):
+                return False
+            if not isinstance(analysis.get("probe_info"), dict):
+                return False
+    return True
 
 
 def cached_analysis_for(path, cache):
@@ -624,7 +674,7 @@ def cleanup_inflight_tmps(signum=None, frame=None):
 
 
 def install_signal_handlers():
-    """Install CLI cleanup handlers without changing embedders at import time."""
+    """Install worker cleanup handlers without changing embedders at import time."""
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, cleanup_inflight_tmps)
     if hasattr(signal, "SIGINT"):

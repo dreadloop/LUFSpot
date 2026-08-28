@@ -17,6 +17,10 @@
 #import <UserNotifications/UserNotifications.h>
 #import <QuartzCore/QuartzCore.h>
 
+static const NSInteger LUFSpotWorkerProtocolVersion = 1;
+static const NSUInteger LUFSpotMaxEventBytes = 64 * 1024 * 1024;
+static const NSUInteger LUFSpotMaxDiagnosticBytes = 64 * 1024;
+
 // ---------------------------------------------------------------------------
 #pragma mark - Shared pasteboard helpers
 // ---------------------------------------------------------------------------
@@ -317,8 +321,12 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     @property (nonatomic, copy) NSString *applyOutputPath;
     @property (nonatomic, copy) NSString *applyReportPath;
     @property (nonatomic, assign) NSInteger dryRunAnalyzedOffset;
-    @property (nonatomic, copy) NSString *analysisCachePath;
     @property (nonatomic, strong) NSDictionary *analysisCache;
+    @property (nonatomic, copy) NSString *activeOperation;
+    @property (nonatomic, copy) NSArray<NSString *> *activeRequestPaths;
+    @property (nonatomic, copy) NSString *workerProtocolError;
+    @property (nonatomic, assign) BOOL terminalEventReceived;
+    @property (nonatomic, assign) BOOL terminalEventWasFatal;
     @property (nonatomic, assign) double displayedProgress; // For smooth progress bar animation
     @property (nonatomic, assign) BOOL stdoutEOF;
     @property (nonatomic, assign) BOOL stderrEOF;
@@ -363,9 +371,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     return nil;
 }
 
-- (NSString *)backendScript {
+- (NSString *)workerScript {
     return [[[NSBundle mainBundle] resourcePath]
-            stringByAppendingPathComponent:@"lufspot/lufspot_cli.py"];
+            stringByAppendingPathComponent:@"lufspot/lufspot_worker.py"];
 }
 
 - (void)checkDependenciesOnLaunch {
@@ -375,47 +383,58 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                       message:@"Python 3.10 or newer was not found. Please run setup.sh first."];
         return;
     }
-    NSString *backend = [self backendScript];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:backend]) {
+    NSString *worker = [self workerScript];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:worker]) {
         [self alertWithTitle:@"LUFSpot \u2014 error"
-                      message:@"Backend script not found inside the app bundle."];
+                      message:@"Private worker not found inside the app bundle."];
         return;
     }
     
-    // Quick check for ffmpeg and mp3rgain via the backend's find_tools()
+    // Quick check for ffmpeg and mp3rgain via the worker's find_tools().
     // Dispatch to background to avoid blocking the main thread during launch.
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSTask *checkTask = [[NSTask alloc] init];
         checkTask.executableURL = [NSURL fileURLWithPath:py];
-        checkTask.arguments = @[backend, @"--check-dependencies"];
+        checkTask.arguments = @[worker];
         NSMutableDictionary *checkEnvironment = [NSMutableDictionary dictionaryWithDictionary:
             [[NSProcessInfo processInfo] environment]];
         checkEnvironment[@"PYTHONDONTWRITEBYTECODE"] = @"1";
         checkTask.environment = checkEnvironment;
-        checkTask.standardOutput = [NSPipe pipe];
-        checkTask.standardError = [NSPipe pipe];
+        NSPipe *inputPipe = [NSPipe pipe];
+        NSPipe *outputPipe = [NSPipe pipe];
+        NSPipe *errorPipe = [NSPipe pipe];
+        checkTask.standardInput = inputPipe;
+        checkTask.standardOutput = outputPipe;
+        checkTask.standardError = errorPipe;
         
         NSError *launchError = nil;
         if ([checkTask launchAndReturnError:&launchError]) {
+            NSDictionary *request = @{@"protocol_version": @1, @"operation": @"check_dependencies"};
+            NSData *requestData = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+            [[inputPipe fileHandleForWriting] writeData:requestData];
+            [[inputPipe fileHandleForWriting] closeFile];
             [checkTask waitUntilExit];
-            if (checkTask.terminationStatus != 0) {
-                NSData *errData = [[checkTask.standardError fileHandleForReading] readDataToEndOfFile];
-                NSString *errStr = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding];
-                NSString *specificError = nil;
-                for (NSString *line in [errStr componentsSeparatedByCharactersInSet:
-                                        [NSCharacterSet newlineCharacterSet]]) {
-                    NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
-                    if (!lineData.length) continue;
-                    NSDictionary *event = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
-                    if ([event[@"type"] isEqualToString:@"error"] && [event[@"error"] isKindOfClass:[NSString class]]) {
-                        specificError = event[@"error"];
-                        break;
-                    }
-                }
+            NSData *outData = [[outputPipe fileHandleForReading] readDataToEndOfFile];
+            NSString *outStr = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding];
+            NSDictionary *terminalEvent = nil;
+            for (NSString *line in [outStr componentsSeparatedByCharactersInSet:
+                                    [NSCharacterSet newlineCharacterSet]]) {
+                NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
+                if (!lineData.length) continue;
+                NSDictionary *event = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
+                if ([event isKindOfClass:[NSDictionary class]]) terminalEvent = event;
+            }
+            BOOL validSuccess = checkTask.terminationStatus == 0 &&
+                [terminalEvent[@"protocol_version"] isEqual:@(LUFSpotWorkerProtocolVersion)] &&
+                [terminalEvent[@"operation"] isEqual:@"check_dependencies"] &&
+                [terminalEvent[@"type"] isEqual:@"result"] &&
+                [terminalEvent[@"ok"] isEqual:@YES];
+            if (!validSuccess) {
+                NSString *specificError = [terminalEvent[@"error"] isKindOfClass:[NSString class]]
+                    ? terminalEvent[@"error"] : @"The private worker returned an invalid dependency-check response.";
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf showSetupAlertWithError:specificError.length ? specificError :
-                        @"Required tools (ffmpeg, mp3rgain) not found."];
+                    [weakSelf showSetupAlertWithError:specificError];
                 });
             }
         } else {
@@ -1085,10 +1104,10 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                       message:@"Python 3.10 or newer was not found. Please run setup.sh first."];
         return;
     }
-    NSString *backend = [self backendScript];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:backend]) {
+    NSString *worker = [self workerScript];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:worker]) {
         [self alertWithTitle:@"LUFSpot \u2014 error"
-                      message:@"Backend script not found inside the app bundle."];
+                      message:@"Private worker not found inside the app bundle."];
         return;
     }
 
@@ -1280,18 +1299,27 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 #pragma mark - Streaming task management
 // ---------------------------------------------------------------------------
 
-- (void)launchStreamingTask:(NSArray *)args isDryRun:(BOOL)isDryRun {
+- (void)launchWorkerWithRequest:(NSDictionary *)request isDryRun:(BOOL)isDryRun {
     if (self.activeTask != nil) return;
     NSString *py = [self findPython];
-    NSString *backend = [self backendScript];
-
-    NSMutableArray *fullArgs = [NSMutableArray arrayWithObjects:backend, @"--no-notify", @"--progress", nil];
-    if (isDryRun) [fullArgs addObject:@"--dry-run"];
-    [fullArgs addObjectsFromArray:args];
+    NSString *worker = [self workerScript];
+    NSError *serializationError = nil;
+    NSData *requestData = [NSJSONSerialization dataWithJSONObject:request options:0 error:&serializationError];
+    if (!requestData) {
+        [self setBusy:NO];
+        [self alertWithTitle:@"LUFSpot \u2014 error"
+                      message:serializationError.localizedDescription ?: @"Could not prepare worker request"];
+        return;
+    }
 
     self.taskOutputBuffer = [NSMutableData data];
     self.taskErrorBuffer = [NSMutableData data];
     self.activeTaskIsDryRun = isDryRun;
+    self.activeOperation = request[@"operation"];
+    self.activeRequestPaths = [request[@"paths"] isKindOfClass:[NSArray class]] ? request[@"paths"] : @[];
+    self.workerProtocolError = nil;
+    self.terminalEventReceived = NO;
+    self.terminalEventWasFatal = NO;
     self.stdoutEOF = NO;
     self.stderrEOF = NO;
     self.processTerminated = NO;
@@ -1299,11 +1327,13 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:py];
-    task.arguments = fullArgs;
+    task.arguments = @[worker];
     NSMutableDictionary *taskEnvironment = [NSMutableDictionary dictionaryWithDictionary:
         [[NSProcessInfo processInfo] environment]];
     taskEnvironment[@"PYTHONDONTWRITEBYTECODE"] = @"1";
     task.environment = taskEnvironment;
+    NSPipe *inputPipe = [NSPipe pipe];
+    task.standardInput = inputPipe;
     task.standardOutput = [NSPipe pipe];
     task.standardError = [NSPipe pipe];
 
@@ -1340,6 +1370,8 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         self.activeTask = nil;
         self.taskOutputBuffer = nil;
         self.taskErrorBuffer = nil;
+        self.activeOperation = nil;
+        self.activeRequestPaths = nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf setBusy:NO];
             [weakSelf alertWithTitle:@"LUFSpot \u2014 error"
@@ -1349,6 +1381,13 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     }
     [stdoutHandle readInBackgroundAndNotify];
     [stderrHandle readInBackgroundAndNotify];
+    @try {
+        [[inputPipe fileHandleForWriting] writeData:requestData];
+    } @catch (NSException *exception) {
+        self.workerProtocolError = [NSString stringWithFormat:@"Could not send worker request: %@", exception.reason];
+        [task terminate];
+    }
+    [[inputPipe fileHandleForWriting] closeFile];
 }
 
 - (void)taskReadAvailableData:(NSNotification *)notification {
@@ -1360,6 +1399,12 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     if (data.length == 0) {
         self.stdoutEOF = YES;
         [self finalizeTaskIfReady];
+        return;
+    }
+    if (self.taskOutputBuffer.length + data.length > LUFSpotMaxEventBytes) {
+        self.workerProtocolError = @"Worker protocol output exceeded the event size limit.";
+        [self.activeTask terminate];
+        [notification.object readInBackgroundAndNotify];
         return;
     }
     [self.taskOutputBuffer appendData:data];
@@ -1378,8 +1423,11 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         [self finalizeTaskIfReady];
         return;
     }
-    [self.taskErrorBuffer appendData:data];
-    [self processBufferedErrorOutput];
+    NSUInteger remaining = self.taskErrorBuffer.length < LUFSpotMaxDiagnosticBytes
+        ? LUFSpotMaxDiagnosticBytes - self.taskErrorBuffer.length : 0;
+    if (remaining > 0) {
+        [self.taskErrorBuffer appendData:[data subdataWithRange:NSMakeRange(0, MIN(remaining, data.length))]];
+    }
     [notification.object readInBackgroundAndNotify];
 }
 
@@ -1390,54 +1438,21 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     [self taskDidTerminate:task];
 }
 
-- (void)processBufferedErrorOutput {
-    // Scan only newly appended bytes for complete lines, avoiding an O(n^2)
-    // full-buffer re-decode on every read notification.
-    while (YES) {
-        NSRange nl = [self.taskErrorBuffer rangeOfData:
-                      [@"\n" dataUsingEncoding:NSUTF8StringEncoding]
-                                              options:0
-                                                range:NSMakeRange(0, self.taskErrorBuffer.length)];
-        if (nl.location == NSNotFound) break;
-
-        NSData *lineData = [self.taskErrorBuffer subdataWithRange:
-                            NSMakeRange(0, nl.location)];
-        // Shift buffer: discard the consumed line + newline.
-        [self.taskErrorBuffer replaceBytesInRange:NSMakeRange(0, nl.location + 1)
-                                         withBytes:NULL length:0];
-
-        NSString *line = [[NSString alloc] initWithData:lineData
-                                               encoding:NSUTF8StringEncoding];
-        if (line.length == 0) continue;
-        NSData *lineUtf8 = [line dataUsingEncoding:NSUTF8StringEncoding];
-        if (!lineUtf8) continue;
-        NSError *err = nil;
-        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineUtf8 options:0 error:&err];
-        if (err || ![obj isKindOfClass:[NSDictionary class]]) continue;
-
-        NSString *type = obj[@"type"];
-        if ([type isEqualToString:@"progress"]) {
-            [self handleProgressLine:obj];
-        } else if ([type isEqualToString:@"file_done"]) {
-            [self handleFileDone:obj];
-        } else if ([type isEqualToString:@"error"]) {
-            // Error from CLI (e.g., Analyze failure) - log for debugging
-            NSLog(@"LUFSpot CLI error: %@", obj[@"error"]);
-        }
-    }
-}
-
 - (void)processBufferedOutput {
     // Scan only newly appended bytes for complete lines, avoiding an O(n^2)
     // full-buffer re-decode on every read notification.
-    // This now only handles "result" and "error" from stdout.
-    // "progress" and "file_done" are handled from stderr via processBufferedErrorOutput.
     while (YES) {
         NSRange nl = [self.taskOutputBuffer rangeOfData:
                       [@"\n" dataUsingEncoding:NSUTF8StringEncoding]
                                               options:0
                                                 range:NSMakeRange(0, self.taskOutputBuffer.length)];
         if (nl.location == NSNotFound) break;
+
+        if (nl.location > LUFSpotMaxEventBytes) {
+            self.workerProtocolError = @"Worker emitted an oversized protocol event.";
+            [self.activeTask terminate];
+            return;
+        }
 
         NSData *lineData = [self.taskOutputBuffer subdataWithRange:
                             NSMakeRange(0, nl.location)];
@@ -1448,13 +1463,43 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                                                encoding:NSUTF8StringEncoding];
         if (line.length == 0) continue;
         NSData *lineUtf8 = [line dataUsingEncoding:NSUTF8StringEncoding];
-        if (!lineUtf8) continue;
+        if (!lineUtf8) {
+            self.workerProtocolError = @"Worker emitted invalid UTF-8.";
+            [self.activeTask terminate];
+            return;
+        }
         NSError *err = nil;
         NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineUtf8 options:0 error:&err];
-        if (err || ![obj isKindOfClass:[NSDictionary class]]) continue;
+        if (err || ![obj isKindOfClass:[NSDictionary class]]) {
+            self.workerProtocolError = @"Worker emitted malformed JSON.";
+            [self.activeTask terminate];
+            return;
+        }
+
+        if (![obj[@"protocol_version"] isEqual:@(LUFSpotWorkerProtocolVersion)] ||
+            ![obj[@"operation"] isEqual:self.activeOperation]) {
+            self.workerProtocolError = @"Worker protocol version or operation did not match the request.";
+            [self.activeTask terminate];
+            return;
+        }
 
         NSString *type = obj[@"type"];
-        if ([type isEqualToString:@"result"]) {
+        if ([type isEqualToString:@"progress"]) {
+            if (self.terminalEventReceived) self.workerProtocolError = @"Worker emitted progress after its terminal event.";
+            else [self handleProgressLine:obj];
+        } else if ([type isEqualToString:@"file_done"]) {
+            NSDictionary *row = obj[@"row"];
+            NSString *inputPath = [row isKindOfClass:[NSDictionary class]] ? row[@"input_path"] : nil;
+            if (self.terminalEventReceived || ![inputPath isKindOfClass:[NSString class]] || ![inputPath isAbsolutePath])
+                self.workerProtocolError = @"Worker emitted an invalid file result.";
+            else [self handleFileDone:obj];
+        } else if ([type isEqualToString:@"result"]) {
+            if (self.terminalEventReceived) {
+                self.workerProtocolError = @"Worker emitted more than one terminal event.";
+                [self.activeTask terminate];
+                return;
+            }
+            self.terminalEventReceived = YES;
             if (self.activeTaskIsDryRun) {
                 [self handleDryRunResultFromDict:obj];
             } else {
@@ -1476,9 +1521,20 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                     }
                 }
             }
-        } else if ([type isEqualToString:@"error"]) {
-            // Error from CLI (e.g., apply failure) - log for debugging
-            NSLog(@"LUFSpot CLI error: %@", obj[@"error"]);
+        } else if ([type isEqualToString:@"fatal_error"]) {
+            if (self.terminalEventReceived) self.workerProtocolError = @"Worker emitted more than one terminal event.";
+            else {
+                self.terminalEventReceived = YES;
+                self.terminalEventWasFatal = YES;
+                self.workerProtocolError = [obj[@"error"] isKindOfClass:[NSString class]]
+                    ? obj[@"error"] : @"Worker reported an unspecified fatal error.";
+            }
+        } else {
+            self.workerProtocolError = @"Worker emitted an unexpected event type.";
+        }
+        if (self.workerProtocolError.length && [self.activeTask isRunning]) {
+            [self.activeTask terminate];
+            return;
         }
     }
 }
@@ -1491,20 +1547,17 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
     if (!current || !total) return;
 
-    // During a partial Analyze (only unanalyzed files are sent to the CLI),
-    // shift the CLI's current/total by the number already analyzed so the
+    // During a partial Analyze (only unanalyzed files are sent to the worker),
+    // shift the worker's current/total by the number already analyzed so the
     // label reflects the full list rather than just the subset.
     NSInteger offset = self.activeTaskIsDryRun ? self.dryRunAnalyzedOffset : 0;
     unsigned long shownCurrent = current.unsignedIntegerValue + offset;
     unsigned long shownTotal = total.unsignedIntegerValue + offset;
 
     if (self.activeTaskIsDryRun) {
-        // Match the progress event to a FileEntry. Prefer the full path (sent by
-        // newer CLIs) so that files sharing a basename but living in different
-        // folders don't collide. Fall back to basename matching for older CLIs
-        // that only emit the "file" field.
+        // Match the progress event to a FileEntry by its canonical full path.
         NSString *filePath = dict[@"path"];
-        NSNumber *rowNum = filePath ? self.pathIndex[filePath] : self.nameIndex[fileName];
+        NSNumber *rowNum = filePath ? self.pathIndex[filePath] : nil;
         if (rowNum) {
             NSUInteger i = rowNum.unsignedIntegerValue;
             self.fileList[i].status = status;
@@ -1599,13 +1652,61 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     [[NSNotificationCenter defaultCenter] removeObserver:self
                                                 name:NSFileHandleReadCompletionNotification
                                               object:stderrHandle];
-    self.activeTask = nil;
-
     [self processBufferedOutput];
-    [self processBufferedErrorOutput];
+    self.activeTask = nil;
     BOOL quitting = self.terminationPending;
+    BOOL cancelled = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal &&
+                      t.terminationStatus == SIGTERM && !self.workerProtocolError.length);
+    BOOL crashed = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal && !cancelled);
+    if (self.taskOutputBuffer.length && !self.workerProtocolError.length)
+        self.workerProtocolError = @"Worker ended with an incomplete protocol event.";
+    if (!cancelled && !crashed && !self.terminalEventReceived && !self.workerProtocolError.length)
+        self.workerProtocolError = @"Worker exited without a terminal event.";
+    if (!cancelled && !crashed && self.terminalEventReceived) {
+        BOOL validResultExit = !self.terminalEventWasFatal &&
+            (t.terminationStatus == 0 || t.terminationStatus == 2);
+        BOOL validFatalExit = self.terminalEventWasFatal && t.terminationStatus == 1;
+        if (!validResultExit && !validFatalExit && !self.workerProtocolError.length)
+            self.workerProtocolError = @"Worker event and exit status were inconsistent.";
+    }
 
-    if (!self.activeTaskIsDryRun) {
+    NSString *diagnostics = [[NSString alloc] initWithData:self.taskErrorBuffer
+                                                   encoding:NSUTF8StringEncoding] ?: @"";
+    if (diagnostics.length > 800)
+        diagnostics = [[diagnostics substringToIndex:800] stringByAppendingString:@"\n… (truncated)"];
+
+    [self setBusy:NO];
+    if (quitting || cancelled) {
+        [self cancelCompleted];
+    } else if (crashed || self.workerProtocolError.length) {
+        NSString *message = self.workerProtocolError.length ? self.workerProtocolError :
+            [NSString stringWithFormat:@"The worker terminated unexpectedly (signal %ld).",
+                                       (long)t.terminationStatus];
+        if (diagnostics.length)
+            message = [message stringByAppendingFormat:@"\n\n%@", diagnostics];
+        if (self.activeTaskIsDryRun) {
+            NSMutableDictionary *entries = [NSMutableDictionary dictionaryWithDictionary:
+                self.analysisCache[@"entries"] ?: @{}];
+            for (NSString *path in self.activeRequestPaths) {
+                [entries removeObjectForKey:path];
+                NSNumber *index = self.pathIndex[path];
+                if (index && index.unsignedIntegerValue < self.fileList.count) {
+                    FileEntry *entry = self.fileList[index.unsignedIntegerValue];
+                    entry.analyzed = NO;
+                    entry.status = @"";
+                    entry.lufs = @"";
+                    entry.truePeak = @"";
+                    entry.gain = @"";
+                    entry.reason = @"";
+                    entry.warnings = @"";
+                }
+            }
+            self.analysisCache = @{@"version": @1, @"entries": entries};
+            self.dryRunDone = NO;
+        }
+        [self resetInFlightStatus];
+        [self alertWithTitle:@"LUFSpot \u2014 backend error" message:message];
+    } else if (!self.activeTaskIsDryRun) {
         // Build the completion message from the captured result line.
         NSString *outStr = nil;
         if (self.applySummary.length) {
@@ -1615,43 +1716,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                       self.applyReportPath ?: @""];
         }
         NSString *applySummaryCopy = [self.applySummary copy];
-        BOOL cancelled = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal
-                          && t.terminationStatus == SIGTERM);
-        BOOL crashed = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal
-                        && t.terminationStatus != SIGTERM);
-        if (!outStr.length && !cancelled) {
-            outStr = [[NSString alloc] initWithData:self.taskOutputBuffer
-                                           encoding:NSUTF8StringEncoding];
-            if (!outStr.length && self.taskErrorBuffer && self.taskErrorBuffer.length) {
-                outStr = [[NSString alloc] initWithData:self.taskErrorBuffer encoding:NSUTF8StringEncoding];
-            }
-        }
-        [self setBusy:NO];
-        if (quitting || cancelled) {
-            [self cancelCompleted];
-        } else if (crashed) {
-                // Backend crashed (SIGABRT, SIGSEGV, etc.) - show alert with stderr
-                NSString *errStr = @"";
-                if (self.taskErrorBuffer && self.taskErrorBuffer.length) {
-                    errStr = [[NSString alloc] initWithData:self.taskErrorBuffer encoding:NSUTF8StringEncoding];
-                }
-                if (!errStr.length && self.taskOutputBuffer && self.taskOutputBuffer.length) {
-                    errStr = [[NSString alloc] initWithData:self.taskOutputBuffer encoding:NSUTF8StringEncoding];
-                }
-                // Truncate to reasonable length
-                if (errStr.length > 800) {
-                    errStr = [errStr substringToIndex:800];
-                    errStr = [errStr stringByAppendingString:@"\n… (truncated)"];
-                }
-                [self alertWithTitle:@"LUFSpot \u2014 backend crashed"
-                              message:[NSString stringWithFormat:@"The normalization backend terminated unexpectedly (signal %ld).\n\n%@",
-                                       (long)t.terminationStatus, errStr]];
-        } else {
-            self.lastApplySummary = applySummaryCopy;
-            [self showResult:outStr ? outStr : @"(no output)"];
-        }
+        self.lastApplySummary = applySummaryCopy;
+        [self showResult:outStr ? outStr : @"(no output)"];
     } else {
-        [self setBusy:NO];
         [self resetInFlightStatus];
         if (!self.dryRunDone) [self updateStatusForCount];
     }
@@ -1660,12 +1727,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     self.applySummary = nil;
     self.applyOutputPath = nil;
     self.applyReportPath = nil;
-
-    // Clean up the analysis cache file if we wrote one.
-    if (self.analysisCachePath) {
-        [[NSFileManager defaultManager] removeItemAtPath:self.analysisCachePath error:nil];
-        self.analysisCachePath = nil;
-    }
+    self.activeOperation = nil;
+    self.activeRequestPaths = nil;
+    self.workerProtocolError = nil;
     if (quitting) {
         self.terminationPending = NO;
         [NSApp replyToApplicationShouldTerminate:YES];
@@ -2123,12 +2187,12 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     // Only analyze files that haven't been analyzed yet. Files already in the
     // list keep their previous results, so adding a new file doesn't re-run
     // analysis on the whole batch.
-    NSMutableArray *args = [NSMutableArray array];
+    NSMutableArray *paths = [NSMutableArray array];
     for (FileEntry *e in self.fileList) {
-        if (!e.analyzed) [args addObject:e.path];
+        if (!e.analyzed) [paths addObject:e.path];
     }
 
-    if (!args.count) {
+    if (!paths.count) {
         // Everything currently in the list has already been analyzed, so the
         // preview is up to date and Normalize can proceed.
         self.applyDone = NO;
@@ -2140,21 +2204,21 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         return;
     }
 
-    // Pass default output directory if set
-    if (self.defaultOutputDirectory.length) {
-        [args addObject:@"--output-dir"];
-        [args addObject:self.defaultOutputDirectory];
-    }
-
     [self setBusy:YES];
-    self.dryRunAnalyzedOffset = self.fileList.count - args.count;
-    if (args.count == self.fileList.count)
+    self.dryRunAnalyzedOffset = self.fileList.count - paths.count;
+    if (paths.count == self.fileList.count)
         self.statusLabel.stringValue = @"Analyzing files\u2026";
     else
         self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"Analyzing %lu new file(s)\u2026", (unsigned long)args.count];
+            @"Analyzing %lu new file(s)\u2026", (unsigned long)paths.count];
 
-    [self launchStreamingTask:args isDryRun:YES];
+    NSMutableDictionary *request = [@{
+        @"protocol_version": @(LUFSpotWorkerProtocolVersion),
+        @"operation": @"analyze",
+        @"paths": paths,
+        @"output_dir": self.defaultOutputDirectory.length ? self.defaultOutputDirectory : [NSNull null],
+    } mutableCopy];
+    [self launchWorkerWithRequest:request isDryRun:YES];
 }
 
 - (void)handleDryRunResultFromDict:(NSDictionary *)dict {
@@ -2230,22 +2294,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     self.openOutputBtn.hidden = YES;
     self.outputRoot = nil;
 
-    NSMutableArray *args = [NSMutableArray array];
-
-    if ([self.analysisCache[@"entries"] count]) {
-        NSString *tmpDir = NSTemporaryDirectory();
-        NSString *cachePath = [tmpDir stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"lufspot_cache_%d.json",
-                (int)[[NSProcessInfo processInfo] processIdentifier]]];
-        self.analysisCachePath = cachePath;
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:self.analysisCache options:0 error:nil];
-        [jsonData writeToFile:cachePath atomically:YES];
-        [args addObject:@"--cache-json"];
-        [args addObject:cachePath];
-    }
-
+    NSMutableArray *paths = [NSMutableArray array];
     for (FileEntry *e in self.fileList) {
-        [args addObject:e.path];
+        [paths addObject:e.path];
     }
 
     // Handle output directory selection
@@ -2268,25 +2319,23 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         if ([panel runModal] == NSModalResponseOK) {
             outputDir = panel.URL.path;
         } else {
-            if (self.analysisCachePath) {
-                [[NSFileManager defaultManager] removeItemAtPath:self.analysisCachePath error:nil];
-                self.analysisCachePath = nil;
-            }
             return; // User cancelled
         }
     } else if (self.defaultOutputDirectory.length) {
         outputDir = self.defaultOutputDirectory;
     }
     
-    if (outputDir) {
-        [args addObject:@"--output-dir"];
-        [args addObject:outputDir];
-    }
-
     [self setBusy:YES];
     self.statusLabel.stringValue = @"Normalizing files\u2026";
 
-    [self launchStreamingTask:args isDryRun:NO];
+    NSMutableDictionary *request = [@{
+        @"protocol_version": @(LUFSpotWorkerProtocolVersion),
+        @"operation": @"normalize",
+        @"paths": paths,
+        @"output_dir": outputDir ?: [NSNull null],
+    } mutableCopy];
+    if ([self.analysisCache[@"entries"] count]) request[@"analysis_cache"] = self.analysisCache;
+    [self launchWorkerWithRequest:request isDryRun:NO];
 }
 
 - (void)showResult:(NSString *)outStr {
