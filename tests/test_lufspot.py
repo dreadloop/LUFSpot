@@ -78,8 +78,8 @@ class TestGainSelection(unittest.TestCase):
         self.assertPlan(-10.2, -3.0, -3, "NORMALIZED")
 
     def test_peak_safety_changes_allowed_step(self):
-        # ideal +4, tp -2.5 -> max safe +1.5 -> 1 step, limited
-        self.assertPlan(-18.0, -2.5, 1, "PEAK_LIMITED")
+        # ideal +4, tp -2.6 -> max safe +1.6 -> one actual 1.505 dB step
+        self.assertPlan(-18.0, -2.6, 1, "PEAK_LIMITED")
 
     def test_no_positive_step_safe(self):
         # tp -0.2 -> max safe -0.8 -> no boost possible

@@ -55,14 +55,17 @@ def main():
             os.path.realpath(row["input_path"]): row["_analysis_cache_entry"]
             for row in preview if row.get("_analysis_cache_entry")
         }
-        cached_seconds, _ = elapsed(
+        cached_seconds, cached_result = elapsed(
             lambda: C.process_paths(
                 sources, tools, analysis_cache=cache, output_root=str(root / "cached")
             )
         )
-        uncached_seconds, _ = elapsed(
+        uncached_seconds, uncached_result = elapsed(
             lambda: C.process_paths(sources, tools, output_root=str(root / "uncached"))
         )
+        for rows, _ in (cached_result, uncached_result):
+            if len(rows) != len(sources) or any(row["status"] not in {"NORMALIZED", "CAP_NORMALIZED"} for row in rows):
+                raise RuntimeError(f"benchmark normalization failed: {rows}")
         print(json.dumps({
             "tracks": len(sources),
             "duration_seconds_each": duration_seconds,

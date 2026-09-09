@@ -1,0 +1,36 @@
+"""Compile and exercise the real AppDelegate without touching its saved settings."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import lufspot_core as C
+import lufspot_worker as W
+import pytest
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native AppKit requires macOS")
+def test_native_app_requests_review_and_large_table(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    binary = tmp_path / "lufspot-native-regressions"
+    command = ["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-O2"]
+    for framework in ("AppKit", "Foundation", "UniformTypeIdentifiers", "UserNotifications", "QuartzCore"):
+        command += ["-framework", framework]
+    compiled = subprocess.run(command + [str(root / "tests/native_app_tests.m"), "-o", str(binary)], capture_output=True, text=True)
+    assert compiled.returncode == 0, compiled.stderr
+    library = tmp_path / "Library/Artist/Album"
+    library.mkdir(parents=True)
+    (library / "track.mp3").write_bytes(b"fixture")
+    (tmp_path / "published.mp3").write_bytes(b"published fixture")
+    result = subprocess.run([str(binary), str(tmp_path)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    metrics = json.loads(result.stdout)
+    assert W._validate_request(metrics["dependency_request"])["operation"] == "check_dependencies"
+    request = W._validate_request(metrics["request"])
+    destinations, output = C._build_destinations(request["paths"], request["output_dir"], request["content_roots"])
+    assert len(destinations) == 1
+    assert Path(destinations[0][0]).resolve() == (library / "track.mp3").resolve()
+    assert Path(destinations[0][1]) == Path(output) / "Artist/Album/track.mp3"
+    assert metrics["status_measurements"] == 5000
+    print(f"Native table: 5000 result updates in {metrics['large_table_seconds']:.3f}s")

@@ -109,7 +109,7 @@ class TestChooseGainProperties:
         plan = C.choose_gain(lufs, tp)
         if plan.steps > 0:
             # After applying gain, new true peak = original tp + applied_gain
-            applied_gain = plan.steps * C.STEP_DB
+            applied_gain = plan.steps * C.EXACT_STEP_DB
             resulting_tp = tp + applied_gain
             # Allow tiny floating point tolerance
             assert resulting_tp <= C.PEAK_CEILING_DBTP + 1e-9, (

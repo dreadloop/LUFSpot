@@ -29,3 +29,33 @@ fixtures. The relative benefit should grow with track duration because the
 skipped loudness/true-peak analysis decodes the complete source. Compare future
 results on the same machine; synthetic fixtures are useful for regression
 detection, not user-library throughput claims.
+
+## 2026-09-09 safety and UI remediation measurement
+
+Measured on arm64 macOS with Python 3.14.7 and four workers, after the test suite
+and app build completed. The benchmark now requires every fixture to normalize
+successfully, so a failed verification cannot appear as a speed improvement.
+
+| Path | Wall time |
+| --- | ---: |
+| Analyze four 30-second tracks | 0.857 s |
+| Fingerprint all four inputs | 0.002 s |
+| Apply with fingerprint-validated cache | 1.977 s |
+| Apply without cache | 2.771 s |
+
+Cache reuse saved 0.794 seconds (28.7% of uncached Apply time). Verification now
+uses the exact MP3 gain multiplier, checks finite samples with tight absolute
+and relative tolerances, and rejects decoder errors. These checks do more work
+than the previous permissive comparison; this is not a claim that the entire
+normalization pipeline became faster.
+
+The native AppDelegate regression workload applied 5,000 row results in 0.087
+seconds, with exactly 5,000 status-string measurements. Previously each event
+rescanned the visible list. Row lookup and width updates are now incremental;
+filter changes and final refreshes still recompute the full width. This measures
+native row-update logic without a visible window, not end-to-end rendering or
+human interaction latency.
+
+Run `python3 -m pytest tests/test_native_app.py -s` for that native workload.
+Tests use temporary fixtures and do not launch the personal application or
+sweep its output folders.

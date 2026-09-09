@@ -22,7 +22,7 @@ import pytest
 
 def test_worker_request_accepts_absolute_unicode_and_flag_like_paths(tmp_path):
     request = W._validate_request({
-        "protocol_version": 2,
+        "protocol_version": 3,
         "operation": "analyze",
         "paths": [str(tmp_path / "--dry-run.mp3"), str(tmp_path / "canción.mp3")],
         "output_dir": None,
@@ -33,11 +33,11 @@ def test_worker_request_accepts_absolute_unicode_and_flag_like_paths(tmp_path):
 @pytest.mark.parametrize("worker_request, message", [
     ({}, "unsupported protocol"),
     ({"protocol_version": 1, "operation": "analyze", "paths": ["/a"]}, "unsupported protocol"),
-    ({"protocol_version": 2, "operation": "other"}, "unknown operation"),
-    ({"protocol_version": 2, "operation": "analyze", "paths": []}, "requires at least one"),
-    ({"protocol_version": 2, "operation": "analyze", "paths": ["relative.mp3"]}, "absolute"),
-    ({"protocol_version": 2, "operation": "check_dependencies", "paths": ["/a"]}, "does not accept"),
-    ({"protocol_version": 2, "operation": "check_dependencies", "extra": True}, "unknown request field"),
+    ({"protocol_version": 3, "operation": "other"}, "unknown operation"),
+    ({"protocol_version": 3, "operation": "analyze", "paths": []}, "requires at least one"),
+    ({"protocol_version": 3, "operation": "analyze", "paths": ["relative.mp3"]}, "absolute"),
+    ({"protocol_version": 3, "operation": "check_dependencies", "paths": ["/a"]}, "does not accept"),
+    ({"protocol_version": 3, "operation": "check_dependencies", "extra": True}, "unknown request field"),
 ])
 def test_worker_rejects_invalid_requests(worker_request, message):
     with pytest.raises(W.RequestError, match=message):
@@ -196,8 +196,8 @@ def test_decode_drains_large_stderr_without_deadlock(tmp_path):
         "os.write(2, b'x' * 200000)\n"
         "os.write(1, b'\\0' * 16)\n",
     )
-    chunks = list(C._decode_raw_stream("ignored.mp3", {"ffmpeg": decoder, "env": {}}))
-    assert chunks == [b"\0" * 16]
+    with pytest.raises(C.ToolError, match="decode failed"):
+        list(C._decode_raw_stream("ignored.mp3", {"ffmpeg": decoder, "env": {}}))
 
 
 def test_decode_nonzero_exit_preserves_bounded_diagnostic(tmp_path):
@@ -319,7 +319,7 @@ def test_publish_failure_preserves_existing_output_and_removes_candidate(tmp_pat
         patch.object(C, "analyze", return_value=analysis),
         patch.object(C, "apply_lossless_gain", side_effect=fake_apply),
         patch.object(C, "verify", return_value=(True, checks)),
-        patch.object(C.os, "replace", side_effect=OSError("disk full")),
+        patch.object(C, "_publish_exclusive", side_effect=OSError("disk full")),
     ):
         row = C.process_file(str(source), str(destination), {})
 
@@ -453,7 +453,7 @@ def test_worker_rejects_command_line_use_and_malformed_stdin():
     assert proc.returncode == 1
     event = json.loads(proc.stdout)
     assert event["type"] == "fatal_error"
-    assert event["protocol_version"] == 2
+    assert event["protocol_version"] == 3
     assert "Usage:" not in proc.stdout
 
 
@@ -462,18 +462,18 @@ def test_dependency_check_success_is_structured(capsys):
         patch.object(W.C, "install_signal_handlers"),
         patch.object(W.C, "find_tools", return_value={}),
     ):
-        assert W.run({"protocol_version": 2, "operation": "check_dependencies"}) == 0
+        assert W.run({"protocol_version": 3, "operation": "check_dependencies"}) == 0
     captured = capsys.readouterr()
     assert captured.err == ""
     event = json.loads(captured.out)
     assert event == {
-        "protocol_version": 2, "operation": "check_dependencies", "type": "result", "ok": True
+        "protocol_version": 3, "operation": "check_dependencies", "type": "result", "ok": True
     }
 
 
 def test_dependency_check_failure_is_one_structured_error(capsys):
     with (
-        patch.object(W, "_read_request", return_value={"protocol_version": 2, "operation": "check_dependencies"}),
+        patch.object(W, "_read_request", return_value={"protocol_version": 3, "operation": "check_dependencies"}),
         patch.object(W.C, "install_signal_handlers"),
         patch.object(W.C, "find_tools", side_effect=C.ToolError("ffmpeg missing")),
     ):
@@ -502,7 +502,7 @@ def test_worker_analyze_streams_ordered_events_and_terminal_result(tmp_path, cap
         "_analysis_cache_entry": cache_entry,
     }
 
-    def preview(paths, tools, on_progress, on_result, output_root):
+    def preview(paths, tools, on_progress, on_result, output_root, **kwargs):
         on_progress(1, 1, paths[0], "processing")
         on_result(row, 1, 1)
         return [row], str(tmp_path / "out")
@@ -512,12 +512,12 @@ def test_worker_analyze_streams_ordered_events_and_terminal_result(tmp_path, cap
         patch.object(W.C, "find_tools", return_value={}),
         patch.object(W.C, "preview_paths", side_effect=preview),
     ):
-        code = W.run({"protocol_version": 2, "operation": "analyze", "paths": [source]})
+        code = W.run({"protocol_version": 3, "operation": "analyze", "paths": [source]})
 
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert code == 0
     assert [event["type"] for event in events] == ["progress", "file_done", "result"]
-    assert all(event["protocol_version"] == 2 and event["operation"] == "analyze" for event in events)
+    assert all(event["protocol_version"] == 3 and event["operation"] == "analyze" for event in events)
     assert events[1]["analysis_cache_entry"] == cache_entry
     assert "files" not in events[-1]
     assert "analysis_cache" not in events[-1]
@@ -533,7 +533,7 @@ def test_worker_normalize_returns_result_and_exit_two_for_file_failure(tmp_path,
         patch.object(W.C, "find_tools", return_value={}),
         patch.object(W.C, "process_paths", return_value=([row], str(output))),
     ):
-        code = W.run({"protocol_version": 2, "operation": "normalize", "paths": [source]})
+        code = W.run({"protocol_version": 3, "operation": "normalize", "paths": [source]})
 
     event = json.loads(capsys.readouterr().out)
     assert code == 2
@@ -553,7 +553,7 @@ def test_worker_report_failure_is_a_structured_result(tmp_path, capsys):
         patch.object(W.C, "process_paths", return_value=([row], str(output))),
         patch.object(W.C, "write_csv", side_effect=C.ToolError("Disk full")),
     ):
-        code = W.run({"protocol_version": 2, "operation": "normalize", "paths": [source]})
+        code = W.run({"protocol_version": 3, "operation": "normalize", "paths": [source]})
     event = json.loads(capsys.readouterr().out)
     assert code == 0
     assert event["type"] == "result"
@@ -595,7 +595,7 @@ def test_appkit_source_contracts_use_current_status_vocabulary():
         assert f'@"{status}"' in source
     assert "LIMITED_INC" not in source
     assert "LIMITED_DONE" not in source
-    assert '@"SKIPPED"' not in source
+    assert 'e.status = @"SKIPPED"' not in source
     assert "click Dry Run" not in source
     assert "Dry run complete" not in source
     assert "LUFSpotStatusLabel" in source
@@ -605,7 +605,8 @@ def test_appkit_source_contracts_use_current_status_vocabulary():
 
 def test_appkit_source_contracts_guard_tasks_and_wait_for_both_pipes():
     source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
-    assert source.count("if (self.activeTask != nil) return;") >= 3
+    assert "self.activeTask != nil || self.cleanupInProgress" in source
+    assert "self.activeTask != nil || !self.fileList.count" in source
     assert "!self.processTerminated || !self.stdoutEOF || !self.stderrEOF" in source
     task_finalizer = source.split("- (void)taskDidTerminate:", 1)[1].split("- (void)cancelCompleted", 1)[0]
     assert "readDataToEndOfFile" not in task_finalizer
@@ -688,7 +689,7 @@ def test_appkit_uses_private_worker_protocol_without_temp_cache_bridge():
     assert "standardInput = inputPipe" in source
     assert '@"protocol_version"' in source
     assert '@"fatal_error"' in source
-    assert "LUFSpotWorkerProtocolVersion = 2" in source
+    assert "LUFSpotWorkerProtocolVersion = 3" in source
     assert '@"analysis_cache_entry"' in source
     assert '@"LUFSpotActiveOutputRoot"' in source
     assert "analysisCachePath" not in source

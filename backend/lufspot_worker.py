@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lufspot_core as C  # noqa: E402
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 OPERATIONS = {"check_dependencies", "analyze", "normalize"}
 
 
@@ -43,7 +43,7 @@ def _read_request(stream: TextIO) -> dict[str, Any]:
 
 
 def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"protocol_version", "operation", "paths", "output_dir", "analysis_cache"}
+    allowed = {"protocol_version", "operation", "paths", "output_dir", "analysis_cache", "content_roots"}
     unknown = set(request) - allowed
     if unknown:
         raise RequestError(f"unknown request field: {sorted(unknown)[0]}")
@@ -68,10 +68,20 @@ def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
 
     cache = request.get("analysis_cache")
     if cache is not None:
-        if operation != "normalize":
-            raise RequestError("analysis_cache is accepted only for normalize")
+        if operation not in {"analyze", "normalize"}:
+            raise RequestError("analysis_cache is accepted only for audio operations")
         if not C.validate_analysis_cache_document(cache):
             raise RequestError("analysis_cache has invalid structure")
+    roots = request.get("content_roots")
+    if roots is not None:
+        if not isinstance(roots, dict) or set(roots) != set(paths):
+            raise RequestError("content_roots must map exactly the selected paths")
+        for path, root in roots.items():
+            if (not isinstance(root, str) or not os.path.isabs(root)
+                    or os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) != os.path.realpath(root)
+                    or os.path.realpath(root) == os.path.realpath(path)
+                    or os.path.isdir(path)):
+                raise RequestError("invalid content root for selected file")
     return request
 
 
@@ -86,6 +96,8 @@ def run(request: dict[str, Any]) -> int:
 
     paths = request["paths"]
     output_dir = request.get("output_dir")
+    cache_document = request.get("analysis_cache")
+    analysis_cache = cache_document["entries"] if cache_document else None
 
     def emit_progress(current, total, path, status):
         _emit(
@@ -116,7 +128,10 @@ def run(request: dict[str, Any]) -> int:
             on_progress=emit_progress,
             on_result=emit_file_done,
             output_root=output_dir,
+            analysis_cache=analysis_cache,
+            content_roots=request.get("content_roots"),
         )
+        C._check_cancelled()
         counts: dict[str, int] = {}
         for row in rows:
             counts[row["status"]] = counts.get(row["status"], 0) + 1
@@ -128,8 +143,6 @@ def run(request: dict[str, Any]) -> int:
         )
         return 2 if counts.get("FAILED", 0) else 0
 
-    cache_document = request.get("analysis_cache")
-    analysis_cache = cache_document["entries"] if cache_document else None
     rows, output_root = C.process_paths(
         paths,
         tools,
@@ -137,7 +150,9 @@ def run(request: dict[str, Any]) -> int:
         analysis_cache=analysis_cache,
         on_result=emit_file_done,
         output_root=output_dir,
+        content_roots=request.get("content_roots"),
     )
+    C._check_cancelled()
     try:
         os.makedirs(output_root, exist_ok=True)
     except OSError as exc:
@@ -175,6 +190,9 @@ def main() -> int:
         if isinstance(candidate_operation, str):
             operation = candidate_operation
         return run(request)
+    except C.CancelledError:
+        C._finish_cancellation()
+        return 1
     except (RequestError, C.ToolError) as exc:
         _emit(operation, "fatal_error", error=str(exc))
         return 1

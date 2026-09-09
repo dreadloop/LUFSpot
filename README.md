@@ -33,11 +33,19 @@ Open.
 3. Choose **Analyze** to review measured loudness, true peak, and planned gain.
 4. Choose **Normalize** to create verified copies.
 
+Choose **Analyze** again to refresh the preview or retry failed files. Unchanged
+files reuse fingerprint-validated analysis; changed files are measured again.
+Right-click a row to reveal its input in Finder, or its successfully published
+output after normalization. New imports are disabled during a run; an import
+already being collected waits until that run finishes.
+
 By default, output is written to `~/Desktop/Normalized Audio/` so every run has
 one predictable destination. A custom parent folder or a per-run location
 prompt can be selected in Settings.
 Folder contents retain their relative layout, and collisions receive ` (2)`,
-` (3)`, and so on. Existing output folders are excluded when scanning inputs.
+` (3)`, and so on. Publication never replaces an existing output, including
+case-equivalent names and files created by another run. Existing output folders
+are excluded when scanning inputs.
 
 Tracks already within 0.8 dB of the target, or unable to accept one safe MP3
 gain step, are not copied. The table labels these as **Already normal - no copy**
@@ -48,19 +56,27 @@ standard macOS permission request.
 
 Cancelling interrupts outstanding work and removes temporary candidates.
 Outputs that had already completed verification remain valid; the table shows
-which files completed so the batch can be reviewed or run again.
+which files completed so the batch can be reviewed or run again. Completed
+outputs remain accessible through **Open Output Folder** and the row menu.
 
 ## Audio policy and safety
 
 - Integrated loudness is measured with ffmpeg's BS.1770 `loudnorm` analysis.
-- True peak is independently estimated with 4x oversampling and `astats`.
+- True peak is independently estimated with 4x floating-point oversampling and
+  `astats`, retaining peaks above 0 dBTP.
 - MP3 gain is quantized in approximately 1.5 dB steps and applied by `mp3rgain`.
 - Audio is decoded only for measurement and verification; it is never encoded.
-- Attenuation uses the nearest step. Boosts use the nearest step that also keeps
-  true peak within the ceiling. No limiter, compressor, or transcoder is used.
+- Attenuation uses the nearest step and verifies the expected peak reduction.
+  Boost planning accounts for the exact MP3 step (about 1.505 dB) and measured
+  boosted output must stay at or below -1 dBTP. No limiter, compressor, or
+  transcoder is used.
 - Changed audio remains a temporary candidate until codec, sample rate, bitrate,
   MP3 frame count, metadata/artwork, loudness shift, true peak, and full decoded
   signal correspondence all pass. An inconclusive check is a failure.
+- Failed tool exits, decoding errors, and empty or non-finite decoded signals
+  fail verification. Sample correspondence uses the exact MP3 multiplier with
+  a small absolute and relative numerical tolerance.
+- Cancelling stops tool process groups before removing owned temporary files.
 - Failed or cancelled candidates are deleted. Successfully verified candidates
   are atomically published into the output tree.
 

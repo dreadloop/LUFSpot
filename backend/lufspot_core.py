@@ -28,8 +28,10 @@ Performance notes:
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import csv
+import ctypes
 import errno
 import hashlib
 import itertools
@@ -42,6 +44,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -51,7 +54,6 @@ from typing import Literal
 _MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
 _VENDOR_DIR = os.path.join(_MODULE_DIR, "vendor")
 if os.path.isdir(_VENDOR_DIR):
-    import sys
     sys.path.insert(0, _VENDOR_DIR)
 
 try:
@@ -66,7 +68,8 @@ except Exception:
 
 TARGET_LUFS = -14.0          # Spotify "Normal" behaviour target (approx)
 PEAK_CEILING_DBTP = -1.0     # maximum allowed true peak when boosting
-STEP_DB = 1.5                # one MP3 lossless gain step
+STEP_DB = 1.5                # display/target quantization (approximately 1.5 dB)
+EXACT_STEP_DB = 20 * math.log10(2) / 4  # MP3 global gain multiplies by 2^(1/4)
 MAX_STEPS = 30               # safety cap (~ +45 dB / -45 dB)
 OUTPUT_FOLDER_NAME = "Normalized Audio"
 ANALYSIS_CACHE_VERSION = 1
@@ -85,12 +88,13 @@ NO_CHANGE_BAND_DB = 0.8
 # This rejects off-by-one-step errors (which would be ~1.5 dB) while allowing
 # normal loudness measurement variance.
 GAIN_TOL_DB = 0.30
-TP_TOL_DB = 0.30             # true peak may slightly exceed ceiling by this
+TP_TOL_DB = 0.30             # tolerance for the expected peak reduction on attenuation
 
 # Re-encode detection: compare full decoded streams with streaming chunked
 # comparison to avoid memory issues. No duration limit, native sample rate.
 # Absolute tolerance for per-sample difference after gain scaling.
-REENCODE_ABS_TOL = 0.05
+REENCODE_ABS_TOL = 1e-6
+REENCODE_REL_TOL = 1e-4
 REENCODE_CHUNK_SAMPLES = 65536
 
 # Bitrate verification: lossless gain must not change bitstream at all.
@@ -131,7 +135,7 @@ class GainPlan:
     Attributes:
         ideal_gain_db: Theoretical gain (dB) to reach TARGET_LUFS.
         peak_limited_max_db: Maximum positive gain (dB) allowed by true-peak ceiling.
-        steps: Integer number of 1.5 dB steps to apply (signed).
+        steps: Integer number of approximately 1.5 dB steps to apply (signed).
         internal_status: One of "ALREADY_OPTIMAL", "NORMALIZED", "PEAK_LIMITED".
         reason: Human-readable explanation of the decision.
         warnings: List of warning strings (empty if none).
@@ -258,13 +262,72 @@ def _max_audio_duration(*values):
     return max(durations) if durations else None
 
 
-def _run(tools, cmd, timeout=SHORT_TOOL_TIMEOUT_SECONDS, operation="tool", **kw):
+class CancelledError(BaseException):
+    """Unwind all work without turning cancellation into an ordinary failure."""
+
+
+_cancelled = threading.Event()
+_cancel_signal = None
+_active_processes: set[subprocess.Popen] = set()
+_process_lock = threading.Lock()
+
+
+def _check_cancelled():
+    if _cancelled.is_set():
+        raise CancelledError()
+
+
+def _start_process(cmd, **kwargs):
+    with _process_lock:
+        _check_cancelled()
+        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+        _active_processes.add(proc)
+    return proc
+
+
+def _stop_process(proc):
+    # Each tool owns a process group, including any children it launches.
     try:
-        return subprocess.run(
-            cmd, env=tools["env"], capture_output=True, timeout=timeout, **kw
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise ToolError(f"{operation} timed out after {timeout} seconds") from exc
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+    with _process_lock:
+        _active_processes.discard(proc)
+
+
+def _run(tools, cmd, timeout=SHORT_TOOL_TIMEOUT_SECONDS, operation="tool", **kw):
+    proc = _start_process(cmd, env=tools["env"], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, **kw)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            _check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ToolError(f"{operation} timed out after {timeout} seconds")
+            try:
+                stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
+                _check_cancelled()
+                return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        _stop_process(proc)
+
+
+def _require_success(proc, operation):
+    if proc.returncode != 0:
+        snippet = proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+        raise ToolError(f"{operation} failed (rc={proc.returncode}): {snippet}")
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +367,9 @@ def _probe_all(path, tools):
         "-of", "json", path,
     ]
     proc = _run(tools, cmd)
+    _require_success(proc, "audio probe")
+    if proc.stderr.strip():
+        raise ToolError("audio probe reported errors: " + proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN])
     try:
         data = json.loads(proc.stdout.decode("utf-8", "replace"))
     except json.JSONDecodeError as exc:
@@ -364,7 +430,10 @@ def measure_integrated_lufs(path, tools, duration=None):
     value = m.group(1).lower()
     if value in ("inf", "-inf", "nan"):
         raise ToolError("integrated loudness is undefined (silence?)")
-    return float(value)
+    measured = float(value)
+    if not math.isfinite(measured):
+        raise ToolError("integrated loudness is not finite")
+    return measured
 
 
 def measure_true_peak(path, tools, mult=4, sr=None, duration=None):
@@ -387,6 +456,7 @@ def measure_true_peak(path, tools, mult=4, sr=None, duration=None):
             "-select_streams", "a:0", "-of", "csv=p=0", path,
         ]
         proc = _run(tools, cmd)
+        _require_success(proc, "sample-rate probe")
         out = proc.stdout.decode().strip()
         if not out:
             raise ToolError("could not read sample rate")
@@ -394,25 +464,24 @@ def measure_true_peak(path, tools, mult=4, sr=None, duration=None):
     osr = sr * mult
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-nostats", "-i", path,
-        "-af", "aresample=%d,astats=metadata=1" % osr, "-f", "null", "-",
+        "-af", "aresample=%d,aformat=sample_fmts=fltp,astats=metadata=1" % osr, "-f", "null", "-",
     ]
     proc = _run(
         tools, cmd, timeout=_duration_timeout(duration),
         operation="true-peak analysis",
     )
+    _require_success(proc, "true-peak analysis")
     text = proc.stderr.decode("utf-8", "replace")
 
     peaks = re.findall(r"Peak level dB:\s*([-\d.eE+inf]+)", text)
     if not peaks:
         raise ToolError("astats returned no peak level")
 
-    # astats=metadata=1 emits per-frame stats; the true peak is the maximum
-    # across all frames/stages, not the last one.
+    # astats reports cumulative per-channel and overall peaks at end of stream.
     value = max(float(p) for p in peaks)
     if math.isinf(value) or math.isnan(value):
-        # Silent or degenerate file: no measurable peak. Return -inf so
-        # downstream math (choose_gain) can explicitly reject boosting.
-        return float("-inf")
+        # No finite measurement means the verification cannot be trusted.
+        raise ToolError("true peak is undefined or not finite")
     return value
 
 
@@ -449,6 +518,7 @@ def _sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            _check_cancelled()
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -522,7 +592,7 @@ def validate_analysis_cache_document(cache):
                 return False
             if not math.isfinite(integrated_lufs):
                 return False
-            if not math.isfinite(true_peak_dbtp) and true_peak_dbtp != float("-inf"):
+            if not math.isfinite(true_peak_dbtp):
                 return False
             if not isinstance(analysis.get("probe_info"), dict):
                 return False
@@ -656,7 +726,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
         )
 
     # Positive gain requested -> peak safety dominates.
-    if peak_limited_max < STEP_DB:
+    if peak_limited_max < EXACT_STEP_DB:
         # Even a single +1.5 dB step would push past the -1 dBTP ceiling.
         if peak_limited_max <= 0:
             reason = ("true peak %.1f dBTP already at/above ceiling; "
@@ -673,7 +743,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
             warnings=warnings,
         )
 
-    max_steps = int(math.floor(peak_limited_max / STEP_DB))
+    max_steps = int(math.floor(peak_limited_max / EXACT_STEP_DB))
     desired_steps = _round_half_away_from_zero(desired / STEP_DB)
     steps = min(desired_steps, max_steps)
 
@@ -710,12 +780,9 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
 # Lossless gain application (never re-encodes)
 # ---------------------------------------------------------------------------
 
-# Tracks in-flight .lufspot_tmp files so a SIGTERM/SIGINT handler can remove
-# them even when the normal `except BaseException` cleanup in
-# apply_lossless_gain cannot run (Python's default SIGTERM disposition exits
-# immediately without unwinding the stack). Guarded by a lock because
-# apply_lossless_gain may run in a ThreadPoolExecutor worker while the signal
-# handler runs on the main thread.
+# Temporary ownership spans copying, gain application and verification.
+# Cancellation first unwinds workers and reaps tools; final cleanup retries
+# any owned paths that could not be removed during ordinary unwinding.
 _inflight_tmps: set[str] = set()
 _inflight_lock = threading.Lock()
 
@@ -731,31 +798,52 @@ def _unregister_tmp(path):
 
 
 def cleanup_inflight_tmps(signum=None, frame=None):
-    """Remove every tracked .lufspot_tmp file, then re-raise the default
-    disposition so the parent process observes the original signal exit
-    status (e.g. the .app launcher checks terminationStatus == SIGTERM).
-
-    Safe to install as a SIGTERM/SIGINT handler on the main thread.
-    """
-    with _inflight_lock:
-        for p in list(_inflight_tmps):
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except OSError:
-                pass
-            _inflight_tmps.discard(p)
+    """Signals only request cancellation; ordinary unwinding owns cleanup."""
+    global _cancel_signal
     if signum is not None:
-        signal.signal(signum, signal.SIG_DFL)
-        os.kill(os.getpid(), signum)
+        _cancel_signal = signum
+        _cancelled.set()
+        return
+    with _process_lock:
+        processes = list(_active_processes)
+    for proc in processes:
+        _stop_process(proc)
+    with _inflight_lock:
+        for path in list(_inflight_tmps):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue  # Retain ownership for a later cleanup attempt.
+            _inflight_tmps.discard(path)
+
+
+def _finish_cancellation():
+    if _cancel_signal is not None:
+        cleanup_inflight_tmps()
+        signal.signal(_cancel_signal, signal.SIG_DFL)
+        os.kill(os.getpid(), _cancel_signal)
 
 
 def install_signal_handlers():
     """Install worker cleanup handlers without changing embedders at import time."""
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, cleanup_inflight_tmps)
-    if hasattr(signal, "SIGINT"):
-        signal.signal(signal.SIGINT, cleanup_inflight_tmps)
+    signal.signal(signal.SIGTERM, cleanup_inflight_tmps)
+    signal.signal(signal.SIGINT, cleanup_inflight_tmps)
+    atexit.unregister(_finish_cancellation)
+    atexit.register(_finish_cancellation)
+
+
+def _copy_input(src, dst):
+    """Copy bytes in bounded chunks so cancellation can interrupt large inputs."""
+    with open(src, "rb") as source, open(dst, "wb") as target:
+        while True:
+            _check_cancelled()
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
+            target.write(chunk)
+    shutil.copystat(src, dst)
 
 
 def apply_lossless_gain(src, dst, steps, tools):
@@ -764,6 +852,7 @@ def apply_lossless_gain(src, dst, steps, tools):
     The source is never touched. A temporary file is used and only renamed
     into place on success.
     """
+    _check_cancelled()
     dst_dir = os.path.dirname(dst) or "."
     try:
         os.makedirs(dst_dir, exist_ok=True)
@@ -779,7 +868,7 @@ def apply_lossless_gain(src, dst, steps, tools):
     _register_tmp(tmp)
     try:
         try:
-            shutil.copy2(src, tmp)
+            _copy_input(src, tmp)
         except OSError as exc:
             raise _filesystem_tool_error("Failed to copy input", exc) from exc
         cmd = [tools["mp3rgain"], "-g", str(int(steps)), "-p", tmp]
@@ -791,6 +880,7 @@ def apply_lossless_gain(src, dst, steps, tools):
             )
         if not os.path.exists(tmp):
             raise ToolError("mp3rgain produced no output")
+        _check_cancelled()
         os.replace(tmp, dst)
     except BaseException:
         if os.path.exists(tmp):
@@ -811,14 +901,14 @@ def apply_lossless_gain(src, dst, steps, tools):
 def _decode_raw_stream(path, tools, duration=None):
     """Decode full audio to raw float32 PCM at native sample rate, yielding chunks.
 
-    Yields (chunk_bytes, sample_rate) where chunk_bytes is a bytes object
-    containing float32 little-endian samples (4 bytes per sample per channel).
+    Yields bytes containing float32 little-endian samples (4 bytes per sample
+    per channel).
     """
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-loglevel", "error", "-i", path,
         "-f", "f32le", "-acodec", "pcm_f32le", "-",
     ]
-    proc = subprocess.Popen(
+    proc = _start_process(
         cmd, env=tools["env"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         bufsize=0,
     )
@@ -851,6 +941,7 @@ def _decode_raw_stream(path, tools, duration=None):
     try:
         stdout_open = True
         while stdout_open:
+            _check_cancelled()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ToolError(
@@ -877,7 +968,7 @@ def _decode_raw_stream(path, tools, duration=None):
         remaining = max(0.01, deadline - time.monotonic())
         proc.wait(timeout=remaining)
         stderr_thread.join(timeout=1)
-        if proc.returncode != 0:
+        if proc.returncode != 0 or stderr_buffer:
             stderr_text = stderr_buffer.decode("utf-8", "replace")
             raise ToolError("decode failed: " + stderr_text)
     except subprocess.TimeoutExpired as exc:
@@ -886,13 +977,7 @@ def _decode_raw_stream(path, tools, duration=None):
         ) from exc
     finally:
         selector.close()
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        _stop_process(proc)
         proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
@@ -907,6 +992,7 @@ def _get_sample_rate(path, tools):
         "-select_streams", "a:0", "-of", "csv=p=0", path,
     ]
     proc = _run(tools, cmd)
+    _require_success(proc, "sample-rate probe")
     out = proc.stdout.decode().strip()
     if not out:
         raise ToolError("could not read sample rate")
@@ -927,7 +1013,8 @@ def no_reencode_detected(original, result, expected_gain_db, tools, duration=Non
         result_sr = _get_sample_rate(result, tools)
         if orig_sr != result_sr:
             return False  # Sample rate change = re-encode
-        g = 10 ** (expected_gain_db / 20.0)
+        g = 2 ** (expected_gain_db / STEP_DB / 4.0)
+        sample_count = 0
         orig_stream = _decode_raw_stream(original, tools, duration=duration)
         result_stream = _decode_raw_stream(result, tools, duration=duration)
         try:
@@ -941,14 +1028,18 @@ def no_reencode_detected(original, result, expected_gain_db, tools, duration=Non
                 a_floats = struct.iter_unpack("<f", a_chunk)
                 b_floats = struct.iter_unpack("<f", b_chunk)
                 for (a,), (b,) in zip(a_floats, b_floats, strict=True):
-                    if abs(b - a * g) >= REENCODE_ABS_TOL:
+                    if not math.isfinite(a) or not math.isfinite(b):
                         return False
+                    expected = a * g
+                    if abs(b - expected) > REENCODE_ABS_TOL + REENCODE_REL_TOL * abs(expected):
+                        return False
+                    sample_count += 1
         finally:
             for stream in (orig_stream, result_stream):
                 close = getattr(stream, "close", None)
                 if close is not None:
                     close()
-        return True
+        return sample_count > 0
     except Exception:  # noqa: BLE001
         return None
 
@@ -961,8 +1052,11 @@ def _get_frame_count(path, tools):
         "-select_streams", "a:0", "-of", "csv=p=0", path,
     ]
     proc = _run(tools, cmd)
-    lines = proc.stdout.decode().strip().splitlines()
-    return len([line for line in lines if line])
+    _require_success(proc, "frame-count probe")
+    lines = [line.rstrip(",") for line in proc.stdout.decode().strip().splitlines()]
+    if not lines or any(not line.isdigit() or int(line) <= 0 for line in lines):
+        raise ToolError("frame-count probe returned invalid packet sizes")
+    return len(lines)
 
 
 def _compare_id3_frames(original, result):
@@ -1080,7 +1174,14 @@ def verify(original, result, plan, tools, original_probe=None):
         expected = plan["steps"] * STEP_DB
         actual = a["integrated_lufs"] - plan["orig_lufs"]
         checks["gain_matches"] = abs(actual - expected) <= GAIN_TOL_DB
-        checks["true_peak_safe"] = a["true_peak_dbtp"] <= PEAK_CEILING_DBTP + TP_TOL_DB
+        if plan["steps"] > 0:
+            checks["true_peak_safe"] = a["true_peak_dbtp"] <= PEAK_CEILING_DBTP
+        else:
+            original_tp = plan.get("orig_tp")
+            checks["true_peak_safe"] = (
+                original_tp is not None and math.isfinite(original_tp)
+                and abs(a["true_peak_dbtp"] - original_tp - expected) <= TP_TOL_DB
+            )
         checks["resulting_lufs"] = a["integrated_lufs"]
         checks["resulting_tp"] = a["true_peak_dbtp"]
     else:
@@ -1164,9 +1265,8 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
     analysis error) returns ``(row, None, None, None)`` with *row*'s status
     already set.
 
-    If *analysis_cache* is a dict mapping input paths to pre-computed analysis
-    dicts (with keys ``integrated_lufs``, ``true_peak_dbtp``, ``probe_info``),
-    those values are reused instead of re-analysing with ffmpeg.
+    *analysis_cache* maps input paths to fingerprinted entries. Reuse always
+    requires a matching stat and SHA-256 fingerprint.
     """
     row = _blank_row(src, dst)
     if not src.lower().endswith(".mp3"):
@@ -1217,66 +1317,77 @@ def process_file(src, dst, tools, analysis_cache=None):
         row["warnings"] = "; ".join(warn)
         return row
 
-    candidate = dst + ".lufspot_verify_tmp"
+    candidate = None
     try:
-        apply_lossless_gain(src, candidate, plan.steps, tools)
+        _check_cancelled()
+        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        fd, candidate = tempfile.mkstemp(suffix=".lufspot_verify_tmp", dir=os.path.dirname(dst) or ".")
+        os.close(fd)
         _register_tmp(candidate)
-    except Exception as exc:  # noqa: BLE001
-        row["status"] = "FAILED"
-        row["warnings"] = str(exc)
-        return row
-
-    try:
-        ok, checks = verify(src, candidate, {"steps": plan.steps, "orig_lufs": a["integrated_lufs"]}, tools, original_probe=a.get("probe_info"))
-    except Exception as exc:  # noqa: BLE001 — verify must not abort the batch
-        try:
-            os.remove(candidate)
-        except FileNotFoundError:
-            pass
-        _unregister_tmp(candidate)
-        row["status"] = "FAILED"
-        warn.append("verification error: " + str(exc))
-        row["warnings"] = "; ".join(warn)
-        return row
-
-    row["resulting_lufs"] = (
-        "%.2f" % checks["resulting_lufs"] if checks["resulting_lufs"] is not None else ""
-    )
-    row["resulting_tp"] = (
-        "%.2f" % checks["resulting_tp"] if checks["resulting_tp"] is not None else ""
-    )
-
-    if not ok:
-        try:
-            os.remove(candidate)
-        except FileNotFoundError:
-            pass
-        _unregister_tmp(candidate)
-        row["status"] = "FAILED"
-        failed = [k for k, v in checks.items() if not v]
-        warn.append("verification failed: " + ", ".join(failed))
-        row["warnings"] = "; ".join(warn)
-        return row
-
-    try:
-        os.replace(candidate, dst)
-    except OSError as exc:
-        try:
-            os.remove(candidate)
-        except FileNotFoundError:
-            pass
-        _unregister_tmp(candidate)
-        row["status"] = "FAILED"
-        row["warnings"] = str(
-            _filesystem_tool_error("failed to publish verified output", exc)
+        apply_lossless_gain(src, candidate, plan.steps, tools)
+        ok, checks = verify(
+            src, candidate,
+            {"steps": plan.steps, "orig_lufs": a["integrated_lufs"], "orig_tp": a["true_peak_dbtp"]},
+            tools, original_probe=a.get("probe_info"),
         )
-        return row
-    _unregister_tmp(candidate)
-
-    row["status"] = resolve_status(plan, phase="apply", apply_ok=True, verify_ok=True)
-    row["reason"] = plan.reason
+        for key in ("resulting_lufs", "resulting_tp"):
+            row[key] = "%.2f" % checks[key] if checks.get(key) is not None else ""
+        if not ok:
+            failed = [key for key, value in checks.items() if value is False]
+            raise ToolError("verification failed: " + ", ".join(failed))
+        try:
+            published = _publish_candidate(candidate, dst)
+        except OSError as exc:
+            raise _filesystem_tool_error("failed to publish verified output", exc) from exc
+        row["output_path"] = published
+        row["status"] = resolve_status(plan, phase="apply")
+        row["reason"] = plan.reason
+    except Exception as exc:  # A single failed file must not abort its batch.
+        row["status"] = "FAILED"
+        error = _filesystem_tool_error("file operation failed", exc) if isinstance(exc, OSError) else exc
+        warn.append(str(error))
+    finally:
+        if candidate is not None:
+            try:
+                os.unlink(candidate)
+            except FileNotFoundError:
+                _unregister_tmp(candidate)
+            except OSError as exc:
+                warn.append("could not remove temporary candidate: " + str(exc))
+            else:
+                _unregister_tmp(candidate)
     row["warnings"] = "; ".join(warn)
     return row
+
+
+def _publish_exclusive(candidate, destination):
+    if sys.platform == "darwin":
+        # Darwin renamex_np(RENAME_EXCL) also supports volumes without hard links.
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(os.fsencode(candidate), os.fsencode(destination), 0x00000004):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), destination)
+    else:
+        os.link(candidate, destination)
+
+
+def _publish_candidate(candidate, destination):
+    """Atomically create a public name without ever replacing an existing file.
+
+    The candidate is on the destination volume. Exclusive publication resolves
+    case/Unicode aliases and races in the filesystem; no check-then-replace window.
+    """
+    base, ext = os.path.splitext(destination)
+    for index in itertools.count(1):
+        _check_cancelled()
+        path = destination if index == 1 else f"{base} ({index}){ext}"
+        try:
+            _publish_exclusive(candidate, path)
+        except FileExistsError:
+            continue
+        return path
 
 
 PREVIEW_COLUMNS = [
@@ -1442,6 +1553,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
 
     def _run_one(item):
         fp, dst = item
+        _check_cancelled()
         try:
             row = worker_fn(fp, dst, tools, analysis_cache=analysis_cache)
         except Exception as exc:  # noqa: BLE001
@@ -1450,13 +1562,13 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
             with _lock:
                 _done[0] += 1
                 cur = _done[0]
-            if on_progress:
-                on_progress(cur, total, fp, "processing")
-            if on_result:
-                try:
-                    on_result(row, cur, total)
-                except Exception:  # noqa: BLE001
-                    pass
+                if on_progress:
+                    on_progress(cur, total, fp, "processing")
+                if on_result:
+                    try:
+                        on_result(row, cur, total)
+                    except Exception:  # noqa: BLE001
+                        pass
         return row
 
     if max_workers <= 1 or total <= 1:
@@ -1464,21 +1576,29 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
 
     rows = [None] * total
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        future_to_idx = {
-            pool.submit(_run_one, item): i
-            for i, item in enumerate(destinations)
-        }
-        for future in concurrent.futures.as_completed(future_to_idx):
-            idx = future_to_idx[future]
-            try:
-                rows[idx] = future.result()
-            except Exception as exc:  # noqa: BLE001
-                fp, dst = destinations[idx]
-                rows[idx] = _failed_row(fp, dst, "worker error: " + str(exc))
+        pending: dict[concurrent.futures.Future, int] = {}
+        next_index = 0
+        while next_index < total or pending:
+            _check_cancelled()
+            while next_index < total and len(pending) < max_workers:
+                _check_cancelled()
+                pending[pool.submit(_run_one, destinations[next_index])] = next_index
+                next_index += 1
+            done, _ = concurrent.futures.wait(
+                pending, timeout=0.1, return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for future in done:
+                idx = pending.pop(future)
+                try:
+                    rows[idx] = future.result()
+                except Exception as exc:
+                    fp, dst = destinations[idx]
+                    rows[idx] = _failed_row(fp, dst, "worker error: " + str(exc))
+
     return rows
 
 
-def _build_destinations(paths, output_root=None):
+def _build_destinations(paths, output_root=None, content_roots=None):
     """Collect items from *paths* and return (destinations, output_root).
 
     *destinations* is a list of ``(src, dst)`` tuples with unique output
@@ -1489,6 +1609,10 @@ def _build_destinations(paths, output_root=None):
     destinations = []
     used: set[str] = set()
     for fp, cr in items:
+        if content_roots is not None:
+            cr = content_roots[fp]
+            if os.path.commonpath([os.path.realpath(fp), os.path.realpath(cr)]) != os.path.realpath(cr):
+                raise ToolError("input is outside its content root")
         rel = os.path.relpath(fp, cr)
         dst = os.path.join(output_root, rel)
         dst = _unique_path(dst, used)
@@ -1497,7 +1621,7 @@ def _build_destinations(paths, output_root=None):
 
 
 def preview_paths(paths, tools, max_workers=None, on_progress=None,
-                   on_result=None, analysis_cache=None, output_root=None):
+                   on_result=None, analysis_cache=None, output_root=None, content_roots=None):
     """Analyze a list of dropped files/folders without applying changes.
 
     Returns (preview_rows, output_root) -- same layout as process_paths()
@@ -1510,7 +1634,7 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None,
     If *output_root* is provided, it overrides the auto-computed output
     directory.
     """
-    destinations, output_root = _build_destinations(paths, output_root)
+    destinations, output_root = _build_destinations(paths, output_root, content_roots)
     rows = _run_batch(destinations, tools, preview_file, max_workers,
                       on_progress, analysis_cache=analysis_cache,
                       on_result=on_result)
@@ -1518,7 +1642,7 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None,
 
 
 def process_paths(paths, tools, max_workers=None, on_progress=None,
-                   analysis_cache=None, on_result=None, output_root=None):
+                   analysis_cache=None, on_result=None, output_root=None, content_roots=None):
     """Process a list of dropped files/folders.
 
     Returns (rows, output_root).
@@ -1537,7 +1661,7 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
     If *output_root* is provided, it overrides the auto-computed output
     directory.
     """
-    destinations, output_root = _build_destinations(paths, output_root)
+    destinations, output_root = _build_destinations(paths, output_root, content_roots)
     rows = _run_batch(destinations, tools, process_file, max_workers,
                       on_progress, analysis_cache=analysis_cache,
                       on_result=on_result)
