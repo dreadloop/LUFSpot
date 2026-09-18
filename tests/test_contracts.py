@@ -96,16 +96,17 @@ def test_choose_gain_rejects_inconclusive_numbers(lufs, tp):
         C.choose_gain(lufs, tp)
 
 
-def test_invalid_analysis_becomes_failed_row():
+def test_invalid_analysis_becomes_failed_row(tmp_path):
+    source = tmp_path / "song.mp3"
+    source.write_bytes(b"audio")
     analysis = {
         "ok": True, "integrated_lufs": -18.0, "true_peak_dbtp": float("nan"),
         "error": None, "probe_info": {"codec": "mp3"},
     }
     with (
-        patch.object(C.os.path, "isfile", return_value=True),
         patch.object(C, "analyze", return_value=analysis),
     ):
-        row = C.preview_file("/song.mp3", "/out.mp3", {})
+        row = C.preview_file(str(source), str(tmp_path / "out.mp3"), {})
     assert row["status"] == "FAILED"
     assert "invalid audio analysis" in row["warnings"]
 
@@ -296,7 +297,7 @@ def test_failed_verification_never_publishes_candidate(tmp_path):
         row = C.process_file(str(source), str(destination), {})
     assert row["status"] == "FAILED"
     assert not destination.exists()
-    assert not Path(str(destination) + ".lufspot_verify_tmp").exists()
+    assert not list(destination.parent.glob("*.lufspot_verify_tmp"))
 
 
 def test_publish_failure_preserves_existing_output_and_removes_candidate(tmp_path):
@@ -327,7 +328,7 @@ def test_publish_failure_preserves_existing_output_and_removes_candidate(tmp_pat
     assert "failed to publish verified output" in row["warnings"]
     assert destination.read_bytes() == b"published"
     assert source.read_bytes() == b"source"
-    assert not Path(str(destination) + ".lufspot_verify_tmp").exists()
+    assert not list(destination.parent.glob("*.lufspot_verify_tmp"))
 
 
 def test_mp3rgain_failure_removes_temporary_output(tmp_path):
@@ -605,7 +606,6 @@ def test_appkit_source_contracts_use_current_status_vocabulary():
 
 def test_appkit_source_contracts_guard_tasks_and_wait_for_both_pipes():
     source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
-    assert "self.activeTask != nil || self.cleanupInProgress" in source
     assert "self.activeTask != nil || !self.fileList.count" in source
     assert "!self.processTerminated || !self.stdoutEOF || !self.stderrEOF" in source
     task_finalizer = source.split("- (void)taskDidTerminate:", 1)[1].split("- (void)cancelCompleted", 1)[0]
@@ -691,7 +691,6 @@ def test_appkit_uses_private_worker_protocol_without_temp_cache_bridge():
     assert '@"fatal_error"' in source
     assert "LUFSpotWorkerProtocolVersion = 3" in source
     assert '@"analysis_cache_entry"' in source
-    assert '@"LUFSpotActiveOutputRoot"' in source
     assert "analysisCachePath" not in source
     for removed_flag in ("--dry-run", "--progress", "--cache-json", "--output-dir", "--no-notify"):
         assert removed_flag not in source

@@ -57,6 +57,7 @@ if os.path.isdir(_VENDOR_DIR):
     sys.path.insert(0, _VENDOR_DIR)
 
 try:
+    from mutagen.apev2 import APENoHeaderError, APEv2
     from mutagen.id3 import ID3, ID3NoHeaderError
     MUTAGEN_AVAILABLE = True
 except Exception:
@@ -291,6 +292,12 @@ def _stop_process(proc):
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # macOS can deny a group signal after its last live member exits.
+        # Reap our child before treating that denial as completed cleanup;
+        # a denial for a still-running child remains an error.
+        if proc.poll() is None:
+            raise
     try:
         proc.wait(timeout=0.5)
     except subprocess.TimeoutExpired:
@@ -299,6 +306,12 @@ def _stop_process(proc):
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # macOS can deny a group signal after its last live member exits.
+        # Reap our child before treating that denial as completed cleanup;
+        # a denial for a still-running child remains an error.
+        if proc.poll() is None:
+            raise
     proc.wait()
     with _process_lock:
         _active_processes.discard(proc)
@@ -527,18 +540,24 @@ def input_fingerprint(path):
     """Return a stable identity for safely reusing expensive analysis."""
     canonical = os.path.realpath(path)
     stat = os.stat(canonical)
+    digest = _sha256(canonical)
+    after = os.stat(canonical)
+    if (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+    ) or os.path.realpath(path) != canonical:
+        raise ToolError("input changed while fingerprinting")
     return {
         "canonical_path": canonical,
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
-        "sha256": _sha256(canonical),
+        "sha256": digest,
     }
 
 
 def make_analysis_cache_entry(path, analysis):
     """Build the versioned cache entry shared by the worker and AppKit."""
     return {
-        "fingerprint": input_fingerprint(path),
+        "fingerprint": analysis.get("_fingerprint") or input_fingerprint(path),
         "analysis": {
             "ok": bool(analysis.get("ok")),
             "integrated_lufs": analysis.get("integrated_lufs"),
@@ -613,15 +632,13 @@ def cached_analysis_for(path, cache):
         return None
     try:
         stat = os.stat(canonical)
-        if (
-            fingerprint.get("canonical_path") != canonical
-            or fingerprint.get("size") != stat.st_size
-            or fingerprint.get("mtime_ns") != stat.st_mtime_ns
-        ):
+        if (fingerprint.get("canonical_path") != canonical
+                or fingerprint.get("size") != stat.st_size
+                or fingerprint.get("mtime_ns") != stat.st_mtime_ns):
             return None
-        if fingerprint.get("sha256") != _sha256(canonical):
+        if fingerprint != input_fingerprint(path):
             return None
-    except OSError:
+    except (OSError, ToolError):
         return None
     required = ("ok", "integrated_lufs", "true_peak_dbtp", "probe_info")
     if not all(key in analysis for key in required) or not analysis.get("ok"):
@@ -808,6 +825,10 @@ def cleanup_inflight_tmps(signum=None, frame=None):
         processes = list(_active_processes)
     for proc in processes:
         _stop_process(proc)
+    _cleanup_owned_tmps()
+
+
+def _cleanup_owned_tmps():
     with _inflight_lock:
         for path in list(_inflight_tmps):
             try:
@@ -824,6 +845,8 @@ def _finish_cancellation():
         cleanup_inflight_tmps()
         signal.signal(_cancel_signal, signal.SIG_DFL)
         os.kill(os.getpid(), _cancel_signal)
+    else:
+        _cleanup_owned_tmps()
 
 
 def install_signal_handlers():
@@ -882,12 +905,16 @@ def apply_lossless_gain(src, dst, steps, tools):
             raise ToolError("mp3rgain produced no output")
         _check_cancelled()
         os.replace(tmp, dst)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
     finally:
-        _unregister_tmp(tmp)
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            _unregister_tmp(tmp)
+        except OSError:
+            # Preserve ownership and the original failure for cleanup retry.
+            pass
+        else:
+            _unregister_tmp(tmp)
     return True
 
 
@@ -1059,6 +1086,25 @@ def _get_frame_count(path, tools):
     return len(lines)
 
 
+def _compare_other_metadata(original, result):
+    """Preserve APE values (including binary artwork) and the raw ID3v1 tag."""
+    def read(path):
+        try:
+            ape = APEv2(path)
+            values = {key.lower(): value for key, value in ape.items()
+                      if key.lower() not in IGNORE_TAGS}
+        except APENoHeaderError:
+            values = {}
+        with open(path, "rb") as source:
+            source.seek(0, os.SEEK_END)
+            size = source.tell()
+            source.seek(max(0, size - 128))
+            tail = source.read()
+        return values, tail if len(tail) == 128 and tail.startswith(b"TAG") else None
+
+    return read(original) == read(result)
+
+
 def _compare_id3_frames(original, result):
     """Compare ID3 frames between original and result using mutagen.
 
@@ -1068,7 +1114,7 @@ def _compare_id3_frames(original, result):
     - changed_frames: list of frame IDs where content differs
     """
     if not MUTAGEN_AVAILABLE:
-        return True, [], []
+        return False, ["metadata verifier unavailable"], []
 
     try:
         orig_id3 = ID3(original)
@@ -1079,6 +1125,8 @@ def _compare_id3_frames(original, result):
     except ID3NoHeaderError:
         result_id3 = None
 
+    if not _compare_other_metadata(original, result):
+        return False, [], ["APEv2 or ID3v1 metadata changed"]
     if orig_id3 is None and result_id3 is None:
         return True, [], []
     if orig_id3 is None or result_id3 is None:
@@ -1109,6 +1157,8 @@ def _compare_id3_frames(original, result):
 
     missing = []
     changed = []
+    if orig_id3.unknown_frames != result_id3.unknown_frames:
+        changed.append("unknown ID3 frames")
     for frame_id, orig_frame in orig_frames.items():
         if frame_id in ignore_frame_ids:
             continue
@@ -1190,23 +1240,16 @@ def verify(original, result, plan, tools, original_probe=None):
         checks["resulting_lufs"] = None
         checks["resulting_tp"] = None
 
-    # Metadata: use mutagen for frame-level comparison if available,
-    # fall back to ffprobe tag comparison
+    # Full supported-tag comparison is mandatory; ffprobe cannot establish
+    # preservation of binary artwork, unknown ID3 frames or APE values.
     if MUTAGEN_AVAILABLE:
         meta_ok, missing_frames, changed_frames = _compare_id3_frames(original, result)
         checks["metadata_ok"] = meta_ok
         checks["metadata_missing_frames"] = missing_frames
         checks["metadata_changed_frames"] = changed_frames
     else:
-        ot = o_probe["tags"]
-        rt = r_probe["tags"]
-        missing = [
-            k for k in ot
-            if k not in IGNORE_TAGS and (k not in rt or rt[k] != ot[k])
-        ]
-        art_ok = (not o_probe["has_artwork"]) or r_probe["has_artwork"]
-        checks["metadata_ok"] = len(missing) == 0 and art_ok
-        checks["metadata_missing"] = missing
+        checks["metadata_ok"] = False
+        checks["metadata_missing"] = ["metadata verifier unavailable"]
 
     reencode = no_reencode_detected(
         original, result, plan["steps"] * STEP_DB, tools,
@@ -1278,11 +1321,15 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
         row["warnings"] = "input file not found"
         return row, None, None, None
 
-    cached = cached_analysis_for(src, analysis_cache)
-    if cached:
-        a = cached
-    else:
-        a = analyze(src, tools)
+    try:
+        before = input_fingerprint(src)
+        cached = cached_analysis_for(src, analysis_cache)
+        a = dict(cached if cached else analyze(src, tools))
+        if input_fingerprint(src) != before:
+            raise ToolError("input changed during analysis")
+        a["_fingerprint"] = before
+    except (OSError, ToolError) as exc:
+        return _failed_row(src, dst, str(exc)), None, None, None
     if not a["ok"]:
         row["status"] = "FAILED"
         row["warnings"] = a["error"]
@@ -1335,6 +1382,8 @@ def process_file(src, dst, tools, analysis_cache=None):
         if not ok:
             failed = [key for key, value in checks.items() if value is False]
             raise ToolError("verification failed: " + ", ".join(failed))
+        if input_fingerprint(src) != a["_fingerprint"]:
+            raise ToolError("input changed during normalization")
         try:
             published = _publish_candidate(candidate, dst)
         except OSError as exc:
@@ -1613,8 +1662,10 @@ def _build_destinations(paths, output_root=None, content_roots=None):
             cr = content_roots[fp]
             if os.path.commonpath([os.path.realpath(fp), os.path.realpath(cr)]) != os.path.realpath(cr):
                 raise ToolError("input is outside its content root")
-        rel = os.path.relpath(fp, cr)
+        rel = os.path.relpath(os.path.realpath(fp), os.path.realpath(cr)) if content_roots is not None else os.path.relpath(fp, cr)
         dst = os.path.join(output_root, rel)
+        if os.path.commonpath([os.path.realpath(dst), os.path.realpath(output_root)]) != os.path.realpath(output_root):
+            raise ToolError("destination is outside its output root")
         dst = _unique_path(dst, used)
         destinations.append((fp, dst))
     return destinations, output_root
@@ -1680,15 +1731,32 @@ REPORT_COLUMNS = [
 
 
 def write_csv(report_path, rows):
+    temporary = None
     try:
-        os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
-        with open(report_path, "w", newline="", encoding="utf-8") as f:
+        directory = os.path.dirname(report_path) or "."
+        os.makedirs(directory, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(suffix=".lufspot_tmp", dir=directory)
+        _register_tmp(temporary)
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=REPORT_COLUMNS)
             w.writeheader()
             for row in rows:
                 w.writerow({key: row.get(key, "") for key in REPORT_COLUMNS})
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, report_path)
     except OSError as exc:
         raise _filesystem_tool_error("Failed to write report", exc) from exc
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                _unregister_tmp(temporary)
+            except OSError:
+                pass
+            else:
+                _unregister_tmp(temporary)
 
 
 def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:

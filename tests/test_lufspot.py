@@ -738,7 +738,7 @@ class TestEdgeCases(LUFSpotTestCase):
         self.assertIn(row["status"], ("FAILED", "NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
 
     def test_many_files_batch(self):
-        """Processing many files (100+) should not leak memory or crash."""
+        """All 50 valid synthetic inputs should finish successfully."""
         # Create 50 files (smaller for test speed)
         paths = []
         for i in range(50):
@@ -749,9 +749,8 @@ class TestEdgeCases(LUFSpotTestCase):
         rows, out_root = C.process_paths(paths, self.tools, max_workers=4)
         self.assertEqual(len(rows), 50)
         statuses = [r["status"] for r in rows]
-        # All should be processed (not skipped/failed unless analysis fails)
-        failed = statuses.count("FAILED")
-        self.assertLessEqual(failed, 5)  # Allow some analysis failures
+        self.assertTrue(all(status in {"NORMALIZED", "CAP_NORMALIZED", "ALREADY_NORMAL", "ALREADY_CAP_NORMAL"}
+                            for status in statuses), rows)
 
     def test_symlink_in_folder(self):
         """Symlinks in dropped folder should be followed or skipped safely."""
@@ -857,13 +856,6 @@ class TestEdgeCases(LUFSpotTestCase):
         self.assertFalse(os.path.exists(os.path.join(out_root, "cover.jpg")))
         self.assertFalse(os.path.exists(os.path.join(out_root, "data.json")))
 
-    def test_verify_detects_reencode(self):
-        """verify should detect if mp3rgain re-encoded instead of lossless gain."""
-        # This is a structural test - we can't easily make mp3rgain re-encode
-        # but we verify the check exists
-        self.assertTrue(hasattr(C, "no_reencode_detected"))
-        self.assertTrue(hasattr(C, "_compare_id3_frames"))
-
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
 class TestBatchStress(LUFSpotTestCase):
     """Stress tests for batch processing."""
@@ -878,23 +870,27 @@ class TestBatchStress(LUFSpotTestCase):
             dst = os.path.join(self.tmp, f"serial_{os.path.basename(src)}")
             serial_rows.append(C.process_file(src, dst, self.tools))
 
-        # Parallel (max_workers=4)
-        parallel_rows = []
-        for src in paths:
-            dst = os.path.join(self.tmp, f"parallel_{os.path.basename(src)}")
-            parallel_rows.append(C.process_file(src, dst, self.tools))
+        parallel_rows, _ = C.process_paths(
+            paths, self.tools, max_workers=4,
+            output_root=os.path.join(self.tmp, "parallel"),
+        )
 
+        self.assertEqual(len(serial_rows), len(parallel_rows))
         for s, p in zip(serial_rows, parallel_rows):
+            self.assertNotEqual(s["status"], "FAILED", s)
             self.assertEqual(s["status"], p["status"])
             self.assertEqual(s["actual_mp3_gain_db"], p["actual_mp3_gain_db"])
 
-    def test_max_workers_zero_uses_default(self):
-        """max_workers=0 or None should use sensible default."""
-        src = self._gen("worker.mp3", "volume=0.5", br=192)
-        dst = os.path.join(self.tmp, "out", "worker.mp3")
-        # Should not raise
-        row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
+    def test_max_workers_zero_and_none(self):
+        """Zero uses serial execution; None selects the automatic worker count."""
+        paths = [self._gen(f"worker-{i}.mp3", "volume=0.5", br=192) for i in range(2)]
+        for workers in (0, None):
+            rows, _ = C.process_paths(paths, self.tools, max_workers=workers,
+                                      output_root=os.path.join(self.tmp, f"out-{workers}"))
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
+
 
 
 if __name__ == "__main__":

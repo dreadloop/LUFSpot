@@ -113,3 +113,6 @@ source_paths = ["backend/lufspot_core.py"]
 pytest_add_cli_args = ["-x", "--tb=short", "-q"]
 pytest_add_cli_args_test_selection = ["tests/"]
 use_setproctitle = false
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend"]

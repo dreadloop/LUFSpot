@@ -132,17 +132,18 @@ class TestChooseGainProperties:
 
     @given(lufs=lufs_strategy, tp=true_peak_strategy)
     @settings(max_examples=200)
+    @example(lufs=-36.0, tp=-23.5625)
     def test_idempotence_convergence(self, lufs, tp):
         """Re-running choose_gain on the result should converge to 0 steps."""
         plan1 = C.choose_gain(lufs, tp)
         if plan1.steps != 0:
-            # Simulate applying the gain
-            resulting_lufs = lufs + plan1.steps * C.STEP_DB
+            # Simulate the actual MP3 multiplier, not rounded display gain.
+            resulting_lufs = lufs + plan1.steps * C.EXACT_STEP_DB
             # True peak also shifts by same amount (unless it was -inf)
             if tp == float("-inf"):
                 resulting_tp = float("-inf")
             else:
-                resulting_tp = tp + plan1.steps * C.STEP_DB
+                resulting_tp = tp + plan1.steps * C.EXACT_STEP_DB
 
             plan2 = C.choose_gain(resulting_lufs, resulting_tp)
             # Second pass should require no further change
@@ -278,15 +279,15 @@ class TestIntegrationProperties:
             row = C.process_file(str(src), str(dst), tools)
             serial_rows.append(row)
 
-        # Parallel processing
-        parallel_rows = []
-        for src in paths:
-            dst = temp_dir / f"parallel_{src.name}"
-            row = C.process_file(str(src), str(dst), tools)
-            parallel_rows.append(row)
+        parallel_rows, _ = C.process_paths(
+            [str(src) for src in paths], tools, max_workers=4,
+            output_root=str(temp_dir / "parallel"),
+        )
 
         # Results should match (status, gain, resulting loudness)
+        assert len(serial_rows) == len(parallel_rows)
         for s, p in zip(serial_rows, parallel_rows):
+            assert s["status"] != "FAILED", s
             assert s["status"] == p["status"]
             assert s["actual_mp3_gain_db"] == p["actual_mp3_gain_db"]
             if s["resulting_lufs"] and p["resulting_lufs"]:

@@ -76,11 +76,18 @@ outputs remain accessible through **Open Output Folder** and the row menu.
 - Failed tool exits, decoding errors, and empty or non-finite decoded signals
   fail verification. Sample correspondence uses the exact MP3 multiplier with
   a small absolute and relative numerical tolerance.
+- Metadata verification includes ID3 frames, unknown ID3 frame data, ID3v1,
+  and APEv2 text/binary values. A gain tool that changes artwork metadata causes
+  rejection of the candidate.
 - Cancelling stops tool process groups before removing owned temporary files.
 - Failed or cancelled candidates are deleted. Successfully verified candidates
-  are atomically published into the output tree.
+  are atomically published into the output tree. Failed deletion is retried
+  while the worker retains ownership. Startup never deletes files by filename
+  suffix; a forced termination can leave temporary files for manual review.
 
-Every completed normalization writes a collision-resistant CSV report. Columns:
+Every completed normalization attempts to write a collision-resistant CSV report.
+Reports are published atomically after writing completes; a failed write leaves
+no partial final report. Columns:
 
 `input_path`, `output_path`, `original_lufs`, `original_tp`, `ideal_gain_db`,
 `peak_limited_max_gain_db`, `actual_mp3_gain_db`, `resulting_lufs`,
@@ -103,6 +110,12 @@ bash app/build_app.sh  # build and validate LUFSpot.app
 
 The core is in `backend/lufspot_core.py`, the private app-worker bridge is in
 `backend/lufspot_worker.py`, and the native AppKit application is in `app/main.m`.
+Editable and wheel installs expose the modules under the `backend` namespace,
+for example `import backend.lufspot_core`. This is an implicit namespace package;
+an `__init__.py` is not required. The top-level `import lufspot_core` used by tests
+and the bundled worker relies on their explicit local search-path setup, rather
+than a top-level module exported by the install.
+
 The worker protocol is an internal implementation detail; LUFSpot does not
 provide or support a command-line interface.
 See `AGENTS.md` for invariants and safe agentic-development guidance.

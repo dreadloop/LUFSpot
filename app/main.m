@@ -13,6 +13,8 @@
 #import <Cocoa/Cocoa.h>
 #import <signal.h>
 #import <unistd.h>
+#import <fcntl.h>
+#import <errno.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
 #import <QuartzCore/QuartzCore.h>
@@ -23,6 +25,97 @@ static const NSUInteger LUFSpotMaxDiagnosticBytes = 64 * 1024;
 
 static NSDictionary *LUFSpotDependencyRequest(void) {
     return @{@"protocol_version": @(LUFSpotWorkerProtocolVersion), @"operation": @"check_dependencies"};
+}
+
+// Bounded probes drain both streams while the child runs. Call off the UI thread.
+// A completed probe returns stdout even on a nonzero exit; callers check status.
+static NSData *LUFSpotRunProbe(NSTask *task, NSData *input, NSTimeInterval timeout,
+                               NSUInteger limit) {
+    NSPipe *out = [NSPipe pipe], *err = [NSPipe pipe], *in = [NSPipe pipe];
+    task.standardOutput = out;
+    task.standardError = err;
+    task.standardInput = input ? in : [NSFileHandle fileHandleWithNullDevice];
+    NSArray<NSFileHandle *> *handles = @[out.fileHandleForReading, err.fileHandleForReading];
+    for (NSFileHandle *handle in handles) {
+        int fd = handle.fileDescriptor;
+        int flags = fcntl(fd, F_GETFL);
+        if (flags == -1 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1) return nil;
+    }
+    if (![task launchAndReturnError:nil]) return nil;
+    BOOL failed = NO;
+    @try {
+        if (input) [in.fileHandleForWriting writeData:input];
+    } @catch (NSException *exception) {
+        (void)exception;
+        failed = YES;
+    }
+    [in.fileHandleForWriting closeFile];
+    NSMutableData *output = [NSMutableData data];
+    NSUInteger total = 0;
+    BOOL eof[2] = {NO, NO};
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + timeout;
+    while (!failed) {
+        for (NSUInteger i = 0; i < 2; i++) {
+            if (eof[i]) continue;
+            char bytes[8192];
+            ssize_t count = read(handles[i].fileDescriptor, bytes, sizeof(bytes));
+            if (count > 0) {
+                total += (NSUInteger)count;
+                if (total > limit) { failed = YES; break; }
+                if (i == 0) [output appendBytes:bytes length:(NSUInteger)count];
+            } else if (count == 0) {
+                eof[i] = YES;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                failed = YES;
+            }
+        }
+        if (!task.running && eof[0] && eof[1]) break;
+        if (NSProcessInfo.processInfo.systemUptime >= deadline) { failed = YES; break; }
+        [NSThread sleepForTimeInterval:0.001];
+    }
+    if (failed && task.running) kill(task.processIdentifier, SIGKILL);
+    for (NSFileHandle *handle in handles) [handle closeFile];
+    if (failed) {
+        // NSTask reaps its child. Give it a bounded interval to observe the
+        // forced exit, without an unbounded waitUntilExit on a stuck process.
+        NSTimeInterval reapDeadline = NSProcessInfo.processInfo.systemUptime + 1.0;
+        while (task.running && NSProcessInfo.processInfo.systemUptime < reapDeadline) {
+            [NSThread sleepForTimeInterval:0.001];
+        }
+    }
+    return failed ? nil : output;
+}
+
+static BOOL LUFSpotProbeSucceeded(NSTask *task, NSData *output) {
+    return output != nil && !task.running &&
+        task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
+}
+
+static NSString *LUFSpotDependencyFailure(NSTask *task, NSData *output) {
+    NSString *text = output ? [[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding] : nil;
+    NSDictionary *terminal = nil;
+    NSUInteger terminals = 0;
+    BOOL valid = text != nil;
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if (!line.length) continue;
+        id event = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        if (![event isKindOfClass:NSDictionary.class] || terminals ||
+            ![event[@"protocol_version"] isEqual:@(LUFSpotWorkerProtocolVersion)] ||
+            ![event[@"operation"] isEqual:@"check_dependencies"]) { valid = NO; break; }
+        if ([event[@"type"] isEqual:@"result"] || [event[@"type"] isEqual:@"fatal_error"]) {
+            terminal = event;
+            terminals++;
+        }
+    }
+    if (valid && terminals == 1) {
+        if (LUFSpotProbeSucceeded(task, output) && [terminal[@"type"] isEqual:@"result"] &&
+            [terminal[@"ok"] isEqual:@YES]) return nil;
+        if ([terminal[@"type"] isEqual:@"fatal_error"] &&
+            [terminal[@"error"] isKindOfClass:NSString.class] && [terminal[@"error"] length]) {
+            return terminal[@"error"];
+        }
+    }
+    return @"The dependency check failed, timed out, or returned an invalid response.";
 }
 
 // ---------------------------------------------------------------------------
@@ -340,7 +433,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     @property (nonatomic, copy) NSString *applyOutputPath;
     @property (nonatomic, copy) NSString *applyReportPath;
     @property (nonatomic, strong) NSMutableDictionary *analysisCache;
-    @property (nonatomic, assign) BOOL cleanupInProgress;
     @property (nonatomic, assign) BOOL operationInProgress;
     @property (nonatomic, strong) NSMutableArray<NSDictionary *> *deferredImports;
     @property (nonatomic, assign) CGFloat maximumStatusWidth;
@@ -354,6 +446,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     @property (nonatomic, assign) BOOL processTerminated;
     @property (nonatomic, strong) NSTask *terminatedTask;
     @property (nonatomic, assign) BOOL terminationPending;
+    @property (nonatomic, assign) NSUInteger workerLaunchGeneration;
     @end
 
 @implementation AppDelegate
@@ -371,7 +464,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     }
 
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 10.0;
     for (NSString *candidate in cands) {
+        if (NSProcessInfo.processInfo.systemUptime >= deadline) break;
         NSString *path = [candidate stringByStandardizingPath];
         if ([seen containsObject:path] ||
             ![[NSFileManager defaultManager] isExecutableFileAtPath:path]) continue;
@@ -380,14 +475,8 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         NSTask *probe = [[NSTask alloc] init];
         probe.executableURL = [NSURL fileURLWithPath:path];
         probe.arguments = @[@"-c", @"import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"];
-        probe.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-        probe.standardError = [NSFileHandle fileHandleWithNullDevice];
-        NSError *error = nil;
-        if ([probe launchAndReturnError:&error]) {
-            [probe waitUntilExit];
-            if (probe.terminationReason == NSTaskTerminationReasonExit &&
-                probe.terminationStatus == 0) return path;
-        }
+        NSData *output = LUFSpotRunProbe(probe, nil, 2.0, LUFSpotMaxDiagnosticBytes);
+        if (LUFSpotProbeSucceeded(probe, output)) return path;
     }
     return nil;
 }
@@ -398,71 +487,27 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 }
 
 - (void)checkDependenciesOnLaunch {
-    NSString *py = [self findPython];
-    if (!py.length) {
-        [self alertWithTitle:@"LUFSpot \u2014 setup needed"
-                      message:@"Python 3.10 or newer was not found. Please run setup.sh first."];
-        return;
-    }
-    NSString *worker = [self workerScript];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:worker]) {
-        [self alertWithTitle:@"LUFSpot \u2014 error"
-                      message:@"Private worker not found inside the app bundle."];
-        return;
-    }
-    
-    // Quick check for ffmpeg and mp3rgain via the worker's find_tools().
-    // Dispatch to background to avoid blocking the main thread during launch.
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSTask *checkTask = [[NSTask alloc] init];
-        checkTask.executableURL = [NSURL fileURLWithPath:py];
-        checkTask.arguments = @[worker];
-        NSMutableDictionary *checkEnvironment = [NSMutableDictionary dictionaryWithDictionary:
-            [[NSProcessInfo processInfo] environment]];
-        checkEnvironment[@"PYTHONDONTWRITEBYTECODE"] = @"1";
-        checkTask.environment = checkEnvironment;
-        NSPipe *inputPipe = [NSPipe pipe];
-        NSPipe *outputPipe = [NSPipe pipe];
-        NSPipe *errorPipe = [NSPipe pipe];
-        checkTask.standardInput = inputPipe;
-        checkTask.standardOutput = outputPipe;
-        checkTask.standardError = errorPipe;
-        
-        NSError *launchError = nil;
-        if ([checkTask launchAndReturnError:&launchError]) {
-            NSDictionary *request = LUFSpotDependencyRequest();
-            NSData *requestData = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
-            [[inputPipe fileHandleForWriting] writeData:requestData];
-            [[inputPipe fileHandleForWriting] closeFile];
-            [checkTask waitUntilExit];
-            NSData *outData = [[outputPipe fileHandleForReading] readDataToEndOfFile];
-            NSString *outStr = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding];
-            NSDictionary *terminalEvent = nil;
-            for (NSString *line in [outStr componentsSeparatedByCharactersInSet:
-                                    [NSCharacterSet newlineCharacterSet]]) {
-                NSData *lineData = [line dataUsingEncoding:NSUTF8StringEncoding];
-                if (!lineData.length) continue;
-                NSDictionary *event = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
-                if ([event isKindOfClass:[NSDictionary class]]) terminalEvent = event;
-            }
-            BOOL validSuccess = checkTask.terminationStatus == 0 &&
-                [terminalEvent[@"protocol_version"] isEqual:@(LUFSpotWorkerProtocolVersion)] &&
-                [terminalEvent[@"operation"] isEqual:@"check_dependencies"] &&
-                [terminalEvent[@"type"] isEqual:@"result"] &&
-                [terminalEvent[@"ok"] isEqual:@YES];
-            if (!validSuccess) {
-                NSString *specificError = [terminalEvent[@"error"] isKindOfClass:[NSString class]]
-                    ? terminalEvent[@"error"] : @"The private worker returned an invalid dependency-check response.";
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf showSetupAlertWithError:specificError];
-                });
-            }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *py = [weakSelf findPython];
+        NSString *worker = [weakSelf workerScript];
+        NSString *failure = nil;
+        if (!py.length) {
+            failure = @"Python 3.10 or newer was not found or did not respond.";
         } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf showSetupAlertWithError:launchError.localizedDescription ?: @"Failed to launch dependency check."];
-            });
+            NSTask *task = [NSTask new];
+            task.executableURL = [NSURL fileURLWithPath:py];
+            task.arguments = @[worker];
+            NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+            environment[@"PYTHONDONTWRITEBYTECODE"] = @"1";
+            task.environment = environment;
+            NSData *request = [NSJSONSerialization dataWithJSONObject:LUFSpotDependencyRequest() options:0 error:nil];
+            NSData *output = LUFSpotRunProbe(task, request, 15.0, LUFSpotMaxDiagnosticBytes);
+            failure = LUFSpotDependencyFailure(task, output);
         }
+        if (failure) dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf showSetupAlertWithError:failure];
+        });
     });
 }
 
@@ -474,48 +519,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     alert.alertStyle = NSAlertStyleWarning;
     [alert addButtonWithTitle:@"OK"];
     [alert runModal];
-}
-
-- (void)sweepOrphanedTempFiles {
-    self.cleanupInProgress = YES;
-    self.applyBtn.enabled = NO;
-    // Sweep only known output roots, away from the launch-critical main thread.
-    NSArray *rootsToCheck = @[[NSHomeDirectory() stringByAppendingPathComponent:@"Desktop/Normalized Audio"]];
-    
-    // Also check the configured default output directory
-    if (self.defaultOutputDirectory.length) {
-        NSString *customRoot = [self.defaultOutputDirectory stringByAppendingPathComponent:@"Normalized Audio"];
-        rootsToCheck = [rootsToCheck arrayByAddingObject:customRoot];
-    }
-    NSString *activeRoot = [[NSUserDefaults standardUserDefaults]
-        stringForKey:@"LUFSpotActiveOutputRoot"];
-    if (activeRoot.length && ![rootsToCheck containsObject:activeRoot]) {
-        rootsToCheck = [rootsToCheck arrayByAddingObject:activeRoot];
-    }
-    
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSFileManager *fm = [[NSFileManager alloc] init];
-        for (NSString *root in rootsToCheck) {
-            NSURL *rootURL = [NSURL fileURLWithPath:root];
-            NSDirectoryEnumerator<NSURL *> *en = [fm enumeratorAtURL:rootURL
-                                                  includingPropertiesForKeys:nil
-                                                                  options:0
-                                                             errorHandler:nil];
-            for (NSURL *u in en) {
-                if ([[u lastPathComponent] hasSuffix:@".lufspot_tmp"] ||
-                    [[u lastPathComponent] hasSuffix:@".lufspot_verify_tmp"]) {
-                    [fm removeItemAtURL:u error:nil];
-                }
-            }
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (activeRoot.length) {
-                [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"LUFSpotActiveOutputRoot"];
-            }
-            self.cleanupInProgress = NO;
-            self.applyBtn.enabled = self.dryRunDone && !self.activeTask && !self.operationInProgress;
-        });
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -547,9 +550,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     
     // Check for required dependencies on launch
     [self checkDependenciesOnLaunch];
-    
-    // Sweep orphaned .lufspot_tmp files from previous runs
-    [self sweepOrphanedTempFiles];
     
     if (self.pendingFiles.count) {
         NSArray *p = [self.pendingFiles copy];
@@ -1174,19 +1174,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 - (void)addFiles:(NSArray *)files {
     if (!files.count || self.activeTask || self.operationInProgress) return;
 
-    NSString *py = [self findPython];
-    if (!py.length) {
-        [self alertWithTitle:@"LUFSpot \u2014 setup needed"
-                      message:@"Python 3.10 or newer was not found. Please run setup.sh first."];
-        return;
-    }
-    NSString *worker = [self workerScript];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:worker]) {
-        [self alertWithTitle:@"LUFSpot \u2014 error"
-                      message:@"Private worker not found inside the app bundle."];
-        return;
-    }
-
     if (!self.pathSet) self.pathSet = [NSMutableSet set];
     if (!self.fileIdentitySet) self.fileIdentitySet = [NSMutableSet set];
     NSSet<NSString *> *existingPaths = [self.pathSet copy];
@@ -1410,11 +1397,17 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         [self.removeBtn setEnabled:YES];
         [self.addMoreBtn setEnabled:YES];
         [self.dryRunBtn setEnabled:YES];
-        [self.applyBtn setEnabled:self.dryRunDone && !self.cleanupInProgress];
+        [self.applyBtn setEnabled:self.dryRunDone];
     }
 }
 
 - (void)cancelTask:(id)sender {
+    self.workerLaunchGeneration++;
+    if (!self.activeTask && self.operationInProgress) {
+        [self resetInFlightStatus];
+        [self setBusy:NO];
+        [self drainDeferredImports];
+    }
     if (self.activeTask && [self.activeTask isRunning]) {
         [self.activeTask terminate];
     }
@@ -1426,7 +1419,24 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
 - (void)launchWorkerWithRequest:(NSDictionary *)request isDryRun:(BOOL)isDryRun {
     if (self.activeTask != nil) return;
-    NSString *py = [self findPython];
+    [self setBusy:YES];
+    NSUInteger generation = ++self.workerLaunchGeneration;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *py = [self findPython];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != self.workerLaunchGeneration) return;
+            if (!py.length) {
+                [self setBusy:NO];
+                [self showSetupAlertWithError:@"Python 3.10 or newer was not found or did not respond."];
+                [self drainDeferredImports];
+                return;
+            }
+            [self launchWorkerWithRequest:request isDryRun:isDryRun python:py];
+        });
+    });
+}
+
+- (void)launchWorkerWithRequest:(NSDictionary *)request isDryRun:(BOOL)isDryRun python:(NSString *)py {
     NSString *worker = [self workerScript];
     NSError *serializationError = nil;
     NSData *requestData = [NSJSONSerialization dataWithJSONObject:request options:0 error:&serializationError];
@@ -1498,9 +1508,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         self.taskErrorBuffer = nil;
         self.activeOperation = nil;
         self.activeRequestPaths = nil;
-        if (!isDryRun) {
-            [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"LUFSpotActiveOutputRoot"];
-        }
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf setBusy:NO];
             [weakSelf alertWithTitle:@"LUFSpot \u2014 error"
@@ -1835,7 +1842,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         }
         NSString *applySummaryCopy = [self.applySummary copy];
         self.lastApplySummary = applySummaryCopy;
-        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"LUFSpotActiveOutputRoot"];
         [self showResult:outStr ? outStr : @"(no output)"];
     } else {
         [self resetInFlightStatus];
@@ -1858,7 +1864,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 }
 
 - (void)cancelCompleted {
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"LUFSpotActiveOutputRoot"];
     NSUInteger completed = 0;
     for (FileEntry *entry in self.fileList) {
         if ([entry.status isEqualToString:@"NORMALIZED"] ||
@@ -1887,7 +1892,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         self.applyDone = NO;
         self.lastApplySummary = nil;
         self.dryRunDone = YES;
-        [self.applyBtn setEnabled:!self.cleanupInProgress];
+        [self.applyBtn setEnabled:YES];
         [self updateStatusForCount];
     }
 }
@@ -2377,7 +2382,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
 - (void)performApply:(id)sender {
     if (self.operationInProgress) return;
-    if (self.activeTask != nil || self.cleanupInProgress) return;
+    if (self.activeTask != nil) return;
     if (!self.fileList.count) return;
 
     [self setBusy:YES];
@@ -2425,35 +2430,29 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     NSString *activeOutputRoot = outputBase.length ?
         [[outputBase stringByAppendingPathComponent:@"Normalized Audio"] stringByStandardizingPath] : nil;
     if (activeOutputRoot.length) {
-        [[NSUserDefaults standardUserDefaults] setObject:activeOutputRoot
-                                                  forKey:@"LUFSpotActiveOutputRoot"];
         self.outputRoot = activeOutputRoot;
     }
     [self launchWorkerWithRequest:request isDryRun:NO];
 }
 
-- (void)showResult:(NSString *)outStr {
-    NSString *outPath = nil, *repPath = nil;
-    for (NSString *line in [outStr componentsSeparatedByString:@"\n"]) {
-        if ([line hasPrefix:@"Output:"]) outPath = [line substringFromIndex:8];
-        else if ([line hasPrefix:@"Report:"]) repPath = [line substringFromIndex:8];
-    }
-
+- (UNMutableNotificationContent *)completionNotificationContent:(NSString *)summary {
     BOOL hasFailures = NO;
-    for (FileEntry *e in self.fileList) {
-        if ([e.status hasSuffix:@"FAILED"]) { hasFailures = YES; break; }
+    for (FileEntry *entry in self.fileList) {
+        if ([entry.status hasSuffix:@"FAILED"]) { hasFailures = YES; break; }
     }
+    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+    content.title = hasFailures ? @"LUFSpot \u2014 completed with errors" : @"LUFSpot \u2014 done";
+    content.body = summary;
+    content.sound = [UNNotificationSound defaultSound];
+    content.categoryIdentifier = @"APPLY_COMPLETE";
+    content.userInfo = @{@"outputPath": self.applyOutputPath ?: @"", @"reportPath": self.applyReportPath ?: @""};
+    return content;
+}
 
+- (void)showResult:(NSString *)outStr {
     if (self.showNotifications) {
-        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-        content.title = hasFailures ? @"LUFSpot \u2014 completed with errors" : @"LUFSpot \u2014 done";
-        content.body = outStr;
-        content.sound = [UNNotificationSound defaultSound];
-        content.categoryIdentifier = @"APPLY_COMPLETE";
-        content.userInfo = @{@"outputPath": outPath ?: @"", @"reportPath": repPath ?: @""};
-
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
-            content:content trigger:nil];
+            content:[self completionNotificationContent:outStr] trigger:nil];
         [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
     }
 
@@ -2485,23 +2484,25 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
 didReceiveNotificationResponse:(UNNotificationResponse *)response
          withCompletionHandler:(void (^)(void))completionHandler {
-    NSDictionary *userInfo = response.notification.request.content.userInfo;
-    NSString *outPath = userInfo[@"outputPath"];
-    NSString *repPath = userInfo[@"reportPath"];
-    NSString *action = response.actionIdentifier;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSDictionary *userInfo = response.notification.request.content.userInfo;
+        NSString *outPath = userInfo[@"outputPath"];
+        NSString *repPath = userInfo[@"reportPath"];
+        NSString *action = response.actionIdentifier;
 
-    if ([action isEqualToString:@"SHOW_APP"] || [action isEqualToString:UNNotificationDefaultActionIdentifier]) {
-        [NSApp activateIgnoringOtherApps:YES];
-        [self.window makeKeyAndOrderFront:nil];
-    } else if ([action isEqualToString:@"DO_APPLY"]) {
-        [NSApp activateIgnoringOtherApps:YES];
-        [self performApply:nil];
-    } else if ([action isEqualToString:@"OPEN_FOLDER"] && outPath.length) {
-        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
-    } else if ([action isEqualToString:@"OPEN_REPORT"] && repPath.length) {
-        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:repPath]];
-    }
-    completionHandler();
+        if ([action isEqualToString:@"SHOW_APP"] || [action isEqualToString:UNNotificationDefaultActionIdentifier]) {
+            [NSApp activateIgnoringOtherApps:YES];
+            [self.window makeKeyAndOrderFront:nil];
+        } else if ([action isEqualToString:@"DO_APPLY"]) {
+            [NSApp activateIgnoringOtherApps:YES];
+            [self performApply:nil];
+        } else if ([action isEqualToString:@"OPEN_FOLDER"] && outPath.length) {
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
+        } else if ([action isEqualToString:@"OPEN_REPORT"] && repPath.length) {
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:repPath]];
+        }
+        completionHandler();
+    });
 }
 
 @end
