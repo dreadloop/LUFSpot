@@ -12,34 +12,64 @@
 
 ## Contracts
 
-- `lufspot_core.py` owns collection, analysis, gain selection, verification,
-  transactional publication, reporting, and the analysis-cache schema.
+- `backend/lufspot_core.py` owns collection, analysis, gain selection,
+  verification, transactional publication, reporting, and the analysis-cache
+  schema.
 - Cache documents are `{version: 1, entries: {...}}`. Each entry contains the
   canonical path, size, nanosecond mtime, SHA-256, complete analysis, and probe
   data. Never reuse it without revalidating the fingerprint.
-- The private worker accepts one versioned JSON request on stdin and emits
-  versioned JSON Lines on stdout, ending with exactly one `result` or
-  `fatal_error`. Stderr is diagnostic-only. AppKit must use returned
-  `input_path`/`output_path` mappings rather than reconstructing destinations.
+- `backend/lufspot_worker.py`, the private worker, accepts one versioned JSON
+  request on stdin and emits versioned JSON Lines on stdout, ending with exactly
+  one `result` or `fatal_error`. Stderr is diagnostic-only. AppKit must use
+  returned `input_path`/`output_path` mappings rather than reconstructing
+  destinations.
 - Internal CSV/JSON status codes are stable. Translate them only at the UI edge.
 
 ## Commands
 
 ```sh
-python3 -m pip install -e '.[dev]'
-make check
-make test-integration
-make test-all
-clang -fsyntax-only -fobjc-arc app/main.m
+python3 -m pip install -e '.[dev]'   # install with dev extras
+make check                           # ruff + mypy + fast tool-free tests
+make test-integration                # needs ffmpeg + mp3rgain
+make test-all                        # everything, including slow tests
+clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror app/main.m
 bash app/build_app.sh
 git diff --check
 ```
+
+`make check`, `make test-fast`, lint, typecheck, the `clang` line, and
+`git diff --check` need no external audio tools. `.github/workflows/ci.yml`
+runs on pushes to `master` and on pull requests, with a fast Python-matrix job
+and an integration job that runs the full suite and builds `LUFSpot.app`; CI
+also runs `git show --format= --check --diff-merges=first-parent HEAD` on the
+committed HEAD.
+
+## Testing
 
 Fast tests must not require external audio tools. Mark tests using ffmpeg,
 ffprobe, or mp3rgain as `integration`; mark expensive Hypothesis/stress coverage
 as `slow`. Use generated synthetic MP3 fixtures in temporary directories and
 include adversarial truncated, stale-cache, metadata, subprocess, and cleanup
 cases for safety changes.
+
+## Commit messages
+
+- Use a concise imperative subject describing the concrete change, short enough
+  to fit one line in `git log --oneline`. Follow the repository's existing
+  plain-language style.
+- Add a body for nontrivial behavior changes, race conditions, persistence
+  changes, performance work, or changes spanning several concerns. Explain the
+  problem, resulting behavior, and important rationale or constraints.
+- A subject alone is sufficient when it fully explains a simple change. Scale
+  detail to the reasoning required, not the number of files.
+- Summarize meaningful secondary changes without listing every file or
+  restating the diff. Use short paragraphs or bullets as appropriate.
+- Call out changes to transactional publication, verification checks, the
+  analysis-cache schema, the worker protocol, status codes,
+  filename/destination behavior, the loudness target or peak ceiling, or macOS
+  packaging and signing explicitly.
+
+## Handoff
 
 Before handoff, inspect the exact diff and confirm that tests/builds created no
 tracked artifacts. Do not commit, tag, notarize, or publish unless explicitly
