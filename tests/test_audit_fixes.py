@@ -203,3 +203,70 @@ def test_group_signal_denial_requires_confirmed_child_exit(returncode):
             C._stop_process(process)
             assert process not in C._active_processes
             process.wait.assert_called()
+
+
+@pytest.mark.parametrize("added,allowed", [("artist", False), ("gain", True)])
+def test_added_id3_frames_require_explicit_exemption(tmp_path, added, allowed):
+    from mutagen.id3 import TPE1, TXXX
+
+    original, result = tmp_path / "original.mp3", tmp_path / "result.mp3"
+    tags = ID3()
+    tags.add(TIT2(encoding=3, text="Title"))
+    tags.save(original)
+    shutil.copyfile(original, result)
+    tags = ID3(result)
+    frame = (TPE1(encoding=3, text="Unexpected artist") if added == "artist"
+             else TXXX(encoding=3, desc="mp3gain_undo", text="+003,+003,N"))
+    tags.add(frame)
+    tags.save(result)
+    ok, missing, changed = C._compare_id3_frames(str(original), str(result))
+    assert ok is allowed
+    assert missing == []
+    assert changed == ([] if allowed else [frame.HashKey])
+
+
+@pytest.mark.parametrize("phase", ["roots", "walk", "files", "destinations"])
+def test_collection_observes_cancellation_without_finishing_tree(tmp_path, phase):
+    source = tmp_path / "source.mp3"
+    source.write_bytes(b"input")
+    visited = []
+
+    def walk(*args, **kwargs):
+        if phase == "walk":
+            C._cancelled.set()
+        yield str(tmp_path), [], ["source.mp3", "z-second.mp3"]
+        visited.append("next directory")
+
+    real_stat = C.os.stat
+
+    def stat(path, *args, **kwargs):
+        if phase == "files" and str(path) == str(source):
+            C._cancelled.set()
+        return real_stat(path, *args, **kwargs)
+
+    def collected(*args):
+        C._cancelled.set()
+        return [(str(source), str(tmp_path))], str(tmp_path / "out")
+
+    try:
+        if phase == "roots":
+            C._cancelled.set()
+        with patch.object(C.os, "walk", side_effect=walk), patch.object(C.os, "stat", side_effect=stat):
+            with pytest.raises(C.CancelledError):
+                if phase == "destinations":
+                    with patch.object(C, "_collect_items", side_effect=collected):
+                        C._build_destinations([str(tmp_path)])
+                else:
+                    C._collect_items([str(tmp_path)])
+        assert visited == []
+    finally:
+        C._cancelled.clear()
+
+
+def test_preview_reason_is_not_duplicated_as_a_warning(tmp_path):
+    source = tmp_path / "source.mp3"
+    source.write_bytes(b"input")
+    with patch.object(C, "analyze", return_value=ANALYSIS):
+        row = C.preview_file(str(source), str(tmp_path / "out.mp3"), {})
+    assert row["reason"]
+    assert row["warnings"] == ""

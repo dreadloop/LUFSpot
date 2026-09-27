@@ -2,7 +2,7 @@
 # Common development commands for testing and code quality.
 #
 # Usage:
-#   make test          # Run all tests (unit + integration)
+#   make test          # Run fast unit + integration tests (excludes slow unit tests)
 #   make test-fast     # Run only unit tests (no ffmpeg needed)
 #   make test-integration  # Run integration tests (needs ffmpeg/mp3rgain)
 #   make test-properties   # Run property-based tests (slow)
@@ -23,7 +23,7 @@ help:
 	@echo "LUFSpot Development Commands"
 	@echo ""
 	@echo "Testing:"
-	@echo "  make test              - Run all tests (unit + integration)"
+	@echo "  make test              - Run fast unit + integration tests (excludes slow unit tests)"
 	@echo "  make test-fast         - Run unit tests only (< 5s, no ffmpeg)"
 	@echo "  make test-integration  - Run integration tests (needs ffmpeg/mp3rgain)"
 	@echo "  make test-properties   - Run Hypothesis property tests (slow)"
@@ -65,7 +65,7 @@ test-properties:
 test-all:
 	$(PYTHON) -m pytest tests/ -x --tb=short
 
-# Default test: unit + integration (skip slow)
+# Default test: fast unit + integration (including integration stress tests)
 test: test-fast test-integration
 
 # Coverage report
@@ -108,7 +108,7 @@ install-dev:
 # ---------------------------------------------------------------------------
 
 clean:
-	rm -rf .pytest_cache .hypothesis .mypy_cache .ruff_cache htmlcov
+	rm -rf .pytest_cache .hypothesis .mypy_cache .ruff_cache htmlcov mutants
 	find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 	find . -type f -name "*.pyc" -delete 2>/dev/null || true
 	rm -f .coverage coverage.xml

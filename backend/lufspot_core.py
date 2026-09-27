@@ -1111,7 +1111,7 @@ def _compare_id3_frames(original, result):
     Returns (ok, missing_frames, changed_frames) where:
     - ok: True if all non-ignored frames match
     - missing_frames: list of frame IDs present in original but not in result
-    - changed_frames: list of frame IDs where content differs
+    - changed_frames: list of frame IDs where content differs or was added
     """
     if not MUTAGEN_AVAILABLE:
         return False, ["metadata verifier unavailable"], []
@@ -1178,8 +1178,7 @@ def _compare_id3_frames(original, result):
     # Also check for unexpected new frames (not in original, not ignored)
     for frame_id in result_frames:
         if frame_id not in orig_frames and frame_id not in ignore_frame_ids:
-            # New frame added - could be ok (e.g. new metadata) but flag it
-            pass
+            changed.append(frame_id)
 
     ok = len(missing) == 0 and len(changed) == 0
     return ok, missing, changed
@@ -1458,8 +1457,6 @@ def preview_file(src, dst, tools, analysis_cache=None):
 
     row["status"] = resolve_status(plan, phase="preview")
     row["reason"] = plan.reason
-    if plan.reason:
-        warn.append(plan.reason)
     row["warnings"] = "; ".join(warn)
     row["_analysis_cache_entry"] = make_analysis_cache_entry(src, a)
     return row
@@ -1489,6 +1486,7 @@ def _collect_items(paths, output_root_override=None):
     items = []
     roots = []
     for p in paths:
+        _check_cancelled()
         p = os.path.abspath(p)
         if os.path.isdir(p):
             roots.append(p)
@@ -1522,6 +1520,7 @@ def _collect_items(paths, output_root_override=None):
     output_identity = identity(output_real)
 
     def inside_output(path):
+        _check_cancelled()
         canonical = os.path.realpath(path)
         if canonical == output_real or canonical.startswith(output_real + os.sep):
             return True
@@ -1553,15 +1552,18 @@ def _collect_items(paths, output_root_override=None):
         return False
 
     for original in paths:
+        _check_cancelled()
         p = os.path.abspath(original)
         if os.path.isdir(p):
             cr = p
             for root, dirs, names in os.walk(p, followlinks=False):
+                _check_cancelled()
                 dirs[:] = sorted(
                     d for d in dirs
                     if not inside_output(os.path.join(root, d))
                 )
                 for name in sorted(names):
+                    _check_cancelled()
                     if name.endswith((".lufspot_tmp", ".lufspot_verify_tmp")):
                         continue
                     fp = os.path.join(root, name)
@@ -1658,6 +1660,7 @@ def _build_destinations(paths, output_root=None, content_roots=None):
     destinations = []
     used: set[str] = set()
     for fp, cr in items:
+        _check_cancelled()
         if content_roots is not None:
             cr = content_roots[fp]
             if os.path.commonpath([os.path.realpath(fp), os.path.realpath(cr)]) != os.path.realpath(cr):

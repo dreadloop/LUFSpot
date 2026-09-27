@@ -387,7 +387,6 @@ def test_reporting_helpers_preserve_schema_escaping_and_counts(tmp_path):
     assert summary == "2 files scanned — 1 normalized — 1 warnings — 1 failed"
 
 
-@pytest.mark.integration
 def test_sigterm_during_gain_removes_inflight_temp_and_preserves_published_output(tmp_path):
     source = tmp_path / "source.mp3"
     destination = tmp_path / "out" / "candidate.mp3"
@@ -604,18 +603,6 @@ def test_appkit_source_contracts_use_current_status_vocabulary():
     assert "LUFSpotStatusOrder" in source
 
 
-def test_appkit_source_contracts_guard_tasks_and_wait_for_both_pipes():
-    source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
-    assert "self.activeTask != nil || !self.fileList.count" in source
-    assert "!self.processTerminated || !self.stdoutEOF || !self.stderrEOF" in source
-    task_finalizer = source.split("- (void)taskDidTerminate:", 1)[1].split("- (void)cancelCompleted", 1)[0]
-    assert "readDataToEndOfFile" not in task_finalizer
-    termination_handler = source.split("task.terminationHandler =", 1)[1].split("};", 1)[0]
-    assert "readInBackgroundAndNotify" not in termination_handler
-    assert "NSTerminateLater" in source
-    assert "replyToApplicationShouldTerminate:YES" in source
-
-
 def test_appkit_source_contracts_retain_diagnostics_and_results():
     source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
     assert "toolTipForCell" in source
@@ -639,14 +626,6 @@ def test_appkit_requires_supported_python_and_safe_quit_default():
     keep = source.index('[alert addButtonWithTitle:@"Keep Working"]')
     cancel = source.index('[alert addButtonWithTitle:@"Cancel Run and Quit"]')
     assert keep < cancel
-
-
-def test_appkit_exposes_backend_returned_output_folder_after_apply():
-    source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
-    assert "self.outputRoot = self.applyOutputPath" in source
-    assert 'buttonWithTitle:@"Open Output Folder"' in source
-    assert "openOutputFolder:" in source
-    assert "self.openOutputBtn.hidden = !self.outputRoot.length" in source
 
 
 def test_build_and_ci_enable_warning_hygiene_and_bundle_project_version():
@@ -694,3 +673,13 @@ def test_appkit_uses_private_worker_protocol_without_temp_cache_bridge():
     assert "analysisCachePath" not in source
     for removed_flag in ("--dry-run", "--progress", "--cache-json", "--output-dir", "--no-notify"):
         assert removed_flag not in source
+
+
+def test_appkit_quit_and_nonblocking_finalizer_contracts():
+    source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
+    quit_handler = source.split("- (NSApplicationTerminateReply)applicationShouldTerminate:", 1)[1].split("#pragma mark", 1)[0]
+    finalizer = source.split("- (void)taskDidTerminate:", 1)[1].split("- (void)restorePublishedOutputAccess", 1)[0]
+    assert "return NSTerminateLater;" in quit_handler
+    assert "self.terminationPending = YES;" in quit_handler
+    assert "replyToApplicationShouldTerminate:YES" in finalizer
+    assert "readDataToEndOfFile" not in finalizer

@@ -67,6 +67,218 @@ static void Check(BOOL condition, NSString *message) {
 @implementation TestNotificationObject
 @end
 
+// Only UI presentation and executable discovery are substituted. Streaming,
+// pipe draining, termination, cancellation and Normalize use AppDelegate itself.
+@interface StreamDelegate : AppDelegate
+@property (nonatomic, copy) NSString *script;
+@property (nonatomic, copy) NSString *presentedError;
+@property (nonatomic, copy) NSString *presentedResult;
+@property (nonatomic, assign) BOOL didCancel;
+@end
+@implementation StreamDelegate
+- (NSString *)findPython { return @"/bin/sh"; }
+- (NSString *)workerScript { return self.script; }
+- (void)alertWithTitle:(NSString *)title message:(NSString *)message {
+    (void)title;
+    self.presentedError = message;
+}
+- (void)showResult:(NSString *)message {
+    self.presentedResult = message;
+    [super showResult:message];
+}
+- (void)cancelCompleted {
+    self.didCancel = YES;
+    [super cancelCompleted];
+}
+@end
+
+@interface FinalizationDelegate : AppDelegate
+@property (nonatomic, assign) NSUInteger finalizations;
+@end
+@implementation FinalizationDelegate
+- (void)taskDidTerminate:(NSTask *)task {
+    (void)task;
+    self.finalizations++;
+}
+@end
+
+static NSData *EventData(NSDictionary *fields) {
+    NSMutableDictionary *event = [@{@"protocol_version": @3, @"operation": @"normalize"} mutableCopy];
+    [event addEntriesFromDictionary:fields];
+    NSMutableData *data = [[NSJSONSerialization dataWithJSONObject:event options:0 error:nil] mutableCopy];
+    [data appendData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    return data;
+}
+
+static StreamDelegate *StreamApp(void) {
+    StreamDelegate *app = [StreamDelegate new];
+    app.activeOperation = @"normalize";
+    app.taskOutputBuffer = [NSMutableData data];
+    app.fileList = [NSMutableArray array];
+    app.statusLabel = [NSTextField labelWithString:@""];
+    app.openOutputBtn = [NSButton new];
+    app.showNotifications = NO;
+    return app;
+}
+
+static void WaitForWorker(StreamDelegate *app) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    while (app.operationInProgress && deadline.timeIntervalSinceNow > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    Check(!app.operationInProgress && !app.activeTask, @"stream worker finalized before deadline");
+    Check(app.processTerminated && app.stdoutEOF && app.stderrEOF, @"finalization waits for process and both pipe EOFs");
+}
+
+static void TestStreams(NSString *root) {
+    for (NSUInteger state = 0; state < 8; state++) {
+        FinalizationDelegate *gate = [FinalizationDelegate new];
+        gate.terminatedTask = [NSTask new];
+        gate.processTerminated = (state & 1) != 0;
+        gate.stdoutEOF = (state & 2) != 0;
+        gate.stderrEOF = (state & 4) != 0;
+        [gate finalizeTaskIfReady];
+        Check(gate.finalizations == (state == 7 ? 1U : 0U), @"each finalization prerequisite is required");
+        [gate finalizeTaskIfReady];
+        Check(gate.finalizations <= 1, @"finalization runs exactly once");
+    }
+    NSDictionary *result = @{@"type": @"result", @"summary": @"Report unavailable",
+        @"output_path": root, @"report_path": NSNull.null};
+    NSData *data = EventData(result);
+    StreamDelegate *parser = StreamApp();
+    [parser.taskOutputBuffer appendData:[data subdataWithRange:NSMakeRange(0, data.length - 1)]];
+    [parser processBufferedOutput];
+    Check(!parser.terminalEventReceived, @"partial event waits for newline");
+    [parser.taskOutputBuffer appendData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [parser processBufferedOutput];
+    Check(parser.terminalEventReceived && !parser.workerProtocolError, @"complete event accepted");
+    Check(parser.applyReportPath == nil && [parser.applyOutputPath isEqual:root], @"nullable report becomes nil without losing output");
+    Check([NSPropertyListSerialization propertyList:[parser completionNotificationContent:@"done"].userInfo
+        isValidForFormat:NSPropertyListBinaryFormat_v1_0], @"null report notification is a valid property list");
+    for (NSDictionary *extra in @[@{@"type": @"result"}, @{@"type": @"progress"}, @{@"type": @"fatal_error"}]) {
+        StreamDelegate *duplicate = StreamApp();
+        [duplicate.taskOutputBuffer appendData:data];
+        [duplicate.taskOutputBuffer appendData:EventData(extra)];
+        [duplicate processBufferedOutput];
+        Check(duplicate.workerProtocolError.length > 0, @"events after terminal are rejected");
+    }
+    for (id badType in @[NSNull.null, @7, @{}]) {
+        StreamDelegate *bad = StreamApp();
+        [bad.taskOutputBuffer appendData:EventData(@{@"type": badType})];
+        [bad processBufferedOutput];
+        Check(bad.workerProtocolError.length > 0, @"non-string type fails without throwing");
+    }
+    for (NSDictionary *fields in @[
+        @{@"type": @"result", @"protocol_version": @2},
+        @{@"type": @"result", @"operation": @"analyze"},
+        @{@"type": @"file_done", @"row": @{@"input_path": @"relative.mp3"}}
+    ]) {
+        StreamDelegate *bad = StreamApp();
+        [bad.taskOutputBuffer appendData:EventData(fields)];
+        [bad processBufferedOutput];
+        Check(bad.workerProtocolError.length > 0, @"invalid protocol envelope or file mapping rejected");
+    }
+    StreamDelegate *malformed = StreamApp();
+    [malformed.taskOutputBuffer appendData:[@"{bad json}\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [malformed processBufferedOutput];
+    Check(malformed.workerProtocolError.length > 0, @"malformed JSON rejected");
+    StreamDelegate *nullable = StreamApp();
+    [nullable.taskOutputBuffer appendData:EventData(@{@"type": @"result", @"summary": NSNull.null,
+        @"output_path": NSNull.null, @"report_path": @7})];
+    [nullable processBufferedOutput];
+    Check(!nullable.applySummary && !nullable.applyOutputPath && !nullable.applyReportPath,
+        @"non-string result values never reach string properties");
+    StreamDelegate *invalid = StreamApp();
+    const unsigned char invalidBytes[] = {0xff, '\n'};
+    [invalid.taskOutputBuffer appendBytes:invalidBytes length:sizeof(invalidBytes)];
+    [invalid processBufferedOutput];
+    Check([invalid.workerProtocolError containsString:@"UTF-8"], @"invalid UTF-8 fails closed");
+
+    NSString *script = [root stringByAppendingPathComponent:@"stream-worker.sh"];
+    for (NSString *type in @[@"result", @"fatal_error"]) {
+        for (NSNumber *exitCode in @[@0, @1, @2, @3]) {
+            NSDictionary *fields = [type isEqual:@"result"] ? result : @{@"type": type, @"error": @"fixture failure"};
+            NSString *event = [[NSString alloc] initWithData:EventData(fields) encoding:NSUTF8StringEncoding];
+            NSString *body = [NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@EVENT\nprintf 'diagnostic' >&2\nexit %@\n", event, exitCode];
+            Check([body writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil], @"write worker fixture");
+            StreamDelegate *app = StreamApp();
+            app.script = script;
+            [app setBusy:YES];
+            [app launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+            WaitForWorker(app);
+            BOOL success = [type isEqual:@"result"] && (exitCode.intValue == 0 || exitCode.intValue == 2);
+            Check((app.presentedResult != nil) == success, @"result and exit status must agree");
+            Check((app.presentedError != nil) == !success, @"failure is surfaced");
+            if ([type isEqual:@"fatal_error"])
+                Check([app.presentedError containsString:@"fixture failure"], @"fatal diagnostic retained");
+            if (success) Check(![app.presentedResult containsString:@"<null>"], @"report failure summary has no NSNull");
+        }
+    }
+    for (NSString *body in @[@"cat >/dev/null\n", @"cat >/dev/null\nprintf '{'\n"]) {
+        [body writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        StreamDelegate *app = StreamApp();
+        app.script = script;
+        [app setBusy:YES];
+        [app launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+        WaitForWorker(app);
+        Check(app.presentedError.length > 0 && !app.presentedResult, @"missing or incomplete terminal cannot succeed");
+    }
+    // A failure after publication must retain access without a terminal root.
+    for (NSString *ending in @[@"exit 1\n", @"kill -KILL $$\n"]) {
+        for (NSNumber *published in @[@NO, @YES]) {
+            StreamDelegate *partial = StreamApp();
+            partial.script = script;
+            partial.openOutputBtn.hidden = YES;
+            NSString *input = [root stringByAppendingPathComponent:@"source.mp3"];
+            NSString *output = [root stringByAppendingPathComponent:@"Album/published.mp3"];
+            [partial.fileList addObject:[FileEntry withPath:input]];
+            [partial rebuildPathIndex];
+            NSDictionary *row = @{@"input_path": input, @"output_path": output,
+                @"status": published.boolValue ? @"NORMALIZED" : @"FAILED"};
+            NSString *done = [[NSString alloc] initWithData:EventData(@{@"type": @"file_done", @"row": row}) encoding:NSUTF8StringEncoding];
+            NSString *fatal = [ending hasPrefix:@"exit"] ? [[NSString alloc] initWithData:
+                EventData(@{@"type": @"fatal_error", @"error": @"report directory unavailable"}) encoding:NSUTF8StringEncoding] : @"";
+            [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n%@", done, fatal, ending]
+                writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [partial setBusy:YES];
+            [partial launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+            WaitForWorker(partial);
+            Check(partial.presentedError.length > 0 && !partial.presentedResult, @"partial failure remains an error");
+            Check(partial.openOutputBtn.hidden == !published.boolValue, @"only published outputs expose their folder after failure");
+            Check(published.boolValue ? [partial.outputRoot isEqual:output.stringByDeletingLastPathComponent] : partial.outputRoot == nil,
+                @"failure recovery uses only successful output mappings");
+        }
+    }
+    for (id outputPath in @[NSNull.null, @7, root]) {
+        StreamDelegate *preview = StreamApp();
+        [preview handleDryRunResultFromDict:@{@"output_path": outputPath}];
+        Check([outputPath isKindOfClass:NSString.class] ? [preview.outputRoot isEqual:outputPath] : preview.outputRoot == nil,
+            @"Analyze accepts only string output roots");
+    }
+    NSString *event = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@EVENT\n", event]
+        writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    StreamDelegate *apply = StreamApp();
+    apply.script = script;
+    apply.defaultOutputDirectory = root;
+    [apply.fileList addObject:[FileEntry withPath:[root stringByAppendingPathComponent:@"source.mp3"]]];
+    [apply performApply:nil];
+    Check(apply.outputRoot == nil, @"Normalize does not guess the output root");
+    WaitForWorker(apply);
+    Check(apply.applyDone && [apply.outputRoot isEqual:root], @"Normalize happy path uses returned output root");
+
+    [@"cat >/dev/null\nexec sleep 30\n" writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    StreamDelegate *cancel = StreamApp();
+    cancel.script = script;
+    [cancel setBusy:YES];
+    [cancel launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+    NSTask *task = cancel.activeTask;
+    [cancel cancelTask:nil];
+    WaitForWorker(cancel);
+    Check(cancel.didCancel && !cancel.presentedResult && !cancel.presentedError && !task.running,
+        @"running worker cancellation is finalized without success or error");
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc != 2) return 2;
@@ -150,6 +362,7 @@ int main(int argc, const char *argv[]) {
         Check(!delayed.operationInProgress && delayed.resolvedLaunches == 0,
               @"cancelled discovery cannot launch a late worker");
         NSString *root = [NSString stringWithUTF8String:argv[1]];
+        TestStreams(root);
         TestDelegate *app = [TestDelegate new];
         app.applyOutputPath = [root stringByAppendingPathComponent:@"folder\nOutput: misleading"];
         app.applyReportPath = [root stringByAppendingPathComponent:@"report\nReport: misleading.csv"];
@@ -242,14 +455,14 @@ int main(int argc, const char *argv[]) {
         [app setBusy:NO];
         app.activeTaskIsDryRun = NO;
         NSString *output = [root stringByAppendingPathComponent:@"published.mp3"];
-        app.outputRoot = root;
+        app.outputRoot = nil;
         [app handleFileDone:@{@"row": @{@"input_path": path, @"status": @"NORMALIZED",
             @"output_path": output, @"actual_mp3_gain_db": @"-3.00",
             @"original_lufs": @"-11.00", @"original_tp": @"-0.50",
             @"resulting_lufs": @"-14.01", @"resulting_tp": @"-3.51"}}];
         Check([app.fileList[0].gain isEqual:@"-3.00"] && [app.fileList[0].lufs isEqual:@"-14.01"], @"actual result replaces stale preview");
         [app cancelCompleted];
-        Check(!app.openOutputBtn.hidden && [app.fileList[0].outputPath isEqual:output], @"cancel preserves output access");
+        Check(!app.openOutputBtn.hidden && [app.outputRoot isEqual:root] && [app.fileList[0].outputPath isEqual:output], @"cancel preserves output access");
         NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSMakePoint(1, 1)
             modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:1];
         NSMenu *menu = [app.tableView menuForEvent:event];

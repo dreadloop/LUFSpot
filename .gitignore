@@ -25,3 +25,10 @@ htmlcov/
 # IDEs
 .vscode/
 .idea/
+
+# Mutation testing artifacts
+mutants/
+
+# Local cross-agent audit reports (not repository docs)
+*AUDIT*.md
+*audit*.md

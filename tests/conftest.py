@@ -150,18 +150,12 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "unit: fast tests, no external tools needed")
     config.addinivalue_line("markers", "integration: tests requiring ffmpeg/mp3rgain")
     config.addinivalue_line("markers", "slow: property-based or stress tests")
-    config.addinivalue_line("markers", "requires_tools: alias for integration")
 
 
 def pytest_collection_modifyitems(config, items):
     """Assign every test to a deterministic tool-free or integration tier."""
     for item in items:
-        if item.get_closest_marker("integration") or item.get_closest_marker("requires_tools") or "tools" in getattr(item, "fixturenames", ()) or any(
-            name in item.nodeid
-            for name in ("TestIntegration", "TestPreview", "TestEdgeCases", "TestBatchStress")
-        ):
+        if item.get_closest_marker("integration") or "tools" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.integration)
         else:
             item.add_marker(pytest.mark.unit)
-        if "TestBatchStress" in item.nodeid or "test_many_files_batch" in item.nodeid:
-            item.add_marker(pytest.mark.slow)

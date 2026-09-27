@@ -5,7 +5,7 @@
 //    * shows a single drop-target window (a file list with a drop overlay),
 //    * accepts file/folder drops both on the app icon (NSApplication openFiles:)
 //      and inside the window (ReviewModeView),
-//    * offers "Open Files\u2026" / "Open Folder\u2026" / "Add More\u2026" actions,
+//    * offers an "Add More\u2026" action for files and folders,
 //    * lets the user analyze to preview changes, then normalize them.
 //
 //  No Electron, no web view, no extra framework beyond AppKit.
@@ -1299,8 +1299,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
-    if (item.action == @selector(addMoreFiles:) || item.action == @selector(openFiles:) ||
-        item.action == @selector(openFolder:)) return self.activeTask == nil && !self.operationInProgress;
+    if (item.action == @selector(addMoreFiles:)) return self.activeTask == nil && !self.operationInProgress;
     return YES;
 }
 
@@ -1598,15 +1597,14 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
         NSString *line = [[NSString alloc] initWithData:lineData
                                                encoding:NSUTF8StringEncoding];
-        if (line.length == 0) continue;
-        NSData *lineUtf8 = [line dataUsingEncoding:NSUTF8StringEncoding];
-        if (!lineUtf8) {
+        if (!line) {
             self.workerProtocolError = @"Worker emitted invalid UTF-8.";
             [self.activeTask terminate];
             return;
         }
+        if (line.length == 0) continue;
         NSError *err = nil;
-        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineUtf8 options:0 error:&err];
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:&err];
         if (err || ![obj isKindOfClass:[NSDictionary class]]) {
             self.workerProtocolError = @"Worker emitted malformed JSON.";
             [self.activeTask terminate];
@@ -1620,7 +1618,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
             return;
         }
 
-        NSString *type = obj[@"type"];
+        NSString *type = [obj[@"type"] isKindOfClass:[NSString class]] ? obj[@"type"] : nil;
         if ([type isEqualToString:@"progress"]) {
             if (self.terminalEventReceived) self.workerProtocolError = @"Worker emitted progress after its terminal event.";
             else [self handleProgressLine:obj];
@@ -1640,9 +1638,12 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
             if (self.activeTaskIsDryRun) {
                 [self handleDryRunResultFromDict:obj];
             } else {
-                self.applySummary = obj[@"summary"];
-                self.applyOutputPath = obj[@"output_path"];
-                self.applyReportPath = obj[@"report_path"];
+                self.applySummary = [obj[@"summary"] isKindOfClass:[NSString class]]
+                    ? obj[@"summary"] : nil;
+                self.applyOutputPath = [obj[@"output_path"] isKindOfClass:[NSString class]]
+                    ? obj[@"output_path"] : nil;
+                self.applyReportPath = [obj[@"report_path"] isKindOfClass:[NSString class]]
+                    ? obj[@"report_path"] : nil;
                 self.outputRoot = self.applyOutputPath;
             }
         } else if ([type isEqualToString:@"fatal_error"]) {
@@ -1830,6 +1831,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
             self.dryRunDone = NO;
         }
         [self resetInFlightStatus];
+        [self restorePublishedOutputAccess];
         [self alertWithTitle:@"LUFSpot \u2014 backend error" message:message];
     } else if (!self.activeTaskIsDryRun) {
         // Build the completion message from the captured result line.
@@ -1863,6 +1865,38 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     }
 }
 
+- (void)restorePublishedOutputAccess {
+    if (self.activeTaskIsDryRun) return;
+    BOOL hasPublishedOutput = NO;
+    for (FileEntry *entry in self.fileList) {
+        if (([entry.status isEqualToString:@"NORMALIZED"] ||
+             [entry.status isEqualToString:@"CAP_NORMALIZED"]) &&
+            [entry.outputPath isAbsolutePath]) {
+            hasPublishedOutput = YES;
+            break;
+        }
+    }
+    // An interrupted worker may have no terminal output root. Use only directories
+    // containing outputs it actually returned, including nested album folders.
+    if (!self.activeTaskIsDryRun && !self.outputRoot.length) {
+        NSString *commonDirectory = nil;
+        for (FileEntry *entry in self.fileList) {
+            if (!([entry.status isEqualToString:@"NORMALIZED"] ||
+                  [entry.status isEqualToString:@"CAP_NORMALIZED"]) ||
+                ![entry.outputPath isAbsolutePath]) continue;
+            NSString *directory = entry.outputPath.stringByDeletingLastPathComponent;
+            if (!commonDirectory) commonDirectory = directory;
+            while (![directory isEqualToString:commonDirectory] &&
+                   ![directory hasPrefix:[commonDirectory stringByAppendingString:@"/"]] &&
+                   ![commonDirectory isEqualToString:@"/"]) {
+                commonDirectory = commonDirectory.stringByDeletingLastPathComponent;
+            }
+        }
+        self.outputRoot = commonDirectory;
+    }
+    self.openOutputBtn.hidden = !(hasPublishedOutput && self.outputRoot.length);
+}
+
 - (void)cancelCompleted {
     NSUInteger completed = 0;
     for (FileEntry *entry in self.fileList) {
@@ -1871,11 +1905,11 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     }
     self.statusLabel.stringValue = self.activeTaskIsDryRun ? @"Cancelled — analysis interrupted" :
         [NSString stringWithFormat:@"Cancelled — %lu verified output(s) kept", (unsigned long)completed];
+    [self restorePublishedOutputAccess];
     [self updateFilteredFileList];
     self.dryRunDone = NO;
     self.applyDone = NO;
     self.lastApplySummary = nil;
-    self.openOutputBtn.hidden = !(completed && self.outputRoot.length);
     [self.applyBtn setEnabled:NO];
 }
 
@@ -2112,18 +2146,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     }
 }
 
-- (void)openFiles:(id)sender {
-    [self showOpenPanelChooseFiles:YES
-                 chooseDirectories:NO
-                      allowedTypes:@[[UTType typeWithIdentifier:@"public.mp3"]]];
-}
-
-- (void)openFolder:(id)sender {
-    [self showOpenPanelChooseFiles:NO
-                 chooseDirectories:YES
-                      allowedTypes:nil];
-}
-
 - (void)addMoreFiles:(id)sender {
     [self showOpenPanelChooseFiles:YES
                  chooseDirectories:YES
@@ -2344,7 +2366,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 }
 
 - (void)handleDryRunResultFromDict:(NSDictionary *)dict {
-    self.outputRoot = dict[@"output_path"];
+    self.outputRoot = [dict[@"output_path"] isKindOfClass:[NSString class]] ? dict[@"output_path"] : nil;
 
     self.applyDone = NO;
     self.lastApplySummary = nil;
@@ -2426,12 +2448,6 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
     NSMutableDictionary *request = [self workerRequestForOperation:@"normalize"
         paths:paths outputDirectory:outputDir];
-    NSString *outputBase = outputDir ?: self.defaultOutputDirectory;
-    NSString *activeOutputRoot = outputBase.length ?
-        [[outputBase stringByAppendingPathComponent:@"Normalized Audio"] stringByStandardizingPath] : nil;
-    if (activeOutputRoot.length) {
-        self.outputRoot = activeOutputRoot;
-    }
     [self launchWorkerWithRequest:request isDryRun:NO];
 }
 
@@ -2486,8 +2502,10 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
          withCompletionHandler:(void (^)(void))completionHandler {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSDictionary *userInfo = response.notification.request.content.userInfo;
-        NSString *outPath = userInfo[@"outputPath"];
-        NSString *repPath = userInfo[@"reportPath"];
+        NSString *outPath = [userInfo[@"outputPath"] isKindOfClass:[NSString class]]
+            ? userInfo[@"outputPath"] : nil;
+        NSString *repPath = [userInfo[@"reportPath"] isKindOfClass:[NSString class]]
+            ? userInfo[@"reportPath"] : nil;
         NSString *action = response.actionIdentifier;
 
         if ([action isEqualToString:@"SHOW_APP"] || [action isEqualToString:UNNotificationDefaultActionIdentifier]) {

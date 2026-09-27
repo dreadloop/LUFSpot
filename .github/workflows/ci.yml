@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
+    branches: [master]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   python:
@@ -12,11 +16,17 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: python3 -m pip install -e '.[dev]'
+      - name: Check installed imports outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: python3 -I -c 'import backend.lufspot_core'
+      - run: git show --format= --check --diff-merges=first-parent HEAD
       - run: python3 -m ruff check backend tests
       - run: python3 -m mypy backend
       - run: make test-fast
@@ -26,12 +36,25 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: pip
       - run: brew install ffmpeg mp3rgain librsvg
       - run: python3 -m pip install -e '.[dev]'
+      - name: Check installed imports outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: python3 -I -c 'import backend.lufspot_core'
+      - run: git show --format= --check --diff-merges=first-parent HEAD
+      - name: Check wheel installation outside the checkout
+        run: |
+          python3 -m pip wheel --no-deps . -w "$RUNNER_TEMP/lufspot-wheels"
+          python3 -m venv "$RUNNER_TEMP/lufspot-wheel-env"
+          "$RUNNER_TEMP/lufspot-wheel-env/bin/python" -m pip install "$RUNNER_TEMP"/lufspot-wheels/lufspot-*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/lufspot-wheel-env/bin/python" -I -c 'import backend.lufspot_core'
       - run: make test-all
       - run: bash app/build_app.sh
       - run: test -x LUFSpot.app/Contents/MacOS/LUFSpot

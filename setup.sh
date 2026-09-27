@@ -1,8 +1,8 @@
 #!/bin/bash
 # One-time setup for LUFSpot.
 #
-# Installs the Homebrew dependencies (ffmpeg, mp3rgain) required by the
-# normalization backend. This is NOT run automatically by the app — run it
+# Installs ffmpeg and mp3rgain for the backend, and librsvg for app icons.
+# This is NOT run automatically by the app — run it
 # once from Terminal after cloning/downloading the project.
 #
 #   ./setup.sh

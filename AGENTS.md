@@ -44,3 +44,7 @@ cases for safety changes.
 Before handoff, inspect the exact diff and confirm that tests/builds created no
 tracked artifacts. Do not commit, tag, notarize, or publish unless explicitly
 requested.
+
+One-off audit and cross-agent review reports are local handoff artifacts. They
+are git-ignored and must never be committed or added to the documentation index.
+Lasting rules belong in this guide, the architecture docs, and tests.

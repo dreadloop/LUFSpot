@@ -56,13 +56,13 @@ markers = [
     "unit: fast tests that don't require external tools (ffmpeg, mp3rgain)",
     "integration: tests that require ffmpeg and mp3rgain",
     "slow: property-based tests, mutation tests, or stress tests",
-    "requires_tools: tests that need ffmpeg/mp3rgain (alias for integration)",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::pytest.PytestUnraisableExceptionWarning",
 ]
-# Parallel execution: -n auto uses all cores
+# Optional pytest CLI flags (not enabled by addopts):
+# -n auto uses all cores
 # --instafail shows failures immediately
 # --randomly-seed=last reproduces last run order
 
@@ -79,7 +79,6 @@ select = [
 ]
 ignore = [
     "E501",  # line too long (handled by formatter)
-    "B008",  # function calls in default args (intentional in tests)
     "B905",  # Python 3.10 support: zip(strict=) is used only where essential
 ]
 [tool.ruff.lint.per-file-ignores]

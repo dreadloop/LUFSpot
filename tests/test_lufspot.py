@@ -20,6 +20,8 @@ import unittest
 import zlib
 from unittest.mock import patch
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "backend"))
 import lufspot_core as C  # noqa: E402
@@ -105,6 +107,7 @@ class TestGainSelection(unittest.TestCase):
 
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
+@pytest.mark.integration
 class LUFSpotTestCase(unittest.TestCase):
     """Shared setUp / tearDown / helpers for integration and preview tests."""
 
@@ -737,6 +740,7 @@ class TestEdgeCases(LUFSpotTestCase):
         # May FAILED or NORMAL depending on severity; just ensure no crash
         self.assertIn(row["status"], ("FAILED", "NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
 
+    @pytest.mark.slow
     def test_many_files_batch(self):
         """All 50 valid synthetic inputs should finish successfully."""
         # Create 50 files (smaller for test speed)
@@ -857,6 +861,7 @@ class TestEdgeCases(LUFSpotTestCase):
         self.assertFalse(os.path.exists(os.path.join(out_root, "data.json")))
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
+@pytest.mark.slow
 class TestBatchStress(LUFSpotTestCase):
     """Stress tests for batch processing."""
 
