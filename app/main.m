@@ -419,16 +419,6 @@ static NSArray<NSString *> *LUFSpotStatusOrder(void) {
              @"SKIPPED_NOT_MP3", @"SKIPPED_NOT_FOUND", @"FAILED"];
 }
 
-static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEntry *> *entries) {
-    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
-    for (FileEntry *entry in entries) {
-        NSString *status = entry.status.length ? entry.status : @"FAILED";
-        counts[status] = @([counts[status] unsignedIntegerValue] + 1);
-    }
-    return counts;
-}
-
-
 // ---------------------------------------------------------------------------
 #pragma mark - AppDelegate
 // ---------------------------------------------------------------------------
@@ -455,7 +445,10 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     @property (nonatomic, strong) NSButton *removeBtn;
     @property (nonatomic, strong) NSButton *addMoreBtn;
 @property (nonatomic, strong) NSButton *dryRunBtn;
+@property (nonatomic, strong) NSButton *dryRunSelectedBtn;
 @property (nonatomic, strong) NSButton *applyBtn;
+@property (nonatomic, strong) NSButton *applySelectedBtn;
+@property (nonatomic, strong) NSTextField *selectionLabel;
 @property (nonatomic, strong) NSButton *openOutputBtn;
 @property (nonatomic, strong) NSButton *cancelBtn;
 @property (nonatomic, strong) NSProgressIndicator *spinner;
@@ -508,6 +501,10 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     @property (nonatomic, assign) CGFloat maximumStatusWidth;
     @property (nonatomic, copy) NSString *activeOperation;
     @property (nonatomic, copy) NSArray<NSString *> *activeRequestPaths;
+    @property (nonatomic, copy) NSSet<NSString *> *activeRequestPathSet;
+    @property (nonatomic, strong) NSMutableSet<NSString *> *completedRequestPaths;
+    @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *batchResultStatuses;
+    @property (nonatomic, copy) NSSet<NSString *> *unprocessedRequestPaths;
     @property (nonatomic, copy) NSString *workerProtocolError;
     @property (nonatomic, assign) BOOL terminalEventReceived;
     @property (nonatomic, assign) BOOL terminalEventWasFatal;
@@ -607,9 +604,59 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             @{NSAccessibilityAnnouncementKey: error,
               NSAccessibilityPriorityKey: @(NSAccessibilityPriorityHigh)});
     }
-    self.dryRunBtn.enabled = !self.operationInProgress && self.targetInputValid && self.fileList.count > 0;
-    self.applyBtn.enabled = !self.operationInProgress && self.targetInputValid &&
-        self.dryRunDone && !self.targetPreviewStale;
+    [self updateNormalizationControls];
+}
+
+- (BOOL)isReadyEntry:(FileEntry *)entry {
+    return [entry.status isEqualToString:@"READY"] || [entry.status isEqualToString:@"CAP_READY"];
+}
+
+- (NSSet<NSString *> *)selectedInputPaths {
+    NSMutableSet *paths = [NSMutableSet set];
+    [self.tableView.selectedRowIndexes enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *stop) {
+        (void)stop;
+        if (index < self.filteredFileList.count) [paths addObject:self.filteredFileList[index].path];
+    }];
+    return paths;
+}
+
+- (NSArray<NSString *> *)readyInputPathsSelectedOnly:(BOOL)selectedOnly {
+    NSSet *selected = selectedOnly ? [self selectedInputPaths] : nil;
+    NSMutableArray *paths = [NSMutableArray array];
+    for (FileEntry *entry in self.fileList) {
+        if ([self isReadyEntry:entry] && (!selectedOnly || [selected containsObject:entry.path]))
+            [paths addObject:entry.path];
+    }
+    return paths;
+}
+
+- (void)updateNormalizationControls {
+    if (self.operationInProgress) {
+        self.applyBtn.enabled = NO;
+        self.applySelectedBtn.enabled = NO;
+        self.dryRunBtn.enabled = NO;
+        self.dryRunSelectedBtn.enabled = NO;
+        // Readiness changes during a batch. Show only the live selection count
+        // rather than rescan the file list for every streamed result.
+        self.selectionLabel.stringValue = [NSString stringWithFormat:@"%lu selected",
+            (unsigned long)[self selectedInputPaths].count];
+        return;
+    }
+    NSSet *selected = [self selectedInputPaths];
+    self.dryRunBtn.enabled = self.targetInputValid && self.fileList.count > 0;
+    self.dryRunSelectedBtn.enabled = self.targetInputValid && selected.count > 0;
+    NSUInteger ready = [self readyInputPathsSelectedOnly:NO].count;
+    NSUInteger selectedReady = [self readyInputPathsSelectedOnly:YES].count;
+    BOOL previewValid = self.targetInputValid && self.dryRunDone && !self.targetPreviewStale;
+    self.applyBtn.enabled = previewValid && ready > 0;
+    self.applySelectedBtn.enabled = previewValid && selectedReady > 0;
+    self.selectionLabel.stringValue = [NSString stringWithFormat:@"%lu ready of %lu selected",
+        (unsigned long)(previewValid ? selectedReady : 0), (unsigned long)selected.count];
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification *)notification {
+    (void)notification;
+    [self updateNormalizationControls];
 }
 
 - (BOOL)commitTargetInput {
@@ -626,18 +673,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.applyDone = NO;
         self.lastApplySummary = nil;
         for (FileEntry *entry in self.fileList) {
-            NSDictionary *analysis = self.analysisCache[@"entries"][entry.path][@"analysis"];
-            NSNumber *lufs = analysis[@"integrated_lufs"], *peak = analysis[@"true_peak_dbtp"];
-            entry.lufs = lufs ? [NSString stringWithFormat:@"%.2f", lufs.doubleValue] : @"";
-            entry.truePeak = peak ? [NSString stringWithFormat:@"%.2f", peak.doubleValue] : @"";
-            entry.gain = @"";
-            entry.status = @"";
-            entry.reason = @"";
-            entry.warnings = @"";
-            entry.outputPath = @"";
-            entry.resultingLufs = @"";
-            entry.resultingTruePeak = @"";
-            entry.analyzed = NO;
+            [self clearPreviewForEntry:entry reason:@""];
         }
         [self updateFilteredFileList];
         [self updateStatusForCount];
@@ -802,7 +838,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     UNNotificationAction *showAppAction = [UNNotificationAction actionWithIdentifier:@"SHOW_APP"
         title:@"Show App" options:UNNotificationActionOptionForeground];
     UNNotificationAction *applyAction = [UNNotificationAction actionWithIdentifier:@"DO_APPLY"
-        title:@"Normalize" options:UNNotificationActionOptionForeground];
+        title:@"Normalize All" options:UNNotificationActionOptionForeground];
     UNNotificationCategory *applyCategory = [UNNotificationCategory categoryWithIdentifier:@"APPLY_COMPLETE"
         actions:@[showAppAction, openFolderAction, openReportAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
     UNNotificationCategory *dryRunCategory = [UNNotificationCategory categoryWithIdentifier:@"DRY_RUN_COMPLETE"
@@ -940,7 +976,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 // ---------------------------------------------------------------------------
 
 - (void)buildWindow {
-    NSRect r = NSMakeRect(0, 0, 580, 440);
+    NSRect r = NSMakeRect(0, 0, 580, 480);
     NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                      | NSWindowStyleMaskResizable;
     self.window = [[LUFSpotWindow alloc] initWithContentRect:r
@@ -949,7 +985,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                                                   defer:NO];
     self.window.title = @"LUFSpot";
     self.window.releasedWhenClosed = NO;
-    self.window.minSize = NSMakeSize(560, 340);
+    self.window.minSize = NSMakeSize(560, 380);
     NSView *content = self.window.contentView;
 
     self.fileList = [NSMutableArray array];
@@ -1132,27 +1168,52 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.addMoreBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     [self.reviewModeView addSubview:self.addMoreBtn];
 
-    self.dryRunBtn = [NSButton buttonWithTitle:@"Analyze"
+    self.dryRunBtn = [NSButton buttonWithTitle:@"Analyze All"
                                         target:self
                                         action:@selector(performDryRun:)];
     self.dryRunBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.dryRunBtn.toolTip = @"Preview volume adjustments without modifying files";
-    self.dryRunBtn.accessibilityLabel = @"Analyze";
-    self.dryRunBtn.accessibilityHelp = @"Preview volume adjustments without modifying files";
-    [self.dryRunBtn setKeyEquivalent:@"r"];
-    [self.dryRunBtn setKeyEquivalentModifierMask:NSEventModifierFlagCommand];
+    self.dryRunBtn.toolTip = @"Analyze all tracks, including tracks hidden by the filter";
+    self.dryRunBtn.accessibilityLabel = @"Analyze All";
+    self.dryRunBtn.accessibilityHelp = self.dryRunBtn.toolTip;
+    self.dryRunBtn.keyEquivalent = @"r";
+    self.dryRunBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     [self.reviewModeView addSubview:self.dryRunBtn];
 
-    self.applyBtn = [NSButton buttonWithTitle:@"Normalize"
+    self.dryRunSelectedBtn = [NSButton buttonWithTitle:@"Analyze Selected"
+        target:self action:@selector(performDryRunSelected:)];
+    self.dryRunSelectedBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.dryRunSelectedBtn.toolTip = @"Analyze only the selected tracks without modifying files";
+    self.dryRunSelectedBtn.accessibilityLabel = @"Analyze Selected";
+    self.dryRunSelectedBtn.accessibilityHelp = self.dryRunSelectedBtn.toolTip;
+    [self.reviewModeView addSubview:self.dryRunSelectedBtn];
+
+    self.applyBtn = [NSButton buttonWithTitle:@"Normalize All"
                                        target:self
                                        action:@selector(performApply:)];
     self.applyBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.applyBtn.toolTip = @"Normalize all listed files";
-    self.applyBtn.accessibilityLabel = @"Normalize";
-    self.applyBtn.accessibilityHelp = @"Normalize all listed files";
-    [self.applyBtn setKeyEquivalent:@"\r"];
+    self.applyBtn.toolTip = @"Normalize all ready tracks, including tracks hidden by the filter";
+    self.applyBtn.accessibilityLabel = @"Normalize All";
+    self.applyBtn.accessibilityHelp = self.applyBtn.toolTip;
+    self.applyBtn.keyEquivalent = @"\r";
     [self.applyBtn setEnabled:NO];
     [self.reviewModeView addSubview:self.applyBtn];
+
+    self.applySelectedBtn = [NSButton buttonWithTitle:@"Normalize Selected"
+        target:self action:@selector(performApplySelected:)];
+    self.applySelectedBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.applySelectedBtn.toolTip = @"Normalize only ready tracks in the selection";
+    self.applySelectedBtn.accessibilityLabel = @"Normalize Selected";
+    self.applySelectedBtn.accessibilityHelp = self.applySelectedBtn.toolTip;
+    self.applySelectedBtn.enabled = NO;
+    [self.reviewModeView addSubview:self.applySelectedBtn];
+    self.selectionLabel = [NSTextField labelWithString:@"0 ready of 0 selected"];
+    self.selectionLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.selectionLabel.font = [NSFont systemFontOfSize:11];
+    self.selectionLabel.textColor = NSColor.secondaryLabelColor;
+    self.selectionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.selectionLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+        forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.reviewModeView addSubview:self.selectionLabel];
 
     self.openOutputBtn = [NSButton buttonWithTitle:@"Open Output Folder"
                                             target:self
@@ -1164,8 +1225,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.openOutputBtn.hidden = YES;
     [self.reviewModeView addSubview:self.openOutputBtn];
 
-    // Cancel button (visible only while Analyze / Normalize is running, in the
-    // same spot as Apply so the interface doesn't jump around).
+    // Cancel replaces Normalize Selected during either analysis or normalization,
+    // regardless of which Selected or All action started the batch.
     self.cancelBtn = [NSButton buttonWithTitle:@"Cancel"
                                          target:self
                                          action:@selector(cancelTask:)];
@@ -1246,9 +1307,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         @"settings": self.settingsBtn,
         @"remove": self.removeBtn,
         @"add": self.addMoreBtn,
-        @"dry": self.dryRunBtn,
+        @"dry": self.dryRunBtn, @"drySelected": self.dryRunSelectedBtn,
         @"openOutput": self.openOutputBtn,
         @"apply": self.applyBtn,
+        @"selected": self.applySelectedBtn, @"selection": self.selectionLabel,
         @"status": self.statusLabel,
         @"spin": self.spinner,
         @"progress": self.progressBar,
@@ -1263,10 +1325,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[scroll]-20-|"
                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-16-[target(24)]-12-[scroll]-8-[filter(28)]-12-[remove(28)]-8-[status]-4-[progress(==spin)]-6-|"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-16-[target(24)]-12-[scroll]-8-[filter(28)]-4-[remove(28)]-2-[apply(28)]-8-[status]-4-[progress(==spin)]-6-|"
                                                  options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[filter]-20-|"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[filter]-12-[selection]-20-|"
                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[progress]-20-|"
@@ -1279,61 +1341,38 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [NSLayoutConstraint constraintsWithVisualFormat:@"V:[target]-12-[overlay]-8-[filter(28)]"
                                                 options:0 metrics:nil views:rv]];
 
-    [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[settings]-[remove]-[add]-[dry]-[openOutput]-[apply]-20-|"
-                                                options:0 metrics:nil views:rv]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.settingsBtn attribute:NSLayoutAttributeCenterY
-                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
-                                     attribute:NSLayoutAttributeCenterY
-                                    multiplier:1.0 constant:0]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.settingsBtn attribute:NSLayoutAttributeHeight
-                                     relatedBy:NSLayoutRelationEqual toItem:nil
-                                     attribute:NSLayoutAttributeNotAnAttribute
-                                    multiplier:1.0 constant:28]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.settingsBtn attribute:NSLayoutAttributeWidth
-                                     relatedBy:NSLayoutRelationEqual toItem:self.settingsBtn
-                                     attribute:NSLayoutAttributeHeight
-                                    multiplier:1.0 constant:0]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.addMoreBtn attribute:NSLayoutAttributeTop
-                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
-                                     attribute:NSLayoutAttributeTop
-                                    multiplier:1.0 constant:0]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.dryRunBtn attribute:NSLayoutAttributeTop
-                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
-                                     attribute:NSLayoutAttributeTop
-                                    multiplier:1.0 constant:0]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.openOutputBtn attribute:NSLayoutAttributeTop
-                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
-                                     attribute:NSLayoutAttributeTop
-                                    multiplier:1.0 constant:0]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.applyBtn attribute:NSLayoutAttributeTop
-                                     relatedBy:NSLayoutRelationEqual toItem:self.removeBtn
-                                     attribute:NSLayoutAttributeTop
-                                    multiplier:1.0 constant:0]];
-
-    // Cancel button overlays Apply while a task is running.
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.cancelBtn attribute:NSLayoutAttributeTop
-                                     relatedBy:NSLayoutRelationEqual toItem:self.applyBtn
-                                     attribute:NSLayoutAttributeTop
-                                    multiplier:1.0 constant:0]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.cancelBtn attribute:NSLayoutAttributeLeading
-                                     relatedBy:NSLayoutRelationEqual toItem:self.applyBtn
-                                     attribute:NSLayoutAttributeLeading
-                                    multiplier:1.0 constant:0]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.cancelBtn attribute:NSLayoutAttributeTrailing
-                                     relatedBy:NSLayoutRelationEqual toItem:self.applyBtn
-                                     attribute:NSLayoutAttributeTrailing
-                                    multiplier:1.0 constant:0]];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.selectionLabel.centerYAnchor constraintEqualToAnchor:self.filterControl.centerYAnchor],
+        [self.settingsBtn.leadingAnchor constraintEqualToAnchor:self.reviewModeView.leadingAnchor constant:20],
+        [self.settingsBtn.centerYAnchor constraintEqualToAnchor:self.removeBtn.centerYAnchor],
+        [self.settingsBtn.widthAnchor constraintEqualToConstant:28],
+        [self.settingsBtn.heightAnchor constraintEqualToConstant:28],
+        [self.removeBtn.leadingAnchor constraintEqualToAnchor:self.settingsBtn.trailingAnchor constant:8],
+        [self.addMoreBtn.leadingAnchor constraintEqualToAnchor:self.removeBtn.trailingAnchor constant:8],
+        [self.addMoreBtn.topAnchor constraintEqualToAnchor:self.removeBtn.topAnchor],
+        [self.addMoreBtn.heightAnchor constraintEqualToConstant:28],
+        [self.dryRunSelectedBtn.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.addMoreBtn.trailingAnchor constant:8],
+        [self.dryRunSelectedBtn.topAnchor constraintEqualToAnchor:self.removeBtn.topAnchor],
+        [self.dryRunSelectedBtn.heightAnchor constraintEqualToConstant:28],
+        [self.applySelectedBtn.leadingAnchor constraintEqualToAnchor:self.dryRunSelectedBtn.trailingAnchor constant:8],
+        [self.applySelectedBtn.trailingAnchor constraintEqualToAnchor:self.reviewModeView.trailingAnchor constant:-20],
+        [self.applySelectedBtn.topAnchor constraintEqualToAnchor:self.removeBtn.topAnchor],
+        [self.applySelectedBtn.heightAnchor constraintEqualToConstant:28],
+        [self.applyBtn.leadingAnchor constraintEqualToAnchor:self.applySelectedBtn.leadingAnchor],
+        [self.applyBtn.trailingAnchor constraintEqualToAnchor:self.applySelectedBtn.trailingAnchor],
+        [self.dryRunBtn.leadingAnchor constraintEqualToAnchor:self.dryRunSelectedBtn.leadingAnchor],
+        [self.dryRunBtn.trailingAnchor constraintEqualToAnchor:self.dryRunSelectedBtn.trailingAnchor],
+        [self.dryRunBtn.topAnchor constraintEqualToAnchor:self.applyBtn.topAnchor],
+        [self.dryRunBtn.heightAnchor constraintEqualToConstant:28],
+        [self.openOutputBtn.leadingAnchor constraintEqualToAnchor:self.settingsBtn.leadingAnchor],
+        [self.openOutputBtn.trailingAnchor constraintLessThanOrEqualToAnchor:self.dryRunBtn.leadingAnchor constant:-8],
+        [self.openOutputBtn.topAnchor constraintEqualToAnchor:self.applyBtn.topAnchor],
+        [self.openOutputBtn.heightAnchor constraintEqualToConstant:28],
+        [self.cancelBtn.leadingAnchor constraintEqualToAnchor:self.applySelectedBtn.leadingAnchor],
+        [self.cancelBtn.trailingAnchor constraintEqualToAnchor:self.applySelectedBtn.trailingAnchor],
+        [self.cancelBtn.topAnchor constraintEqualToAnchor:self.applySelectedBtn.topAnchor],
+        [self.cancelBtn.heightAnchor constraintEqualToConstant:28],
+    ]];
 
     [self.reviewModeView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[status]->=4-[spin]-20-|"
@@ -1354,12 +1393,14 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                                      attribute:NSLayoutAttributeCenterY
                                     multiplier:1.0 constant:0]];
 
-    // Explicit focus chain: table -> Remove -> Add More -> Analyze -> Open Output -> Normalize -> Settings -> Filter
+    // Focus follows the selected row, then the All row, before returning to settings.
     self.tableView.nextKeyView = self.removeBtn;
     self.removeBtn.nextKeyView = self.addMoreBtn;
-    self.addMoreBtn.nextKeyView = self.dryRunBtn;
-    self.dryRunBtn.nextKeyView = self.openOutputBtn;
-    self.openOutputBtn.nextKeyView = self.applyBtn;
+    self.addMoreBtn.nextKeyView = self.dryRunSelectedBtn;
+    self.dryRunSelectedBtn.nextKeyView = self.applySelectedBtn;
+    self.applySelectedBtn.nextKeyView = self.openOutputBtn;
+    self.openOutputBtn.nextKeyView = self.dryRunBtn;
+    self.dryRunBtn.nextKeyView = self.applyBtn;
     self.applyBtn.nextKeyView = self.settingsBtn;
     self.settingsBtn.nextKeyView = self.filterControl;
     self.filterControl.nextKeyView = self.targetField;
@@ -1656,34 +1697,44 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 - (void)updateStatusForCount {
     NSUInteger total = self.fileList.count;
     if (self.targetPreviewStale && total > 0) {
-        self.statusLabel.stringValue = @"Target changed — click Analyze to refresh.";
+        self.statusLabel.stringValue = @"Target changed. Analyze Selected or All to refresh.";
     } else if (self.applyDone) {
         self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"Normalize complete \u2014 %@", self.lastApplySummary ?: @"done"];
+            @"Normalize complete. %lu ready remaining. %@",
+            (unsigned long)[self readyInputPathsSelectedOnly:NO].count, self.lastApplySummary ?: @"done"];
     } else if (self.dryRunDone) {
-        NSDictionary<NSString *, NSNumber *> *counts = LUFSpotStatusCounts(self.fileList);
-        NSUInteger ready = [counts[@"READY"] unsignedIntegerValue] + [counts[@"CAP_READY"] unsignedIntegerValue];
-        NSUInteger normal = [counts[@"NORMAL"] unsignedIntegerValue];
-        NSUInteger capped = [counts[@"CAP_NORMAL"] unsignedIntegerValue];
-        NSUInteger skipped = [counts[@"SKIPPED_NOT_MP3"] unsignedIntegerValue] +
-                             [counts[@"SKIPPED_NOT_FOUND"] unsignedIntegerValue];
-        NSUInteger failed = [counts[@"FAILED"] unsignedIntegerValue];
+        NSUInteger ready = 0, normal = 0, capped = 0, completed = 0, skipped = 0, pending = 0, failed = 0;
+        for (FileEntry *entry in self.fileList) {
+            NSString *status = entry.status;
+            if (!status.length) pending++;
+            else if ([self isReadyEntry:entry]) ready++;
+            else if ([status isEqual:@"NORMAL"] || [status isEqual:@"ALREADY_NORMAL"]) normal++;
+            else if ([status isEqual:@"CAP_NORMAL"] || [status isEqual:@"ALREADY_CAP_NORMAL"]) capped++;
+            else if ([status isEqual:@"NORMALIZED"] || [status isEqual:@"CAP_NORMALIZED"]) completed++;
+            else if ([status isEqual:@"SKIPPED_NOT_MP3"] || [status isEqual:@"SKIPPED_NOT_FOUND"]) skipped++;
+            else if ([status isEqual:@"FAILED"]) failed++;
+        }
         self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"%lu files: %lu ready, %lu normal, %lu capped, %lu skipped, %lu failed",
-            (unsigned long)total, (unsigned long)ready, (unsigned long)normal,
-            (unsigned long)capped, (unsigned long)skipped, (unsigned long)failed];
+            @"%lu files: %lu ready, %lu pending, %lu completed, %lu normal, %lu capped, %lu skipped, %lu failed",
+            (unsigned long)total, (unsigned long)ready, (unsigned long)pending, (unsigned long)completed,
+            (unsigned long)normal, (unsigned long)capped, (unsigned long)skipped, (unsigned long)failed];
     } else if (total == 0) {
         self.statusLabel.stringValue =
             @"Drop MP3 files or folders above, or click Add More\u2026";
     } else {
         self.statusLabel.stringValue = [NSString stringWithFormat:
-            @"%lu file(s) ready \u2014 click Analyze to preview changes",
+            @"%lu file(s). Choose Analyze Selected or Analyze All.",
             (unsigned long)total];
     }
+    if (self.unprocessedRequestPaths.count && !self.applyDone)
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"%@ %@",
+            [self unprocessedBatchSummary], self.statusLabel.stringValue];
+    self.statusLabel.toolTip = self.statusLabel.stringValue;
 }
 
 - (void)setBusy:(BOOL)busy {
     self.operationInProgress = busy;
+    if (busy) [self updateNormalizationControls];
     self.targetField.enabled = !busy;
     self.reviewModeView.acceptsImports = !busy;
     if (busy) {
@@ -1691,7 +1742,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.progressBar.doubleValue = 0;
         self.progressBar.hidden = NO;
         [self.dryRunBtn setEnabled:NO];
-        [self.applyBtn setHidden:YES];
+        [self.dryRunSelectedBtn setEnabled:NO];
+        [self.applyBtn setEnabled:NO];
+        [self.applySelectedBtn setHidden:YES];
         [self.removeBtn setEnabled:NO];
         [self.addMoreBtn setEnabled:NO];
         [self.cancelBtn setHidden:NO];
@@ -1699,7 +1752,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [self.spinner stopAnimation:nil];
         self.progressBar.hidden = YES;
         [self.cancelBtn setHidden:YES];
-        [self.applyBtn setHidden:NO];
+        [self.applySelectedBtn setHidden:NO];
         [self.removeBtn setEnabled:YES];
         [self.addMoreBtn setEnabled:YES];
         [self updateTargetValidation];
@@ -1758,6 +1811,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.activeTaskIsDryRun = isDryRun;
     self.activeOperation = request[@"operation"];
     self.activeRequestPaths = [request[@"paths"] isKindOfClass:[NSArray class]] ? request[@"paths"] : @[];
+    self.activeRequestPathSet = [NSSet setWithArray:self.activeRequestPaths];
+    self.completedRequestPaths = [NSMutableSet set];
+    self.batchResultStatuses = [NSMutableDictionary dictionary];
+    self.unprocessedRequestPaths = nil;
     self.workerProtocolError = nil;
     self.terminalEventReceived = NO;
     self.terminalEventWasFatal = NO;
@@ -1813,6 +1870,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.taskErrorBuffer = nil;
         self.activeOperation = nil;
         self.activeRequestPaths = nil;
+        self.activeRequestPathSet = nil;
+        self.completedRequestPaths = nil;
+        self.batchResultStatuses = nil;
+        self.unprocessedRequestPaths = nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf setBusy:NO];
             [weakSelf alertWithTitle:@"LUFSpot \u2014 error"
@@ -1927,12 +1988,18 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         NSString *type = [obj[@"type"] isKindOfClass:[NSString class]] ? obj[@"type"] : nil;
         if ([type isEqualToString:@"progress"]) {
             if (self.terminalEventReceived) self.workerProtocolError = @"Worker emitted progress after its terminal event.";
+            else if (![obj[@"path"] isKindOfClass:NSString.class] ||
+                     ![self.activeRequestPathSet containsObject:obj[@"path"]])
+                self.workerProtocolError = @"Worker emitted progress for an input outside the request.";
             else [self handleProgressLine:obj];
         } else if ([type isEqualToString:@"file_done"]) {
             NSDictionary *row = obj[@"row"];
             NSString *inputPath = [row isKindOfClass:[NSDictionary class]] ? row[@"input_path"] : nil;
             if (self.terminalEventReceived || ![inputPath isKindOfClass:[NSString class]] || ![inputPath isAbsolutePath])
                 self.workerProtocolError = @"Worker emitted an invalid file result.";
+            else if (![self.activeRequestPathSet containsObject:inputPath] ||
+                     [self.completedRequestPaths containsObject:inputPath])
+                self.workerProtocolError = @"Worker emitted an unexpected or duplicate file result.";
             else [self handleFileDone:obj];
         } else if ([type isEqualToString:@"result"]) {
             if (self.terminalEventReceived) {
@@ -1940,9 +2007,16 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                 [self.activeTask terminate];
                 return;
             }
+            // Collection may exclude files inside the effective output root or
+            // duplicate inodes. Keep returned results and report any missing rows
+            // as unprocessed; they cannot normalize again without Analyze.
+            NSMutableSet *unprocessed = [self.activeRequestPathSet mutableCopy];
+            [unprocessed minusSet:self.completedRequestPaths];
+            self.unprocessedRequestPaths = unprocessed;
+            if (unprocessed.count) [self invalidateUnfinishedRequestPaths];
             self.terminalEventReceived = YES;
             if (self.activeTaskIsDryRun) {
-                [self handleDryRunResultFromDict:obj];
+                [self handleDryRunResult];
             } else {
                 self.applySummary = [obj[@"summary"] isKindOfClass:[NSString class]]
                     ? obj[@"summary"] : nil;
@@ -1951,6 +2025,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                 self.applyReportPath = [obj[@"report_path"] isKindOfClass:[NSString class]]
                     ? obj[@"report_path"] : nil;
                 self.outputRoot = self.applyOutputPath;
+                if (self.unprocessedRequestPaths.count)
+                    self.applySummary = [NSString stringWithFormat:@"%@. %@", self.applySummary ?: @"Batch finished",
+                        [self unprocessedBatchSummary]];
             }
         } else if ([type isEqualToString:@"fatal_error"]) {
             if (self.terminalEventReceived) self.workerProtocolError = @"Worker emitted more than one terminal event.";
@@ -2000,8 +2077,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
 
     // Update the progress label.
-    self.statusLabel.stringValue = [NSString stringWithFormat:@"Processing %lu / %lu \u2014 %@",
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Processing %lu / %lu. %@",
                                     shownCurrent, shownTotal, fileName];
+    self.statusLabel.toolTip = self.statusLabel.stringValue;
 
     // Update the determinate progress bar with smooth animation.
     if (shownTotal > 0) {
@@ -2018,6 +2096,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     NSDictionary *row = dict[@"row"];
     NSString *inputPath = row[@"input_path"];
     if (!inputPath) return;
+    [self.completedRequestPaths addObject:inputPath];
+    if (!self.batchResultStatuses) self.batchResultStatuses = [NSMutableDictionary dictionary];
+    self.batchResultStatuses[inputPath] = row[@"status"] ?: @"FAILED";
 
     NSNumber *rowNum = self.pathIndex[inputPath];
     if (!rowNum) return;
@@ -2026,6 +2107,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     FileEntry *e = self.fileList[i];
 
     if (self.activeTaskIsDryRun) {
+        // Keep completed previews usable after a later failure or cancellation.
+        // READY/CAP_READY, not this batch-state flag, determines eligibility.
+        self.dryRunDone = YES;
+        self.targetPreviewStale = NO;
         e.lufs = row[@"original_lufs"] ?: @"";
         e.truePeak = row[@"original_tp"] ?: @"";
         e.gain = row[@"actual_mp3_gain_db"] ?: @"";
@@ -2120,26 +2205,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                                        (long)t.terminationStatus];
         if (diagnostics.length)
             message = [message stringByAppendingFormat:@"\n\n%@", diagnostics];
-        if (self.activeTaskIsDryRun) {
-            NSMutableDictionary *entries = [NSMutableDictionary dictionaryWithDictionary:
-                self.analysisCache[@"entries"] ?: @{}];
-            for (NSString *path in self.activeRequestPaths) {
-                [entries removeObjectForKey:path];
-                NSNumber *index = self.pathIndex[path];
-                if (index && index.unsignedIntegerValue < self.fileList.count) {
-                    FileEntry *entry = self.fileList[index.unsignedIntegerValue];
-                    entry.analyzed = NO;
-                    entry.status = @"";
-                    entry.lufs = @"";
-                    entry.truePeak = @"";
-                    entry.gain = @"";
-                    entry.reason = @"";
-                    entry.warnings = @"";
-                }
-            }
-            self.analysisCache = [@{@"version": @1, @"entries": entries} mutableCopy];
-            self.dryRunDone = NO;
-        }
+        [self invalidateUnfinishedRequestPaths];
         [self resetInFlightStatus];
         [self restorePublishedOutputAccess];
         [self alertWithTitle:@"LUFSpot \u2014 backend error" message:message];
@@ -2166,6 +2232,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.applyReportPath = nil;
     self.activeOperation = nil;
     self.activeRequestPaths = nil;
+    self.activeRequestPathSet = nil;
+    self.completedRequestPaths = nil;
+    self.batchResultStatuses = nil;
+    self.unprocessedRequestPaths = nil;
     self.workerProtocolError = nil;
     [self setBusy:NO];
     if (!quitting) [self drainDeferredImports];
@@ -2202,38 +2272,60 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.openOutputBtn.hidden = !(hasPublishedOutput && self.outputRoot.length);
 }
 
+- (void)clearPreviewForEntry:(FileEntry *)entry reason:(NSString *)reason {
+    // Cached source measurements are target-independent. The worker must
+    // revalidate their fingerprint before reuse, even after interruption.
+    NSDictionary *analysis = self.analysisCache[@"entries"][entry.path][@"analysis"];
+    NSNumber *lufs = analysis[@"integrated_lufs"], *peak = analysis[@"true_peak_dbtp"];
+    entry.lufs = lufs ? [NSString stringWithFormat:@"%.2f", lufs.doubleValue] : @"";
+    entry.truePeak = peak ? [NSString stringWithFormat:@"%.2f", peak.doubleValue] : @"";
+    entry.analyzed = NO;
+    entry.status = @"";
+    entry.gain = @"";
+    entry.reason = reason;
+    entry.warnings = @"";
+    entry.outputPath = @"";
+    entry.resultingLufs = @"";
+    entry.resultingTruePeak = @"";
+}
+
+- (void)invalidateUnfinishedRequestPaths {
+    for (NSString *path in self.activeRequestPaths) {
+        if ([self.completedRequestPaths containsObject:path]) continue;
+        NSNumber *index = self.pathIndex[path];
+        if (!index || index.unsignedIntegerValue >= self.fileList.count) continue;
+        [self clearPreviewForEntry:self.fileList[index.unsignedIntegerValue]
+            reason:@"Analyze to refresh the unprocessed track."];
+    }
+}
+
 - (void)cancelCompleted {
     NSUInteger completed = 0;
-    for (FileEntry *entry in self.fileList) {
-        if ([entry.status isEqualToString:@"NORMALIZED"] ||
-            [entry.status isEqualToString:@"CAP_NORMALIZED"]) completed++;
+    for (NSString *path in self.completedRequestPaths) {
+        NSNumber *index = self.pathIndex[path];
+        if (index && index.unsignedIntegerValue < self.fileList.count) {
+            NSString *status = self.fileList[index.unsignedIntegerValue].status;
+            if ([status isEqualToString:@"NORMALIZED"] || [status isEqualToString:@"CAP_NORMALIZED"]) completed++;
+        }
     }
-    self.statusLabel.stringValue = self.activeTaskIsDryRun ? @"Cancelled — analysis interrupted" :
-        [NSString stringWithFormat:@"Cancelled — %lu verified output(s) kept", (unsigned long)completed];
-    [self restorePublishedOutputAccess];
-    [self updateFilteredFileList];
-    self.dryRunDone = NO;
+    [self invalidateUnfinishedRequestPaths];
     self.applyDone = NO;
     self.lastApplySummary = nil;
-    [self.applyBtn setEnabled:NO];
+    [self restorePublishedOutputAccess];
+    [self updateFilteredFileList];
+    self.statusLabel.stringValue = self.activeTaskIsDryRun ? [NSString stringWithFormat:
+        @"Cancelled. Analysis interrupted; %lu ready remaining", (unsigned long)[self readyInputPathsSelectedOnly:NO].count] :
+        [NSString stringWithFormat:@"Cancelled. %lu verified output(s) kept; %lu ready remaining",
+            (unsigned long)completed, (unsigned long)[self readyInputPathsSelectedOnly:NO].count];
+    self.statusLabel.toolTip = self.statusLabel.stringValue;
 }
 
 - (void)resetInFlightStatus {
-    BOOL allAnalyzed = YES;
-    for (FileEntry *e in self.fileList) {
-        if ([e.status isEqualToString:@"processing"]) {
-            e.status = @"";
-        }
-        if (!e.analyzed) allAnalyzed = NO;
+    for (FileEntry *entry in self.fileList) {
+        if ([entry.status isEqualToString:@"processing"]) entry.status = @"";
     }
     [self updateFilteredFileList];
-    if (allAnalyzed && self.fileList.count && !self.targetPreviewStale && self.targetInputValid) {
-        self.applyDone = NO;
-        self.lastApplySummary = nil;
-        self.dryRunDone = YES;
-        [self.applyBtn setEnabled:YES];
-        [self updateStatusForCount];
-    }
+    [self updateStatusForCount];
 }
 
 // ---------------------------------------------------------------------------
@@ -2241,6 +2333,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 // ---------------------------------------------------------------------------
 
 - (void)updateFilteredFileList {
+    NSSet *selectedPaths = [self selectedInputPaths];
     if (!self.fileList) {
         self.filteredFileList = [NSMutableArray array];
         return;
@@ -2273,7 +2366,14 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.filteredPathIndex[entry.path] = @(index);
     }];
     [self.tableView reloadData];
+    NSMutableIndexSet *selection = [NSMutableIndexSet indexSet];
+    [self.filteredFileList enumerateObjectsUsingBlock:^(FileEntry *entry, NSUInteger index, BOOL *stop) {
+        (void)stop;
+        if ([selectedPaths containsObject:entry.path]) [selection addIndex:index];
+    }];
+    [self.tableView selectRowIndexes:selection byExtendingSelection:NO];
     [self updateStatusColumnWidth];
+    [self updateNormalizationControls];
 }
 
 - (CGFloat)statusWidthForText:(NSString *)text {
@@ -2647,7 +2747,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                                  outputDirectory:(NSString *)directory {
     NSMutableDictionary *roots = [NSMutableDictionary dictionary];
     NSMutableDictionary *entries = [NSMutableDictionary dictionary];
+    NSSet *requested = [NSSet setWithArray:paths];
     for (FileEntry *entry in self.fileList) {
+        if (![requested containsObject:entry.path]) continue;
         roots[entry.path] = entry.contentRoot;
         NSDictionary *cached = self.analysisCache[@"entries"][entry.path];
         if (cached) entries[entry.path] = cached;
@@ -2662,21 +2764,33 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (void)performDryRun:(id)sender {
-    if (self.operationInProgress) return;
-    if (self.activeTask != nil || !self.fileList.count) return;
+    (void)sender;
+    [self prepareAnalysisSelectedOnly:NO];
+}
+
+- (void)performDryRunSelected:(id)sender {
+    (void)sender;
+    [self prepareAnalysisSelectedOnly:YES];
+}
+
+- (void)prepareAnalysisSelectedOnly:(BOOL)selectedOnly {
+    if (self.operationInProgress || self.activeTask) return;
+    NSSet *selected = selectedOnly ? [self selectedInputPaths] : nil;
     if (![self commitTargetInput]) return;
-    // Every Analyze revalidates fingerprints in the worker; unchanged files use cache.
-    NSArray *paths = [self.fileList valueForKey:@"path"];
-    self.dryRunDone = NO;
+    NSMutableArray *paths = [NSMutableArray array];
+    for (FileEntry *entry in self.fileList) {
+        if (!selectedOnly || [selected containsObject:entry.path]) [paths addObject:entry.path];
+    }
+    if (!paths.count) return;
+    // The worker revalidates fingerprints even when reusing measurements.
     [self setBusy:YES];
-    self.statusLabel.stringValue = @"Analyzing files…";
+    self.statusLabel.stringValue = @"Analyzing files...";
     [self launchWorkerWithRequest:[self workerRequestForOperation:@"analyze" paths:paths
         outputDirectory:self.defaultOutputDirectory] isDryRun:YES];
 }
 
-- (void)handleDryRunResultFromDict:(NSDictionary *)dict {
-    self.outputRoot = [dict[@"output_path"] isKindOfClass:[NSString class]] ? dict[@"output_path"] : nil;
-
+- (void)handleDryRunResult {
+    // Analysis does not change the folder or links for previously published outputs.
     self.applyDone = NO;
     self.lastApplySummary = nil;
     self.dryRunDone = YES;
@@ -2684,28 +2798,44 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     [self updateFilteredFileList];
     [self updateStatusForCount];
 
-    // Post Analyze completion notification
-    if (self.showNotifications) {
-        NSDictionary<NSString *, NSNumber *> *statusCounts = LUFSpotStatusCounts(self.fileList);
-        NSMutableArray *summaryParts = [NSMutableArray array];
-        for (NSString *status in LUFSpotStatusOrder()) {
-            NSNumber *count = statusCounts[status];
-            if (count.unsignedIntegerValue > 0) {
-                [summaryParts addObject:[NSString stringWithFormat:@"%@ %@", count, LUFSpotStatusLabel(status)]];
-            }
-        }
-        NSString *summaryBody = [summaryParts componentsJoinedByString:@", "];
-
-        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-        content.title = @"LUFSpot \u2014 Analyze complete";
-        content.body = [NSString stringWithFormat:@"%lu file(s): %@", (unsigned long)self.fileList.count, summaryBody];
-        content.sound = [UNNotificationSound defaultSound];
-        content.categoryIdentifier = @"DRY_RUN_COMPLETE";
-
+    if (self.showNotifications && self.activeRequestPaths.count) {
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
-            content:content trigger:nil];
+            content:[self analysisCompletionNotificationContent] trigger:nil];
         [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
     }
+}
+
+- (NSString *)unprocessedBatchSummary {
+    return [NSString stringWithFormat:@"%lu requested input(s) not processed. Analyze before retrying.",
+        (unsigned long)self.unprocessedRequestPaths.count];
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)batchStatusCounts {
+    NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+    for (NSString *path in self.activeRequestPaths) {
+        NSString *status = self.batchResultStatuses[path] ?: @"unprocessed";
+        counts[status] = @([counts[status] unsignedIntegerValue] + 1);
+    }
+    return counts;
+}
+
+- (UNMutableNotificationContent *)analysisCompletionNotificationContent {
+    NSDictionary<NSString *, NSNumber *> *statusCounts = [self batchStatusCounts];
+    NSMutableArray *summaryParts = [NSMutableArray array];
+    for (NSString *status in LUFSpotStatusOrder()) {
+        NSNumber *count = statusCounts[status];
+        if (count.unsignedIntegerValue > 0)
+            [summaryParts addObject:[NSString stringWithFormat:@"%@ %@", count, LUFSpotStatusLabel(status)]];
+    }
+    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+    if ([statusCounts[@"unprocessed"] unsignedIntegerValue])
+        [summaryParts addObject:[NSString stringWithFormat:@"%@ unprocessed", statusCounts[@"unprocessed"]]];
+    content.title = @"LUFSpot. Analyze complete";
+    content.body = [NSString stringWithFormat:@"%lu file(s): %@", (unsigned long)self.activeRequestPaths.count,
+        [summaryParts componentsJoinedByString:@", "]];
+    content.sound = [UNNotificationSound defaultSound];
+    content.categoryIdentifier = @"DRY_RUN_COMPLETE";
+    return content;
 }
 
 // ---------------------------------------------------------------------------
@@ -2713,46 +2843,51 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 // ---------------------------------------------------------------------------
 
 - (void)performApply:(id)sender {
-    if (self.operationInProgress) return;
-    if (self.activeTask != nil) return;
-    if (!self.fileList.count) return;
+    (void)sender;
+    [self prepareNormalizationSelectedOnly:NO];
+}
+
+- (void)performApplySelected:(id)sender {
+    (void)sender;
+    [self prepareNormalizationSelectedOnly:YES];
+}
+
+- (void)prepareNormalizationSelectedOnly:(BOOL)selectedOnly {
+    if (self.operationInProgress || self.activeTask) return;
     if (![self commitTargetInput] || !self.dryRunDone || self.targetPreviewStale) return;
+    NSArray *paths = [self readyInputPathsSelectedOnly:selectedOnly];
+    if (!paths.count) return;
+    [self normalizePaths:paths];
+}
 
+- (BOOL)chooseNormalizationOutputDirectory:(NSString * __autoreleasing *)directory {
+    *directory = self.defaultOutputDirectory;
+    if (!self.askBeforeApply) return YES;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = YES;
+    panel.canChooseFiles = NO;
+    panel.canCreateDirectories = YES;
+    panel.allowsMultipleSelection = NO;
+    panel.message = @"Choose where to save normalized audio files";
+    panel.prompt = @"Choose";
+    if (self.defaultOutputDirectory.length)
+        panel.directoryURL = [NSURL fileURLWithPath:self.defaultOutputDirectory];
+    if ([panel runModal] != NSModalResponseOK) return NO;
+    *directory = panel.URL.path;
+    return YES;
+}
+
+- (void)normalizePaths:(NSArray<NSString *> *)paths {
     [self setBusy:YES];
-
-    NSMutableArray *paths = [NSMutableArray array];
-    for (FileEntry *e in self.fileList) {
-        [paths addObject:e.path];
-    }
-
-    // Handle output directory selection
     NSString *outputDir = nil;
-    
-    if (self.askBeforeApply) {
-        NSOpenPanel *panel = [NSOpenPanel openPanel];
-        panel.canChooseDirectories = YES;
-        panel.canChooseFiles = NO;
-        panel.canCreateDirectories = YES;
-        panel.allowsMultipleSelection = NO;
-        panel.message = @"Choose where to save normalized audio files";
-        panel.prompt = @"Choose";
-        
-        // Pre-select default directory if set
-        if (self.defaultOutputDirectory.length) {
-            panel.directoryURL = [NSURL fileURLWithPath:self.defaultOutputDirectory];
-        }
-        
-        if ([panel runModal] == NSModalResponseOK) {
-            outputDir = panel.URL.path;
-        } else {
-            [self setBusy:NO];
-            [self drainDeferredImports];
-            return;
-        }
-    } else if (self.defaultOutputDirectory.length) {
-        outputDir = self.defaultOutputDirectory;
+    if (![self chooseNormalizationOutputDirectory:&outputDir]) {
+        [self setBusy:NO];
+        [self drainDeferredImports];
+        return;
     }
-    
+
+    self.applyDone = NO;
+    self.lastApplySummary = nil;
     self.openOutputBtn.hidden = YES;
     self.outputRoot = nil;
     self.statusLabel.stringValue = @"Normalizing files\u2026";
@@ -2763,12 +2898,12 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (UNMutableNotificationContent *)completionNotificationContent:(NSString *)summary {
-    BOOL hasFailures = NO;
-    for (FileEntry *entry in self.fileList) {
-        if ([entry.status hasSuffix:@"FAILED"]) { hasFailures = YES; break; }
-    }
+    NSDictionary *counts = [self batchStatusCounts];
+    BOOL hasFailures = [counts[@"FAILED"] unsignedIntegerValue] > 0;
+    BOOL hasUnprocessed = [counts[@"unprocessed"] unsignedIntegerValue] > 0;
     UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-    content.title = hasFailures ? @"LUFSpot \u2014 completed with errors" : @"LUFSpot \u2014 done";
+    content.title = hasFailures ? @"LUFSpot. Completed with errors" :
+        (hasUnprocessed ? @"LUFSpot. Completed with unprocessed tracks" : @"LUFSpot. Done");
     content.body = summary;
     content.sound = [UNNotificationSound defaultSound];
     content.categoryIdentifier = @"APPLY_COMPLETE";
@@ -2777,15 +2912,14 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (void)showResult:(NSString *)outStr {
-    if (self.showNotifications) {
+    if (self.showNotifications && self.activeRequestPaths.count) {
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
             content:[self completionNotificationContent:outStr] trigger:nil];
         [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
     }
 
-    // Keep the file list intact so the user can review results or re-apply.
+    // Batch completion does not invalidate previews for untouched inputs.
     self.applyDone = YES;
-    self.dryRunDone = NO;
     self.openOutputBtn.hidden = !self.outputRoot.length;
     [self updateFilteredFileList];
     [self updateStatusForCount];

@@ -33,18 +33,48 @@ Open.
 1. Open `LUFSpot.app`.
 2. Drop MP3 files or folders into the window, or choose **Add More...**.
 3. Set **Target Volume** if desired; enter the magnitude or paste a signed value.
-4. Choose **Analyze** to review measured loudness, true peak, and planned gain.
-5. Choose **Normalize** to create verified copies.
+4. Select rows and choose **Analyze Selected** to review their measured loudness,
+   true peak, and planned gain, or choose **Analyze All** to measure the whole list.
+5. Choose **Normalize All** to create verified copies of all ready tracks, or
+   select rows and choose **Normalize Selected** to process just their ready tracks.
 
-Changing the target clears the old gain preview and requires **Analyze** again
-before **Normalize**. Invalid target entries show a validation message; Escape
-restores the last committed target. Targets are approximate because MP3 gain
+Changing the target clears the old gain preview and requires analysis again
+before either normalization action. Analyze Selected refreshes only the selected
+tracks at the new target; other tracks remain unavailable until analyzed.
+Invalid target entries show a validation message; Escape restores the last
+committed target. Targets are approximate because MP3 gain
 uses roughly 1.5 dB steps, and peak safety can cap boosts below the target.
 CSV reports include the selected target as the third column, `target_lufs`.
 Read columns by name rather than fixed positions when consuming reports.
 
-Choose **Analyze** again to refresh the preview or retry failed files. Unchanged
-files reuse fingerprint-validated analysis; changed files are measured again.
+Analyze Selected accepts every selected track, including failed and previously
+normalized tracks. Analyze All includes the whole list regardless of the filter.
+Each Selected button sits above its All button. An empty selection disables both
+Selected actions. Command-R runs Analyze All; Return runs Normalize All.
+
+Choose either analysis action again to refresh its tracks or retry failures.
+Unchanged files reuse fingerprint-validated analysis; changed files are measured again.
+The selection count shows how many selected tracks are ready. During a run it
+shows only the live selected count. Both normalization
+buttons accept only **Ready** and **Ready (peak-capped)** tracks. Normalize All
+includes ready tracks hidden by the current filter. A mixed selection leaves
+failed and no-copy tracks untouched.
+
+After a batch finishes, remaining ready tracks can run without another Analyze.
+Completed tracks stay out of later batches until analysis refreshes them.
+Analysis also refreshes failed or interrupted tracks for another attempt.
+At an unchanged target, selected analysis leaves other tracks and their current
+previews unchanged.
+Every batch reports only the tracks it processes and keeps the selected target.
+Collection excludes inputs inside that run's output folder and duplicate file
+identities. Such inputs remain unprocessed, appear in the completion notice,
+and require Analyze before another normalization attempt. Reports include only
+processed tracks; outputs and the report from a completed run remain accessible.
+
+Adding or removing inputs invalidates the current preview and requires analysis
+again before normalization. The selection count shows no ready tracks until
+analysis refreshes the preview.
+
 Right-click a row to reveal its input in Finder, or its last verified output,
 whose menu label shows the target used to produce it. A target change does not
 change or remove that earlier output. New imports are disabled during a run; an import
@@ -69,9 +99,14 @@ Notifications are off on fresh installs. Enabling them in Settings triggers the
 standard macOS permission request.
 
 Cancelling interrupts outstanding work and removes temporary candidates.
-Outputs that had already completed verification remain valid; the table shows
-which files completed so the batch can be reviewed or run again. Completed
-outputs remain accessible through **Open Output Folder** and the row menu.
+Completed analysis previews and outputs that passed verification remain valid;
+the table shows which files completed. Unfinished tracks from that run require
+analysis before retrying. LUFSpot retains cached source measurements and verifies
+their fingerprints on the next analysis, so unchanged inputs do not need another
+ffmpeg measurement. It clears unfinished gain plans and result fields while
+preserving links to earlier published outputs. Untouched ready tracks can still
+run immediately. Completed outputs remain accessible through **Open Output Folder**
+and the row menu.
 
 ## Audio policy and safety
 

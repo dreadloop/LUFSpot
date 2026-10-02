@@ -600,7 +600,7 @@ def test_appkit_source_contracts_use_current_status_vocabulary():
     assert "click Dry Run" not in source
     assert "Dry run complete" not in source
     assert "LUFSpotStatusLabel" in source
-    assert "LUFSpotStatusCounts" in source
+    assert "batchStatusCounts" in source
     assert "LUFSpotStatusOrder" in source
 
 
@@ -684,3 +684,116 @@ def test_appkit_quit_and_nonblocking_finalizer_contracts():
     assert "self.terminationPending = YES;" in quit_handler
     assert "replyToApplicationShouldTerminate:YES" in finalizer
     assert "readDataToEndOfFile" not in finalizer
+
+
+@pytest.mark.integration
+def test_worker_normalizes_only_requested_subset_and_reports_that_batch(
+    tools, temp_dir, generate_mp3,
+):
+    library = temp_dir / "Library"
+    album = library / "Artist" / "Album"
+    album.mkdir(parents=True)
+    paths = [
+        str(generate_mp3(f"Library/Artist/Album/{name}.mp3", src_filter="volume=2", duration=1))
+        for name in ("first", "untouched", "last")
+    ]
+    originals = {path: Path(path).read_bytes() for path in paths}
+    output = temp_dir / "output"
+
+    def request_worker(request):
+        result = subprocess.run(
+            [sys.executable, str(Path(W.__file__))], input=json.dumps(request),
+            capture_output=True, text=True, env=tools["env"], timeout=60,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        assert events[-1]["type"] == "result"
+        assert sum(event["type"] in {"result", "fatal_error"} for event in events) == 1
+        return events
+
+    selected = [paths[0], paths[2]]
+    preview = request_worker({
+        "protocol_version": 4, "operation": "analyze", "paths": selected,
+        "content_roots": {path: str(library) for path in selected},
+        "output_dir": str(output), "target_lufs": -18.5,
+    })
+    analyses = {event["row"]["input_path"]: event for event in preview if event["type"] == "file_done"}
+    assert all(event["row"]["status"] in {"READY", "CAP_READY"} for event in analyses.values())
+    assert set(analyses) == set(selected)
+    assert all(event["total"] == 2 for event in preview if event["type"] in {"progress", "file_done"})
+    assert not list(output.rglob("*.mp3"))
+    assert all(Path(path).read_bytes() == original for path, original in originals.items())
+    events = request_worker({
+        "protocol_version": 4, "operation": "normalize", "paths": selected,
+        "content_roots": {path: str(library) for path in selected},
+        "analysis_cache": {"version": 1, "entries": {
+            path: analyses[path]["analysis_cache_entry"] for path in selected
+        }},
+        "output_dir": str(output), "target_lufs": -18.5,
+    })
+    published_root = Path(events[-1]["output_path"])
+    assert published_root == output / C.OUTPUT_FOLDER_NAME
+    done = [event for event in events if event["type"] == "file_done"]
+    assert {event["row"]["input_path"] for event in done} == set(selected)
+    assert all(event["total"] == 2 for event in events if event["type"] in {"progress", "file_done"})
+    for event in done:
+        row = event["row"]
+        assert row["status"] in {"NORMALIZED", "CAP_NORMALIZED"}
+        assert float(row["target_lufs"]) == -18.5
+        assert Path(row["output_path"]) == published_root / "Artist" / "Album" / Path(row["input_path"]).name
+        assert Path(row["output_path"]).is_file()
+    assert not (published_root / "Artist" / "Album" / "untouched.mp3").exists()
+    assert len(list(output.rglob("*.mp3"))) == 2
+    report = list(DictReader(StringIO(Path(events[-1]["report_path"]).read_text())))
+    assert {row["input_path"] for row in report} == set(selected)
+    assert all(float(row["target_lufs"]) == -18.5 for row in report)
+    assert all(Path(path).read_bytes() == original for path, original in originals.items())
+    assert not list(output.rglob("*.lufspot*_tmp"))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operation", ["analyze", "normalize"])
+@pytest.mark.parametrize("collection", ["excluded_only", "mixed", "duplicate_identity"])
+def test_worker_collection_omissions_keep_real_results_and_reports(
+    tools, temp_dir, generate_mp3, operation, collection,
+):
+    output = temp_dir / "chosen-output"
+    (temp_dir / "Library").mkdir()
+    (output / C.OUTPUT_FOLDER_NAME).mkdir(parents=True)
+    outside = generate_mp3("Library/outside.mp3", src_filter="volume=2", duration=1)
+    inside = generate_mp3(
+        f"chosen-output/{C.OUTPUT_FOLDER_NAME}/inside.mp3", src_filter="volume=2", duration=1,
+    )
+    if collection == "duplicate_identity":
+        alias = outside.with_name("alias.mp3")
+        os.link(outside, alias)
+        paths = [outside, alias]
+    else:
+        paths = [inside] if collection == "excluded_only" else [outside, inside]
+    originals = {path: path.read_bytes() for path in paths}
+    request = {
+        "protocol_version": 4, "operation": operation, "paths": [str(path) for path in paths],
+        "output_dir": str(output), "target_lufs": -18.5,
+        "content_roots": {str(path): str(path.parent) for path in paths},
+    }
+    result = subprocess.run(
+        [sys.executable, str(Path(W.__file__))], input=json.dumps(request),
+        capture_output=True, text=True, env=tools["env"], timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert events[-1]["type"] == "result"
+    done = [event for event in events if event["type"] == "file_done"]
+    expected = [] if collection == "excluded_only" else [str(outside)]
+    assert [event["row"]["input_path"] for event in done] == expected
+    assert len(done) < len(paths)  # The app must accept this valid collector shortfall.
+    assert Path(events[-1]["output_path"]) == output / C.OUTPUT_FOLDER_NAME
+    if operation == "normalize":
+        report_path = Path(events[-1]["report_path"])
+        assert report_path.is_file()
+        report = list(DictReader(StringIO(report_path.read_text())))
+        assert [row["input_path"] for row in report] == expected
+        for event in done:
+            assert event["row"]["status"] in {"NORMALIZED", "CAP_NORMALIZED"}
+            assert Path(event["row"]["output_path"]).is_file()
+    assert all(path.read_bytes() == original for path, original in originals.items())

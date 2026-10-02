@@ -32,11 +32,29 @@ static void Check(BOOL condition, NSString *message) {
 - (void)launchWorkerWithRequest:(NSDictionary *)request isDryRun:(BOOL)isDryRun {
     self.capturedRequest = request;
     self.activeTaskIsDryRun = isDryRun;
+    self.activeRequestPaths = request[@"paths"];
+    self.activeRequestPathSet = [NSSet setWithArray:self.activeRequestPaths];
+    self.completedRequestPaths = [NSMutableSet set];
+    self.batchResultStatuses = [NSMutableDictionary dictionary];
+    self.unprocessedRequestPaths = nil;
     self.launchCount++;
 }
 - (CGFloat)statusWidthForText:(NSString *)text {
     self.widthMeasurements++;
     return [super statusWidthForText:text];
+}
+@end
+
+@interface ChoiceDelegate : TestDelegate
+@property (nonatomic, assign) BOOL cancelLocation;
+@property (nonatomic, assign) BOOL changeSelectionAtPrompt;
+@end
+@implementation ChoiceDelegate
+- (BOOL)chooseNormalizationOutputDirectory:(NSString * __autoreleasing *)directory {
+    if (self.changeSelectionAtPrompt)
+        [self.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:4] byExtendingSelection:NO];
+    *directory = self.defaultOutputDirectory;
+    return !self.cancelLocation;
 }
 @end
 
@@ -74,6 +92,7 @@ static void Check(BOOL condition, NSString *message) {
 @property (nonatomic, copy) NSString *presentedError;
 @property (nonatomic, copy) NSString *presentedResult;
 @property (nonatomic, assign) BOOL didCancel;
+@property (nonatomic, strong) UNNotificationContent *completionNotice;
 @end
 @implementation StreamDelegate
 - (NSString *)findPython { return @"/bin/sh"; }
@@ -84,7 +103,12 @@ static void Check(BOOL condition, NSString *message) {
 }
 - (void)showResult:(NSString *)message {
     self.presentedResult = message;
+    self.completionNotice = [self completionNotificationContent:message];
     [super showResult:message];
+}
+- (void)handleDryRunResult {
+    self.completionNotice = [self analysisCompletionNotificationContent];
+    [super handleDryRunResult];
 }
 - (void)cancelCompleted {
     self.didCancel = YES;
@@ -178,6 +202,49 @@ static void TestStreams(NSString *root) {
         [bad processBufferedOutput];
         Check(bad.workerProtocolError.length > 0, @"invalid protocol envelope or file mapping rejected");
     }
+    NSString *inside = [root stringByAppendingPathComponent:@"inside.mp3"];
+    NSString *outside = [root stringByAppendingPathComponent:@"outside.mp3"];
+    for (NSString *operation in @[@"analyze", @"normalize"]) {
+        for (NSString *type in @[@"progress", @"file_done"]) {
+            StreamDelegate *scoped = StreamApp();
+            scoped.activeTaskIsDryRun = [operation isEqual:@"analyze"];
+            scoped.activeOperation = operation;
+            scoped.activeRequestPathSet = [NSSet setWithObject:inside];
+            scoped.completedRequestPaths = [NSMutableSet set];
+            FileEntry *entry = [FileEntry withPath:outside];
+            entry.status = @"READY";
+            [scoped.fileList addObject:entry];
+            [scoped rebuildPathIndex];
+            NSDictionary *fields = [type isEqual:@"progress"] ?
+                @{@"type": type, @"path": outside, @"current": @1, @"total": @1, @"status": @"processing"} :
+                @{@"type": type, @"row": @{@"input_path": outside, @"status": @"FAILED"}};
+            NSMutableDictionary *scopedFields = [fields mutableCopy];
+            scopedFields[@"operation"] = operation;
+            [scoped.taskOutputBuffer appendData:EventData(scopedFields)];
+            [scoped processBufferedOutput];
+            Check(scoped.workerProtocolError.length && [entry.status isEqual:@"READY"],
+                @"out-of-request progress and results fail before changing another row");
+        }
+    }
+    StreamDelegate *missingResult = StreamApp();
+    missingResult.activeRequestPathSet = [NSSet setWithObject:inside];
+    missingResult.completedRequestPaths = [NSMutableSet set];
+    [missingResult.taskOutputBuffer appendData:data];
+    [missingResult processBufferedOutput];
+    Check(!missingResult.workerProtocolError.length && missingResult.terminalEventReceived &&
+        [missingResult.unprocessedRequestPaths containsObject:inside] &&
+        [missingResult.applySummary containsString:@"1 requested input(s) not processed"],
+        @"a valid terminal reports collection omissions without a protocol error");
+    StreamDelegate *duplicateFile = StreamApp();
+    duplicateFile.activeRequestPathSet = [NSSet setWithObject:inside];
+    duplicateFile.completedRequestPaths = [NSMutableSet set];
+    NSData *fileDone = EventData(@{@"type": @"file_done", @"row": @{@"input_path": inside, @"status": @"FAILED"}});
+    [duplicateFile.taskOutputBuffer appendData:fileDone];
+    [duplicateFile.taskOutputBuffer appendData:fileDone];
+    [duplicateFile processBufferedOutput];
+    Check(duplicateFile.workerProtocolError.length && duplicateFile.completedRequestPaths.count == 1,
+        @"duplicate completion cannot count twice");
+
     StreamDelegate *malformed = StreamApp();
     [malformed.taskOutputBuffer appendData:[@"{bad json}\n" dataUsingEncoding:NSUTF8StringEncoding]];
     [malformed processBufferedOutput];
@@ -232,6 +299,15 @@ static void TestStreams(NSString *root) {
             NSString *input = [root stringByAppendingPathComponent:@"source.mp3"];
             NSString *output = [root stringByAppendingPathComponent:@"Album/published.mp3"];
             [partial.fileList addObject:[FileEntry withPath:input]];
+            NSString *unfinished = [root stringByAppendingPathComponent:@"unfinished.mp3"];
+            NSString *untouched = [root stringByAppendingPathComponent:@"untouched.mp3"];
+            for (NSString *path in @[unfinished, untouched]) {
+                FileEntry *entry = [FileEntry withPath:path];
+                entry.status = @"READY";
+                entry.analyzed = YES;
+                [partial.fileList addObject:entry];
+            }
+            partial.dryRunDone = YES;
             [partial rebuildPathIndex];
             NSDictionary *row = @{@"input_path": input, @"output_path": output,
                 @"status": published.boolValue ? @"NORMALIZED" : @"FAILED"};
@@ -241,27 +317,70 @@ static void TestStreams(NSString *root) {
             [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n%@", done, fatal, ending]
                 writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
             [partial setBusy:YES];
-            [partial launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+            [partial launchWorkerWithRequest:@{@"operation": @"normalize", @"paths": @[input, unfinished]} isDryRun:NO python:@"/bin/sh"];
             WaitForWorker(partial);
             Check(partial.presentedError.length > 0 && !partial.presentedResult, @"partial failure remains an error");
+            Check(!partial.fileList[1].status.length && !partial.fileList[1].analyzed &&
+                [partial.fileList[2].status isEqual:@"READY"] && partial.dryRunDone &&
+                [[partial readyInputPathsSelectedOnly:NO] isEqual:@[untouched]],
+                @"fatal and crashed workers invalidate only unfinished requested rows");
             Check(partial.openOutputBtn.hidden == !published.boolValue, @"only published outputs expose their folder after failure");
             Check(published.boolValue ? [partial.outputRoot isEqual:output.stringByDeletingLastPathComponent] : partial.outputRoot == nil,
                 @"failure recovery uses only successful output mappings");
         }
     }
-    for (id outputPath in @[NSNull.null, @7, root]) {
-        StreamDelegate *preview = StreamApp();
-        [preview handleDryRunResultFromDict:@{@"output_path": outputPath}];
-        Check([outputPath isKindOfClass:NSString.class] ? [preview.outputRoot isEqual:outputPath] : preview.outputRoot == nil,
-            @"Analyze accepts only string output roots");
+    for (NSString *ending in @[@"exit 1\n", @"kill -KILL $$\n"]) {
+        StreamDelegate *partial = StreamApp();
+        partial.script = script;
+        NSString *input = [root stringByAppendingPathComponent:@"measured.mp3"];
+        NSString *unfinished = [root stringByAppendingPathComponent:@"unfinished-analysis.mp3"];
+        NSString *untouched = [root stringByAppendingPathComponent:@"untouched-analysis.mp3"];
+        for (NSString *path in @[input, unfinished, untouched]) {
+            FileEntry *entry = [FileEntry withPath:path];
+            entry.status = @"READY";
+            entry.analyzed = YES;
+            [partial.fileList addObject:entry];
+        }
+        partial.fileList[0].publishedOutputPath = [root stringByAppendingPathComponent:@"published.mp3"];
+        partial.outputRoot = root;
+        partial.dryRunDone = YES;
+        partial.analysisCache = [@{@"version": @1, @"entries": [@{input: @{}, unfinished: @{}, untouched: @{}} mutableCopy]} mutableCopy];
+        [partial rebuildPathIndex];
+        NSString *done = [[NSString alloc] initWithData:EventData(@{@"operation": @"analyze", @"type": @"file_done",
+            @"row": @{@"input_path": input, @"status": @"CAP_READY"}, @"analysis_cache_entry": @{}}) encoding:NSUTF8StringEncoding];
+        NSString *fatal = [ending hasPrefix:@"exit"] ? [[NSString alloc] initWithData:EventData(
+            @{@"operation": @"analyze", @"type": @"fatal_error", @"error": @"analysis fixture failure"}) encoding:NSUTF8StringEncoding] : @"";
+        [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n%@", done, fatal, ending]
+            writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [partial setBusy:YES];
+        [partial launchWorkerWithRequest:@{@"operation": @"analyze", @"paths": @[input, unfinished]} isDryRun:YES python:@"/bin/sh"];
+        WaitForWorker(partial);
+        Check(partial.presentedError.length > 0 && [partial.fileList[0].status isEqual:@"CAP_READY"] &&
+            !partial.fileList[1].status.length && !partial.fileList[1].analyzed &&
+            [partial.fileList[2].status isEqual:@"READY"] && partial.dryRunDone &&
+            [partial.analysisCache[@"entries"] allKeys].count == 3 &&
+            [[partial readyInputPathsSelectedOnly:NO] isEqual:@[input, untouched]] &&
+            [partial.outputRoot isEqual:root] && !partial.openOutputBtn.hidden,
+            @"analysis fatal errors and crashes keep completed previews and outputs while invalidating unfinished inputs");
     }
+    StreamDelegate *preview = StreamApp();
+    preview.outputRoot = @"/previous/published";
+    [preview handleDryRunResult];
+    Check([preview.outputRoot isEqual:@"/previous/published"],
+        @"Analyze cannot replace the last published output root");
+    NSString *input = [root stringByAppendingPathComponent:@"source.mp3"];
+    NSString *done = [[NSString alloc] initWithData:EventData(@{@"type": @"file_done",
+        @"row": @{@"input_path": input, @"status": @"NORMALIZED", @"output_path":
+            [root stringByAppendingPathComponent:@"source-out.mp3"]}}) encoding:NSUTF8StringEncoding];
     NSString *event = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@EVENT\n", event]
+    [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n", done, event]
         writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
     StreamDelegate *apply = StreamApp();
     apply.script = script;
     apply.defaultOutputDirectory = root;
     [apply.fileList addObject:[FileEntry withPath:[root stringByAppendingPathComponent:@"source.mp3"]]];
+    apply.fileList[0].status = @"READY";
+    [apply rebuildPathIndex];
     apply.dryRunDone = YES;
     [apply performApply:nil];
     Check(apply.outputRoot == nil, @"Normalize does not guess the output root");
@@ -310,6 +429,66 @@ static void ClickWindow(NSWindow *window, NSPoint point) {
         modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil
         eventNumber:0 clickCount:1 pressure:1];
     [window sendEvent:down];
+}
+
+static void TestOmittedRequests(NSString *root) {
+    NSString *script = [root stringByAppendingPathComponent:@"omitted-worker.sh"];
+    NSString *first = [root stringByAppendingPathComponent:@"omitted-first.mp3"];
+    NSString *missing = [root stringByAppendingPathComponent:@"omitted-second.mp3"];
+    NSString *untouched = [root stringByAppendingPathComponent:@"omitted-untouched.mp3"];
+    NSString *output = [root stringByAppendingPathComponent:@"published.mp3"];
+    NSString *report = [root stringByAppendingPathComponent:@"omitted-report.csv"];
+    for (NSString *operation in @[@"analyze", @"normalize"]) {
+        for (NSNumber *mixed in @[@NO, @YES]) {
+            BOOL analyze = [operation isEqual:@"analyze"];
+            StreamDelegate *app = StreamApp();
+            app.script = script;
+            app.dryRunDone = YES;
+            app.outputRoot = root;
+            for (NSString *path in @[first, missing, untouched]) {
+                FileEntry *entry = [FileEntry withPath:path];
+                entry.status = @"READY";
+                entry.analyzed = YES;
+                [app.fileList addObject:entry];
+            }
+            app.fileList[1].publishedOutputPath = output;
+            app.fileList[1].publishedTargetLUFS = @(-14);
+            [app rebuildPathIndex];
+            NSArray *paths = mixed.boolValue ? @[first, missing] : @[missing];
+            NSDictionary *row = @{@"input_path": first, @"status": analyze ? @"READY" : @"NORMALIZED",
+                @"output_path": output};
+            NSString *done = mixed.boolValue ? [[NSString alloc] initWithData:EventData(
+                @{@"operation": operation, @"type": @"file_done", @"row": row, @"current": @1, @"total": @1})
+                encoding:NSUTF8StringEncoding] : @"";
+            NSString *terminal = [[NSString alloc] initWithData:EventData(@{@"operation": operation,
+                @"type": @"result", @"summary": @"fixture completed", @"output_path": root, @"report_path": report})
+                encoding:NSUTF8StringEncoding];
+            [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n", done, terminal]
+                writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [app setBusy:YES];
+            [app launchWorkerWithRequest:@{@"operation": operation, @"paths": paths} isDryRun:analyze python:@"/bin/sh"];
+            WaitForWorker(app);
+            Check(!app.presentedError && app.terminalEventReceived && !app.fileList[1].status.length &&
+                !app.fileList[1].analyzed && [app.fileList[1].reason containsString:@"unprocessed"] &&
+                [app.fileList[1].publishedOutputPath isEqual:output] && [app.fileList[2].status isEqual:@"READY"],
+                @"all-excluded and mixed batches finish without a backend error and keep only processed rows eligible");
+            Check([app.statusLabel.stringValue containsString:@"1 requested input(s) not processed"] &&
+                [app.statusLabel.toolTip isEqual:app.statusLabel.stringValue],
+                @"completion exposes omitted inputs and the full summary");
+            if (analyze) {
+                Check([app.completionNotice.body containsString:@"1 unprocessed"] && [app.outputRoot isEqual:root],
+                    @"Analyze counts omitted requests without redirecting published output access");
+            } else {
+                Check(app.presentedResult.length && [app.outputRoot isEqual:root] && !app.openOutputBtn.hidden &&
+                    [app.completionNotice.userInfo[@"reportPath"] isEqual:report] &&
+                    [app.completionNotice.userInfo[@"outputPath"] isEqual:root] &&
+                    [app.completionNotice.title containsString:@"unprocessed"],
+                    @"Normalize retains returned output root and report despite collector omissions");
+                if (mixed.boolValue)
+                    Check([app.fileList[0].publishedOutputPath isEqual:output], @"mixed collection preserves a verified output");
+            }
+        }
+    }
 }
 
 static void TestTargets(NSString *root) {
@@ -440,7 +619,7 @@ static void TestTargets(NSString *root) {
         app.targetField.stringValue = bad;
         [app controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification
             object:app.targetField]];
-        Check(!app.targetInputValid && !app.dryRunBtn.enabled && !app.applyBtn.enabled,
+        Check(!app.targetInputValid && !app.dryRunBtn.enabled && !app.dryRunSelectedBtn.enabled && !app.applyBtn.enabled && !app.applySelectedBtn.enabled,
             @"invalid edit disables actions immediately");
         Check([app.targetErrorLabel.stringValue isEqual:invalidCase[1]],
             [NSString stringWithFormat:@"specific target error for %@: %@", bad, app.targetErrorLabel.stringValue]);
@@ -448,7 +627,9 @@ static void TestTargets(NSString *root) {
             @"visible validation and accessibility use the same specific error");
         NSUInteger launches = app.launchCount;
         [app performDryRun:nil];
+        [app performDryRunSelected:nil];
         [app performApply:nil];
+        [app performApplySelected:nil];
         Check(app.launchCount == launches && !app.operationInProgress, @"invalid actions cannot launch worker");
         Check([defaults doubleForKey:@"LUFSpotTargetLUFS"] == savedBeforeInvalid, @"invalid edit not persisted");
     }
@@ -484,7 +665,8 @@ static void TestTargets(NSString *root) {
     Check([app.capturedRequest[@"target_lufs"] isEqual:@(-18.5)] && app.launchCount == launches + 1,
         @"Analyze carries new target");
     Check(!app.targetField.enabled && ![app commitTargetInput], @"busy operation freezes target");
-    [app handleDryRunResultFromDict:@{@"output_path": root}];
+    [app handleFileDone:@{@"row": @{@"input_path": entry.path, @"status": @"READY"}}];
+    [app handleDryRunResult];
     [app setBusy:NO];
     Check(app.targetField.enabled && app.applyBtn.enabled && !app.targetPreviewStale,
         @"completed preview permits normalization");
@@ -511,6 +693,387 @@ static void TestTargets(NSString *root) {
         @"reimport after empty list shows the normal ready state");
     [app.window close];
     [defaults removePersistentDomainForName:suite];
+}
+
+static NSDictionary *TestAnalysisSelected(NSString *root) {
+    TestDelegate *app = [TestDelegate new];
+    NSString *suite = [@"LUFSpotAnalysisSelection." stringByAppendingString:NSUUID.UUID.UUIDString];
+    app.targetDefaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+    [app buildWindow];
+    app.targetField.stringValue = @"18.5";
+    [app commitTargetInput];
+    NSString *library = [app canonicalInputPath:[root stringByAppendingPathComponent:@"Library"]];
+    NSArray *statuses = @[@"", @"NORMALIZED", @"FAILED", @"READY", @"FAILED", @"CAP_READY"];
+    for (NSUInteger i = 0; i < statuses.count; i++) {
+        FileEntry *entry = [FileEntry withPath:[library stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"Artist/Album/analysis%lu.mp3", (unsigned long)i]]];
+        entry.contentRoot = library;
+        entry.status = statuses[i];
+        entry.analyzed = entry.status.length > 0;
+        [app.fileList addObject:entry];
+    }
+    app.fileList[1].publishedOutputPath = [root stringByAppendingPathComponent:@"published.mp3"];
+    app.fileList[1].publishedTargetLUFS = @(-14);
+    app.outputRoot = [root stringByAppendingPathComponent:@"last-batch"];
+    app.openOutputBtn.hidden = NO;
+    NSString *publishedRoot = app.outputRoot;
+    [app rebuildPathIndex];
+    app.dryRunDone = YES;
+    app.targetPreviewStale = NO;
+    [app updateFilteredFileList];
+    Check(!app.dryRunSelectedBtn.enabled && app.dryRunBtn.enabled, @"empty selection disables only selected analysis");
+    [app performDryRunSelected:nil];
+    Check(app.launchCount == 0, @"empty selected analysis cannot launch");
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 3)] byExtendingSelection:NO];
+    [app performDryRunSelected:nil];
+    NSDictionary *analysisRequest = app.capturedRequest;
+    NSArray *selected = @[app.fileList[0].path, app.fileList[1].path, app.fileList[2].path];
+    Check([app.capturedRequest[@"paths"] isEqual:selected] &&
+        [[NSSet setWithArray:[app.capturedRequest[@"content_roots"] allKeys]] isEqual:[NSSet setWithArray:selected]] &&
+        [app.capturedRequest[@"content_roots"][selected[0]] isEqual:library] &&
+        [app.capturedRequest[@"target_lufs"] isEqual:@(-18.5)],
+        @"selected analysis includes pending, completed and failed rows in file order with original roots and target");
+    Check(!app.dryRunSelectedBtn.enabled && !app.dryRunBtn.enabled && app.applySelectedBtn.hidden &&
+        !app.applyBtn.enabled && !app.cancelBtn.hidden, @"analysis disables all actions and exposes Cancel");
+    Check([app.selectionLabel.stringValue isEqual:@"3 selected"], @"busy label does not claim stale readiness");
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:3] byExtendingSelection:NO];
+    Check([app.selectionLabel.stringValue isEqual:@"1 selected"], @"busy label tracks selection changes");
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 3)] byExtendingSelection:NO];
+    for (NSUInteger i = 0; i < selected.count; i++) {
+        [app handleFileDone:@{@"row": @{@"input_path": selected[i], @"status": i == 1 ? @"NORMAL" : @"READY"}}];
+    }
+    UNNotificationContent *notice = [app analysisCompletionNotificationContent];
+    Check([notice.body hasPrefix:@"3 file(s):"] && ![notice.body containsString:@"failed"],
+        @"analysis notification counts only selected results");
+    NSMutableDictionary *savedIndex = app.pathIndex;
+    app.pathIndex = [NSMutableDictionary dictionary];
+    Check([[app analysisCompletionNotificationContent].body isEqual:notice.body],
+        @"notifications retain batch results even when rows are absent from the index");
+    app.pathIndex = savedIndex;
+    [app handleDryRunResult];
+    [app setBusy:NO];
+    Check([app.fileList[3].status isEqual:@"READY"] && [app.fileList[4].status isEqual:@"FAILED"] &&
+        [app.fileList[5].status isEqual:@"CAP_READY"] && app.applySelectedBtn.enabled &&
+        [app.outputRoot isEqual:publishedRoot] && !app.openOutputBtn.hidden &&
+        [app.fileList[1].publishedOutputPath hasSuffix:@"published.mp3"],
+        @"selected analysis leaves other previews and earlier published outputs available");
+    app.fileList[1].status = @"ALREADY_NORMAL";
+    app.fileList[5].status = @"ALREADY_CAP_NORMAL";
+    [app updateStatusForCount];
+    Check([app.statusLabel.stringValue containsString:@"1 normal"] &&
+        [app.statusLabel.stringValue containsString:@"1 capped"] &&
+        [app.statusLabel.toolTip isEqual:app.statusLabel.stringValue],
+        @"whole-list summary includes apply no-copy statuses and exposes its full text");
+    app.fileList[1].status = @"NORMAL";
+    app.fileList[5].status = @"CAP_READY";
+    // Analyze Selected works in both filtered lists, and Analyze All ignores filters.
+    app.filterMode = 1;
+    [app updateFilteredFileList];
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    [app performDryRunSelected:nil];
+    Check([app.capturedRequest[@"paths"] isEqual:@[app.fileList[4].path]], @"Failures filter scopes selected analysis by path");
+    [app handleFileDone:@{@"row": @{@"input_path": app.fileList[4].path, @"status": @"READY"}}];
+    [app handleDryRunResult];
+    [app setBusy:NO];
+    Check(app.tableView.selectedRowIndexes.count == 0 && !app.dryRunSelectedBtn.enabled,
+        @"a refreshed failure leaving the filter loses selection");
+    app.filterMode = 2;
+    [app updateFilteredFileList];
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:4] byExtendingSelection:NO];
+    [app performDryRunSelected:nil];
+    Check([app.capturedRequest[@"paths"] isEqual:@[app.fileList[5].path]], @"Ready filter selects the peak-capped input");
+    [app setBusy:NO];
+    app.filterMode = 1;
+    [app updateFilteredFileList];
+    [app performDryRun:nil];
+    Check([app.capturedRequest[@"paths"] isEqual:[app.fileList valueForKey:@"path"]],
+        @"Analyze All includes every track hidden by an empty filter");
+    [app setBusy:NO];
+    // A target change invalidates every preview; analyzing a subset restores only that subset.
+    app.filterMode = 0;
+    [app updateFilteredFileList];
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    app.targetField.stringValue = @"19";
+    [app performDryRunSelected:nil];
+    Check([app.capturedRequest[@"paths"] isEqual:@[selected[0]]] &&
+        [app.capturedRequest[@"target_lufs"] isEqual:@(-19)] && !app.dryRunDone,
+        @"selected analysis commits changed target before building its request");
+    [app handleFileDone:@{@"row": @{@"input_path": selected[0], @"status": @"READY"}}];
+    [app handleDryRunResult];
+    [app setBusy:NO];
+    Check([[app readyInputPathsSelectedOnly:NO] isEqual:@[selected[0]]] && app.applySelectedBtn.enabled &&
+        [app.statusLabel.stringValue containsString:@"5 pending"] &&
+        [app.statusLabel.stringValue containsString:@"0 failed"],
+        @"only refreshed rows become eligible at the new target");
+    // Partial cancellation retains completed analysis and untouched ready previews.
+    app.fileList[3].status = @"READY";
+    app.fileList[3].analyzed = YES;
+    NSDictionary *retainedCache = @{@"analysis": @{@"integrated_lufs": @(-11), @"true_peak_dbtp": @(-2)}};
+    app.analysisCache[@"entries"][selected[1]] = retainedCache;
+    app.fileList[1].lufs = @"-19.00";
+    app.fileList[1].truePeak = @"-10.00";
+    app.fileList[1].outputPath = @"/stale/output.mp3";
+    app.fileList[1].resultingLufs = @"-19.00";
+    app.fileList[1].resultingTruePeak = @"-10.00";
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 2)] byExtendingSelection:NO];
+    [app performDryRunSelected:nil];
+    [app handleFileDone:@{@"row": @{@"input_path": selected[0], @"status": @"CAP_READY"}}];
+    [app cancelCompleted];
+    [app setBusy:NO];
+    Check([app.fileList[0].status isEqual:@"CAP_READY"] && !app.fileList[1].status.length &&
+        !app.fileList[1].analyzed && [app.fileList[3].status isEqual:@"READY"] && app.applySelectedBtn.enabled,
+        @"cancelled analysis preserves completed and untouched previews, and invalidates unfinished tracks");
+    Check([app.analysisCache[@"entries"][selected[1]] isEqual:retainedCache] &&
+        [app.fileList[1].lufs isEqual:@"-11.00"] && [app.fileList[1].truePeak isEqual:@"-2.00"] &&
+        !app.fileList[1].outputPath.length && !app.fileList[1].resultingLufs.length &&
+        !app.fileList[1].resultingTruePeak.length && app.fileList[1].publishedOutputPath.length &&
+        [app.statusLabel.stringValue containsString:@"2 ready remaining"],
+        @"interrupted previews retain source cache, clear stale result fields and keep published links");
+    [app performDryRunSelected:nil];
+    Check([app.capturedRequest[@"paths"] isEqual:@[selected[0], selected[1]]],
+        @"interrupted analysis can be retried with Analyze Selected");
+    [app setBusy:NO];
+    NSUInteger launches = app.launchCount;
+    [app commitImportedPaths:@[[library stringByAppendingPathComponent:@"new.mp3"]] contentRoots:@{}];
+    Check(!app.dryRunDone && !app.applyBtn.enabled && !app.applySelectedBtn.enabled &&
+        [app.selectionLabel.stringValue hasPrefix:@"0 ready"], @"import invalidates normalization without a contradictory ready label");
+    [app performApply:nil];
+    Check(app.launchCount == launches, @"import requires Analyze as specified by the plan");
+    app.dryRunDone = YES;
+    [app updateFilteredFileList];
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:6] byExtendingSelection:NO];
+    [app removeSelected:nil];
+    Check(!app.dryRunDone && !app.applyBtn.enabled && [app.fileList[0].status isEqual:@"CAP_READY"],
+        @"removal retains the explicit whole-list analysis gate");
+    [app.targetDefaults removePersistentDomainForName:suite];
+    [app.window close];
+    return analysisRequest;
+}
+
+static NSDictionary *TestSelected(NSString *root) {
+    ChoiceDelegate *app = [ChoiceDelegate new];
+    NSString *suite = [@"LUFSpotSelectedTests." stringByAppendingString:NSUUID.UUID.UUIDString];
+    app.targetDefaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+    [app buildWindow];
+    app.defaultOutputDirectory = root;
+    app.targetField.stringValue = @"18.5";
+    [app commitTargetInput];
+    NSString *contentRoot = [app canonicalInputPath:[root stringByAppendingPathComponent:@"Library"]];
+    NSArray *names = @[@"track.mp3", @"capped.mp3", @"normal.mp3", @"failed.mp3", @"later.mp3", @"safe.mp3"];
+    NSArray *statuses = @[@"READY", @"CAP_READY", @"NORMAL", @"FAILED", @"READY", @"CAP_NORMAL"];
+    NSMutableDictionary *cache = [NSMutableDictionary dictionary];
+    char resolvedRoot[PATH_MAX];
+    Check(realpath(root.fileSystemRepresentation, resolvedRoot) != NULL, @"resolve fingerprint directory");
+    NSString *fingerprintRoot = [NSString stringWithUTF8String:resolvedRoot];
+    for (NSUInteger i = 0; i < names.count; i++) {
+        NSString *path = [contentRoot stringByAppendingPathComponent:
+            [@"Artist/Album" stringByAppendingPathComponent:names[i]]];
+        FileEntry *entry = [FileEntry withPath:path];
+        entry.contentRoot = contentRoot;
+        entry.status = statuses[i];
+        entry.analyzed = YES;
+        [app.fileList addObject:entry];
+        NSString *fingerprintPath = [fingerprintRoot stringByAppendingPathComponent:
+            [@"Library/Artist/Album" stringByAppendingPathComponent:names[i]]];
+        cache[path] = @{@"fingerprint": @{@"canonical_path": fingerprintPath, @"size": @1, @"mtime_ns": @1,
+            @"sha256": @"0000000000000000000000000000000000000000000000000000000000000000"},
+            @"analysis": @{@"ok": @YES, @"integrated_lufs": @(-10), @"true_peak_dbtp": @(-1), @"probe_info": @{}}};
+    }
+    app.analysisCache = [@{@"version": @1, @"entries": cache} mutableCopy];
+    [app rebuildPathIndex];
+    [app updateOverlayVisibility];
+    app.dryRunDone = YES;
+    app.targetPreviewStale = NO;
+    [app updateFilteredFileList];
+    [app updateTargetValidation];
+    Check(app.applyBtn.enabled && !app.applySelectedBtn.enabled, @"empty selection disables only selected action");
+    [app performApplySelected:nil];
+    Check(app.launchCount == 0, @"empty selection does not launch");
+    NSMutableIndexSet *mixed = [NSMutableIndexSet indexSetWithIndex:0];
+    [mixed addIndex:2]; [mixed addIndex:3];
+    [app.tableView selectRowIndexes:mixed byExtendingSelection:NO];
+    Check(app.applySelectedBtn.enabled && [app.selectionLabel.stringValue isEqual:@"1 ready of 3 selected"],
+        @"mixed selection exposes eligible count");
+    [app performApplySelected:nil];
+    NSDictionary *subsetRequest = app.capturedRequest;
+    NSString *first = app.fileList[0].path;
+    Check([subsetRequest[@"paths"] isEqual:@[first]] &&
+        [subsetRequest[@"content_roots"] allKeys].count == 1 &&
+        [subsetRequest[@"content_roots"][first] isEqual:contentRoot] &&
+        [subsetRequest[@"analysis_cache"][@"entries"] allKeys].count == 1 &&
+        [subsetRequest[@"target_lufs"] isEqual:@(-18.5)], @"selected request has exact mappings, cache and target");
+    Check(app.applySelectedBtn.hidden && !app.applyBtn.enabled && !app.cancelBtn.hidden &&
+        !app.dryRunBtn.enabled && !app.dryRunSelectedBtn.enabled,
+        @"busy state replaces Selected and disables every batch action");
+    [app handleFileDone:@{@"row": @{@"input_path": first, @"status": @"NORMALIZED",
+        @"output_path": [root stringByAppendingPathComponent:@"first-output.mp3"]}}];
+    app.outputRoot = root;
+    app.lastApplySummary = @"1 normalized";
+    [app showResult:@"1 normalized"];
+    [app setBusy:NO];
+    Check(app.dryRunDone && app.applyBtn.enabled && !app.applySelectedBtn.enabled &&
+        [app.statusLabel.stringValue containsString:@"2 ready remaining"], @"partial run retains remaining previews");
+    Check([app.fileList[4].status isEqual:@"READY"] && [app.fileList[3].status isEqual:@"FAILED"],
+        @"unrequested rows stay unchanged");
+    Check(![[app completionNotificationContent:@"done"].title containsString:@"errors"],
+        @"unrelated failure does not affect batch notification");
+    // Ready filter must preserve the selected path when preceding rows disappear.
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:4] byExtendingSelection:NO];
+    app.filterMode = 2;
+    [app updateFilteredFileList];
+    Check([app.selectedInputPaths isEqual:[NSSet setWithObject:app.fileList[4].path]] &&
+        [app.tableView.selectedRowIndexes isEqual:[NSIndexSet indexSetWithIndex:1]],
+        @"selection follows path through filtering");
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    [app performApplySelected:nil];
+    Check(app.launchCount == 2 && [app.capturedRequest[@"paths"] isEqual:@[app.fileList[1].path]],
+        @"second selected batch includes peak-capped Ready and excludes completed track");
+    [app handleFileDone:@{@"row": @{@"input_path": app.fileList[1].path, @"status": @"CAP_NORMALIZED",
+        @"output_path": [root stringByAppendingPathComponent:@"second-output.mp3"]}}];
+    [app showResult:@"1 normalized"];
+    [app setBusy:NO];
+    Check(app.tableView.selectedRowIndexes.count == 0 && app.filteredFileList.count == 1,
+        @"disappearing selected row cannot select a different ready track");
+    app.filterMode = 1;
+    [app updateFilteredFileList];
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    Check(!app.applySelectedBtn.enabled && app.applyBtn.enabled, @"failure filter disables Selected but not All");
+    [app performApply:nil];
+    Check([app.capturedRequest[@"paths"] isEqual:@[app.fileList[4].path]],
+        @"All includes remaining Ready hidden by filter");
+    [app handleFileDone:@{@"row": @{@"input_path": app.fileList[4].path, @"status": @"FAILED"}}];
+    Check([[app completionNotificationContent:@"failed"].title containsString:@"errors"],
+        @"requested failure affects batch notification");
+    [app showResult:@"1 failed"];
+    [app setBusy:NO];
+    Check(!app.applyBtn.enabled && !app.applySelectedBtn.enabled, @"no ready rows disables both actions");
+    [app performApply:nil];
+    Check(app.launchCount == 3, @"completed and failed tracks cannot be reapplied without Analyze");
+    // Refresh with Analyze restores eligibility, then cancel the location picker.
+    app.filterMode = 0;
+    [app performDryRun:nil];
+    [app handleFileDone:@{@"row": @{@"input_path": first, @"status": @"READY"}}];
+    [app handleDryRunResult];
+    [app setBusy:NO];
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    app.cancelLocation = YES;
+    NSUInteger launches = app.launchCount;
+    [app performApplySelected:nil];
+    Check(app.launchCount == launches && app.dryRunDone && app.applySelectedBtn.enabled &&
+        [app.selectedInputPaths containsObject:first], @"cancelled location prompt preserves preview and selection");
+    app.cancelLocation = NO;
+    app.changeSelectionAtPrompt = YES;
+    [app performApplySelected:nil];
+    Check([app.capturedRequest[@"paths"] isEqual:@[first]], @"selection changes at prompt cannot change snapshotted paths");
+    [app setBusy:NO];
+    app.changeSelectionAtPrompt = NO;
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    app.targetField.stringValue = @"bad";
+    [app updateTargetValidation];
+    Check(!app.applyBtn.enabled && !app.applySelectedBtn.enabled, @"invalid target disables both selected and all actions");
+    launches = app.launchCount;
+    [app performApplySelected:nil];
+    Check(app.launchCount == launches, @"invalid target prevents selected launch");
+    app.targetField.stringValue = @"19";
+    [app performApplySelected:nil];
+    Check(app.launchCount == launches && app.targetPreviewStale && !app.dryRunDone,
+        @"pending target change invalidates selected preview before snapshot");
+    app.targetField.stringValue = @"18.5";
+    [app commitTargetInput];
+    [app handleFileDone:@{@"row": @{@"input_path": first, @"status": @"READY"}}];
+    [app handleDryRunResult];
+    [app setBusy:NO];
+
+    // Interrupted requested rows lose readiness; untouched rows can continue.
+    app.fileList[1].status = @"CAP_READY";
+    app.fileList[4].status = @"READY";
+    app.activeRequestPaths = @[first, app.fileList[1].path];
+    app.activeRequestPathSet = [NSSet setWithArray:app.activeRequestPaths];
+    app.completedRequestPaths = [NSMutableSet set];
+    app.activeTaskIsDryRun = NO;
+    [app handleFileDone:@{@"row": @{@"input_path": first, @"status": @"NORMALIZED",
+        @"output_path": [root stringByAppendingPathComponent:@"third-output.mp3"]}}];
+    [app cancelCompleted];
+    [app setBusy:NO];
+    Check(!app.fileList[1].status.length && !app.fileList[1].analyzed &&
+        [app.fileList[4].status isEqual:@"READY"] && app.applyBtn.enabled &&
+        [app.fileList[0].publishedOutputPath hasSuffix:@"third-output.mp3"],
+        @"cancellation preserves completed and untouched tracks but invalidates unfinished request");
+    Check([app.statusLabel.stringValue containsString:@"1 verified output(s) kept"],
+        @"cancellation counts only this batch's published results");
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:4] byExtendingSelection:NO];
+    [app performApplySelected:nil];
+    Check([app.capturedRequest[@"paths"] isEqual:@[app.fileList[4].path]], @"selected failure test requests only its selected input");
+    [app handleFileDone:@{@"row": @{@"input_path": app.fileList[4].path, @"status": @"FAILED"}}];
+    Check([[app completionNotificationContent:@"1 failed"].title containsString:@"errors"],
+        @"a failed Selected batch posts completed-with-errors notification");
+    [app showResult:@"1 failed"];
+    [app setBusy:NO];
+    app.fileList[4].status = @"READY"; // Render fixture only.
+    // Render mixed selections with output controls at both window sizes.
+    app.fileList[2].status = @"NORMAL";
+    app.fileList[3].status = @"FAILED";
+    app.fileList[5].status = @"CAP_NORMAL";
+    [app updateFilteredFileList];
+    [app updateStatusForCount];
+    NSMutableIndexSet *renderSelection = [NSMutableIndexSet indexSetWithIndex:3];
+    [renderSelection addIndex:4];
+    [app.tableView selectRowIndexes:renderSelection byExtendingSelection:NO];
+    app.openOutputBtn.hidden = NO;
+    for (NSNumber *dark in @[@NO, @YES]) {
+        app.window.appearance = [NSAppearance appearanceNamed:dark.boolValue ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        [app.window setFrame:[app.window frameRectForContentRect:NSMakeRect(100, 100, 580, 480)] display:YES];
+        SaveWindowImage(app, [root stringByAppendingPathComponent:dark.boolValue ? @"selected-default-dark.png" : @"selected-default.png"]);
+        // AppKit clamps windows to minimum height when the sandbox exposes no display.
+        // Full-size geometry is checked when this same test has desktop access.
+        Check(NSHeight(app.window.screen.visibleFrame) == 0 ||
+            (fabs(NSHeight(app.window.contentView.bounds) - 480) < 1 &&
+             fabs(NSWidth(app.window.contentView.bounds) - 580) < 1), @"default content size rendered with a display");
+    }
+    for (NSNumber *dark in @[@NO, @YES]) {
+        app.window.appearance = [NSAppearance appearanceNamed:dark.boolValue ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        NSSize minimum = app.window.minSize;
+        [app.window setFrame:NSMakeRect(100, 100, minimum.width, minimum.height) display:YES];
+        SaveWindowImage(app, [root stringByAppendingPathComponent:dark.boolValue ? @"selected-minimum-dark.png" : @"selected-minimum.png"]);
+        Check(NSContainsRect(app.reviewModeView.bounds, app.applySelectedBtn.frame) &&
+            NSContainsRect(app.reviewModeView.bounds, app.applyBtn.frame) &&
+            fabs(NSMidY(app.addMoreBtn.frame) - NSMidY(app.removeBtn.frame)) < 1 &&
+            fabs(NSHeight(app.addMoreBtn.frame) - NSHeight(app.removeBtn.frame)) < 1 &&
+            fabs(NSMinX(app.applySelectedBtn.frame) - NSMinX(app.applyBtn.frame)) < 1 &&
+            fabs(NSMaxX(app.applySelectedBtn.frame) - NSMaxX(app.applyBtn.frame)) < 1 &&
+            NSMaxY(app.applyBtn.frame) < NSMinY(app.applySelectedBtn.frame) &&
+            NSMinY(app.applySelectedBtn.frame) - NSMaxY(app.applyBtn.frame) <= 4 &&
+            NSMinY(app.filterControl.frame) - NSMaxY(app.removeBtn.frame) <= 6 &&
+            fabs(NSMinX(app.dryRunSelectedBtn.frame) - NSMinX(app.dryRunBtn.frame)) < 1 &&
+            fabs(NSMaxX(app.dryRunSelectedBtn.frame) - NSMaxX(app.dryRunBtn.frame)) < 1 &&
+            NSMaxY(app.dryRunBtn.frame) < NSMinY(app.dryRunSelectedBtn.frame) &&
+            NSMaxX(app.addMoreBtn.frame) < NSMinX(app.dryRunSelectedBtn.frame) &&
+            NSMaxX(app.openOutputBtn.frame) < NSMinX(app.dryRunBtn.frame) &&
+            NSMaxX(app.filterControl.frame) < NSMinX(app.selectionLabel.frame),
+            @"Selected actions retain the upper row with All directly below and no overlap");
+        Check(NSMaxX(app.openOutputBtn.frame) <= NSWidth(app.reviewModeView.bounds) - 19,
+            @"utility row fits with output button visible");
+    }
+    BOOL sawAnalyzeSelected = NO, sawSelected = NO, sawAnalyzeAll = NO, sawAllAfterSelected = NO;
+    NSView *focusView = app.addMoreBtn.nextKeyView;
+    for (NSUInteger step = 0; focusView && step < 80; step++, focusView = focusView.nextKeyView) {
+        if (focusView == app.dryRunSelectedBtn || [focusView isDescendantOf:app.dryRunSelectedBtn]) sawAnalyzeSelected = YES;
+        if (sawAnalyzeSelected && (focusView == app.applySelectedBtn || [focusView isDescendantOf:app.applySelectedBtn])) sawSelected = YES;
+        if (sawSelected && (focusView == app.dryRunBtn || [focusView isDescendantOf:app.dryRunBtn])) sawAnalyzeAll = YES;
+        if (sawAnalyzeAll && (focusView == app.applyBtn || [focusView isDescendantOf:app.applyBtn])) {
+            sawAllAfterSelected = YES;
+            break;
+        }
+    }
+    Check(sawAllAfterSelected && [app.applyBtn.keyEquivalent isEqual:@"\r"] &&
+        app.applySelectedBtn.accessibilityHelp.length > 0 &&
+        app.dryRunSelectedBtn.accessibilityHelp.length > 0 && [app.dryRunBtn.keyEquivalent isEqual:@"r"], @"keyboard order and accessibility include both actions");
+    [app setBusy:YES];
+    SaveWindowImage(app, [root stringByAppendingPathComponent:@"selected-cancel.png"]);
+    [app setBusy:NO];
+    [app.targetDefaults removePersistentDomainForName:suite];
+    [app.window close];
+    return subsetRequest;
 }
 
 int main(int argc, const char *argv[]) {
@@ -597,7 +1160,10 @@ int main(int argc, const char *argv[]) {
               @"cancelled discovery cannot launch a late worker");
         NSString *root = [NSString stringWithUTF8String:argv[1]];
         TestStreams(root);
+        TestOmittedRequests(root);
         TestTargets(root);
+        NSDictionary *analysisRequest = TestAnalysisSelected(root);
+        NSDictionary *selectedRequest = TestSelected(root);
         TestDelegate *app = [TestDelegate new];
         app.applyOutputPath = [root stringByAppendingPathComponent:@"folder\nOutput: misleading"];
         app.applyReportPath = [root stringByAppendingPathComponent:@"report\nReport: misleading.csv"];
@@ -732,7 +1298,7 @@ int main(int argc, const char *argv[]) {
             @"target_policy": @{@"default": @(LUFSpotDefaultTargetLUFS),
                 @"minimum": @(LUFSpotMinTargetLUFS), @"maximum": @(LUFSpotMaxTargetLUFS),
                 @"decimal_places": @(LUFSpotTargetDecimalPlaces)},
-            @"request": firstRequest, @"dependency_request": LUFSpotDependencyRequest(), @"large_table_seconds": @(elapsed), @"status_measurements": @5000
+            @"analysis_selected_request": analysisRequest, @"selected_request": selectedRequest, @"request": firstRequest, @"dependency_request": LUFSpotDependencyRequest(), @"large_table_seconds": @(elapsed), @"status_measurements": @5000
         } options:0 error:nil];
         fwrite(data.bytes, 1, data.length, stdout);
         fputc('\n', stdout);
