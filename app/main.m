@@ -15,13 +15,70 @@
 #import <unistd.h>
 #import <fcntl.h>
 #import <errno.h>
+#import <math.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
 #import <QuartzCore/QuartzCore.h>
 
-static const NSInteger LUFSpotWorkerProtocolVersion = 3;
+static const NSInteger LUFSpotWorkerProtocolVersion = 4;
+static const double LUFSpotDefaultTargetLUFS = -14.0;
+static const double LUFSpotMinTargetLUFS = -30.0;
+static const double LUFSpotMaxTargetLUFS = -5.0;
+static const NSInteger LUFSpotTargetDecimalPlaces = 1;
 static const NSUInteger LUFSpotMaxEventBytes = 64 * 1024 * 1024;
 static const NSUInteger LUFSpotMaxDiagnosticBytes = 64 * 1024;
+
+// Keep the sign outside editable text, inside the native field bezel and focus ring.
+@interface TargetLUFSCell : NSTextFieldCell
+@end
+
+@implementation TargetLUFSCell
+- (NSRect)magnitudeFrame:(NSRect)frame {
+    frame.origin.x += 10;
+    frame.size.width -= 10;
+    return frame;
+}
+- (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {
+    [super drawInteriorWithFrame:[self magnitudeFrame:frame] inView:view];
+}
+- (void)drawWithFrame:(NSRect)frame inView:(NSView *)view {
+    [super drawWithFrame:frame inView:view];
+    NSDictionary *attributes = @{NSFontAttributeName: self.font,
+        NSForegroundColorAttributeName: self.enabled ? self.textColor : NSColor.disabledControlTextColor};
+    NSSize size = [@"−" sizeWithAttributes:attributes];
+    [@"−" drawInRect:NSMakeRect(NSMinX(frame) + 5, NSMidY(frame) - size.height / 2,
+        size.width, size.height) withAttributes:attributes];
+}
+- (void)editWithFrame:(NSRect)frame inView:(NSView *)view editor:(NSText *)editor
+    delegate:(id)delegate event:(NSEvent *)event {
+    [super editWithFrame:[self magnitudeFrame:frame] inView:view editor:editor delegate:delegate event:event];
+}
+- (void)selectWithFrame:(NSRect)frame inView:(NSView *)view editor:(NSText *)editor
+    delegate:(id)delegate start:(NSInteger)start length:(NSInteger)length {
+    [super selectWithFrame:[self magnitudeFrame:frame] inView:view editor:editor
+        delegate:delegate start:start length:length];
+}
+@end
+
+@interface TargetLUFSField : NSTextField
+@end
+@implementation TargetLUFSField
++ (Class)cellClass { return TargetLUFSCell.class; }
+@end
+
+@interface LUFSpotWindow : NSWindow
+@property (nonatomic, weak) NSTextField *targetField;
+@end
+@implementation LUFSpotWindow
+- (void)sendEvent:(NSEvent *)event {
+    if ((event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown ||
+         event.type == NSEventTypeOtherMouseDown) && self.targetField.currentEditor) {
+        NSPoint point = [self.targetField convertPoint:event.locationInWindow fromView:nil];
+        if (!NSPointInRect(point, self.targetField.bounds)) [self makeFirstResponder:nil];
+    }
+    [super sendEvent:event];
+}
+@end
 
 static NSDictionary *LUFSpotDependencyRequest(void) {
     return @{@"protocol_version": @(LUFSpotWorkerProtocolVersion), @"operation": @"check_dependencies"};
@@ -297,6 +354,8 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 @property (nonatomic, copy) NSString *gain;
 @property (nonatomic, copy) NSString *status;
 @property (nonatomic, copy) NSString *outputPath;
+@property (nonatomic, copy) NSString *publishedOutputPath;
+@property (nonatomic, strong) NSNumber *publishedTargetLUFS;
 @property (nonatomic, copy) NSString *reason;
 @property (nonatomic, copy) NSString *warnings;
 @property (nonatomic, copy) NSString *resultingLufs;
@@ -315,6 +374,7 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     e.gain = @"";
     e.status = @"";
     e.outputPath = @"";
+    e.publishedOutputPath = @"";
     e.reason = @"";
     e.warnings = @"";
     e.resultingLufs = @"";
@@ -382,7 +442,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 }
 @end
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSMutableArray *pendingFiles;
 
@@ -401,6 +461,16 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 @property (nonatomic, strong) NSProgressIndicator *spinner;
 @property (nonatomic, strong) NSProgressIndicator *progressBar;
 @property (nonatomic, strong) NSTextField *statusLabel;
+
+// Main-window normalization target
+@property (nonatomic, strong) NSTextField *targetField;
+@property (nonatomic, strong) NSTextField *targetLabel;
+@property (nonatomic, strong) NSTextField *targetUnit;
+@property (nonatomic, strong) NSTextField *targetErrorLabel;
+@property (nonatomic, strong) NSUserDefaults *targetDefaults;
+@property (nonatomic, assign) double targetLUFS;
+@property (nonatomic, assign) BOOL targetInputValid;
+@property (nonatomic, assign) BOOL targetPreviewStale;
 
 // Data
     @property (nonatomic, strong) NSMutableArray<FileEntry *> *fileList;
@@ -450,6 +520,162 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     @end
 
 @implementation AppDelegate
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _targetLUFS = LUFSpotDefaultTargetLUFS;
+        _targetInputValid = YES;
+        _targetDefaults = [NSUserDefaults standardUserDefaults];
+    }
+    return self;
+}
+
+static BOOL LUFSpotValidTarget(double value) {
+    double scale = pow(10, LUFSpotTargetDecimalPlaces);
+    return isfinite(value) && value >= LUFSpotMinTargetLUFS && value <= LUFSpotMaxTargetLUFS &&
+        fabs(value * scale - round(value * scale)) <= 1e-9;
+}
+
+static double LUFSpotCanonicalTarget(double value) {
+    double scale = pow(10, LUFSpotTargetDecimalPlaces);
+    return round(value * scale) / scale;
+}
+
+static NSString *LUFSpotTargetRangeHelp(void) {
+    return [NSString stringWithFormat:@"Target −%g to −%g LUFS; one decimal max.",
+        -LUFSpotMinTargetLUFS, -LUFSpotMaxTargetLUFS];
+}
+
+- (void)loadTargetPreference {
+    id saved = [self.targetDefaults objectForKey:@"LUFSpotTargetLUFS"];
+    BOOL numeric = [saved isKindOfClass:[NSNumber class]] &&
+        CFGetTypeID((__bridge CFTypeRef)saved) != CFBooleanGetTypeID();
+    self.targetLUFS = numeric && LUFSpotValidTarget([saved doubleValue]) ?
+        LUFSpotCanonicalTarget([saved doubleValue]) : LUFSpotDefaultTargetLUFS;
+    self.targetInputValid = YES;
+}
+
+- (NSString *)targetMagnitudeString {
+    return [NSString stringWithFormat:@"%g", -self.targetLUFS];
+}
+
+- (NSString *)targetInputError:(double *)value {
+    if (!self.targetField) { *value = self.targetLUFS; return nil; }
+    NSString *text = [self.targetField.stringValue stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    // Accept a single pasted sign while keeping the committed field magnitude-only.
+    if ([text hasPrefix:@"-"] || [text hasPrefix:@"−"]) text = [text substringFromIndex:1];
+    if (!text.length) return @"Enter a target volume.";
+    static NSRegularExpression *pattern;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        pattern = [NSRegularExpression regularExpressionWithPattern:
+            @"^[0-9]+(?:[.,][0-9]+)?$" options:0 error:nil];
+    });
+    if ([pattern numberOfMatchesInString:text options:0 range:NSMakeRange(0, text.length)] != 1)
+        return @"Enter a valid number.";
+    double target = -[[text stringByReplacingOccurrencesOfString:@"," withString:@"."] doubleValue];
+    // Resolve range first, even when the same input also has excessive precision.
+    if (!isfinite(target) || target < LUFSpotMinTargetLUFS || target > LUFSpotMaxTargetLUFS)
+        return [NSString stringWithFormat:@"Target must be between %g and %g LUFS.",
+            LUFSpotMinTargetLUFS, LUFSpotMaxTargetLUFS];
+    NSRange separator = [text rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@".,"]];
+    if (separator.location != NSNotFound && text.length - separator.location - 1 >
+        (NSUInteger)LUFSpotTargetDecimalPlaces)
+        return @"Target can have at most one decimal place.";
+    *value = LUFSpotCanonicalTarget(target);
+    return nil;
+}
+
+- (BOOL)readTargetInput:(double *)value {
+    return [self targetInputError:value] == nil;
+}
+
+- (void)updateTargetValidation {
+    double value;
+    NSString *previousError = self.targetErrorLabel.stringValue;
+    NSString *error = [self targetInputError:&value];
+    self.targetInputValid = error == nil;
+    self.targetErrorLabel.stringValue = error ?: @"";
+    self.targetField.accessibilityHelp = error ?: [LUFSpotTargetRangeHelp()
+        stringByAppendingString:@" Enter the magnitude or paste a signed target."];
+    if (error && ![previousError isEqualToString:error] && self.targetField.window.isVisible) {
+        NSAccessibilityPostNotificationWithUserInfo(self.targetField,
+            NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey: error,
+              NSAccessibilityPriorityKey: @(NSAccessibilityPriorityHigh)});
+    }
+    self.dryRunBtn.enabled = !self.operationInProgress && self.targetInputValid && self.fileList.count > 0;
+    self.applyBtn.enabled = !self.operationInProgress && self.targetInputValid &&
+        self.dryRunDone && !self.targetPreviewStale;
+}
+
+- (BOOL)commitTargetInput {
+    if (self.operationInProgress) return NO;
+    [self updateTargetValidation];
+    if (!self.targetInputValid) return NO;
+    double value;
+    if (![self readTargetInput:&value]) return NO;
+    if (value != LUFSpotCanonicalTarget(self.targetLUFS)) {
+        self.targetLUFS = value;
+        [self.targetDefaults setDouble:value forKey:@"LUFSpotTargetLUFS"];
+        self.targetPreviewStale = self.fileList.count > 0;
+        self.dryRunDone = NO;
+        self.applyDone = NO;
+        self.lastApplySummary = nil;
+        for (FileEntry *entry in self.fileList) {
+            NSDictionary *analysis = self.analysisCache[@"entries"][entry.path][@"analysis"];
+            NSNumber *lufs = analysis[@"integrated_lufs"], *peak = analysis[@"true_peak_dbtp"];
+            entry.lufs = lufs ? [NSString stringWithFormat:@"%.2f", lufs.doubleValue] : @"";
+            entry.truePeak = peak ? [NSString stringWithFormat:@"%.2f", peak.doubleValue] : @"";
+            entry.gain = @"";
+            entry.status = @"";
+            entry.reason = @"";
+            entry.warnings = @"";
+            entry.outputPath = @"";
+            entry.resultingLufs = @"";
+            entry.resultingTruePeak = @"";
+            entry.analyzed = NO;
+        }
+        [self updateFilteredFileList];
+        [self updateStatusForCount];
+    }
+    self.targetField.stringValue = [self targetMagnitudeString];
+    [self updateTargetValidation];
+    return YES;
+}
+
+- (void)targetEdited:(id)sender {
+    (void)sender;
+    [self commitTargetInput];
+}
+
+- (void)controlTextDidChange:(NSNotification *)notification {
+    if (notification.object == self.targetField) [self updateTargetValidation];
+}
+
+- (void)controlTextDidEndEditing:(NSNotification *)notification {
+    if (notification.object == self.targetField) [self commitTargetInput];
+}
+
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView
+    doCommandBySelector:(SEL)command {
+    (void)textView;
+    if (control != self.targetField) return NO;
+    if (command == @selector(cancelOperation:)) {
+        self.targetField.stringValue = [self targetMagnitudeString];
+        [self updateTargetValidation];
+        [self.window makeFirstResponder:self.tableView];
+        return YES;
+    }
+    if (command == @selector(insertNewline:)) {
+        if ([self commitTargetInput]) [self.window makeFirstResponder:self.tableView];
+        return YES;
+    }
+    return NO;
+}
 
 // ---------------------------------------------------------------------------
 #pragma mark - Tooling helpers
@@ -544,6 +770,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     self.askBeforeApply = [[NSUserDefaults standardUserDefaults] boolForKey:@"LUFSpotAskBeforeApply"];
     self.showNotifications = [[NSUserDefaults standardUserDefaults] boolForKey:@"LUFSpotShowNotifications"];
     
+    [self loadTargetPreference];
     if (self.showNotifications) [self setupNotifications];
     [self buildMenu];
     [self buildWindow];
@@ -626,6 +853,22 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                          action:@selector(performClose:)
                   keyEquivalent:@"w"];
 
+    // Standard first-responder text editing for the target field and Settings.
+    NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:editMenuItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    editMenuItem.submenu = editMenu;
+    NSMenuItem *undo = [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    undo.target = self;
+    NSMenuItem *redo = [editMenu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    redo.target = self;
+    redo.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+
     // --- Window menu ---
     NSMenuItem *windowMenuItem = [[NSMenuItem alloc] init];
     [mainMenu addItem:windowMenuItem];
@@ -700,7 +943,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     NSRect r = NSMakeRect(0, 0, 580, 440);
     NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                      | NSWindowStyleMaskResizable;
-    self.window = [[NSWindow alloc] initWithContentRect:r
+    self.window = [[LUFSpotWindow alloc] initWithContentRect:r
                                               styleMask:style
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
@@ -720,6 +963,35 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     // --- Review mode view (always visible; drop overlay doubles as empty state) ---
     self.reviewModeView = [[ReviewModeView alloc] initWithFrame:NSMakeRect(0, 0, 580, 440)];
     self.reviewModeView.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField *targetLabel = [NSTextField labelWithString:@"Target Volume:"];
+    self.targetLabel = targetLabel;
+    targetLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.reviewModeView addSubview:targetLabel];
+    self.targetField = [[TargetLUFSField alloc] initWithFrame:NSZeroRect];
+    ((LUFSpotWindow *)self.window).targetField = self.targetField;
+    self.targetField.translatesAutoresizingMaskIntoConstraints = NO;
+    self.targetField.stringValue = [self targetMagnitudeString];
+    self.targetField.alignment = NSTextAlignmentLeft;
+    self.targetField.delegate = self;
+    self.targetField.target = self;
+    self.targetField.action = @selector(targetEdited:);
+    self.targetField.accessibilityLabel = @"Target Volume in LUFS";
+    self.targetField.accessibilityHelp = [LUFSpotTargetRangeHelp()
+        stringByAppendingString:@" Enter the magnitude or paste a signed target."];
+    self.targetField.toolTip = [LUFSpotTargetRangeHelp()
+        stringByAppendingString:@" Lossless gain steps and peak safety may prevent an exact match."];
+    [self.reviewModeView addSubview:self.targetField];
+    NSTextField *targetUnit = [NSTextField labelWithString:@"LUFS"];
+    self.targetUnit = targetUnit;
+    targetUnit.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.reviewModeView addSubview:targetUnit];
+    self.targetErrorLabel = [NSTextField labelWithString:@""];
+    self.targetErrorLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.targetErrorLabel.font = [NSFont systemFontOfSize:11];
+    self.targetErrorLabel.textColor = NSColor.systemRedColor;
+    self.targetErrorLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.reviewModeView addSubview:self.targetErrorLabel];
 
     // Table with scroll
     self.scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 74, 540, 340)];
@@ -942,6 +1214,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
     [self updateOverlayVisibility];
 
+    [self updateTargetValidation];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     if (@available(macOS 14.0, *)) {
@@ -965,6 +1238,8 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
                                                   views:@{@"v": self.reviewModeView}]];
 
     NSDictionary *rv = @{
+        @"targetLabel": self.targetLabel, @"target": self.targetField,
+        @"targetUnit": self.targetUnit, @"targetError": self.targetErrorLabel,
         @"scroll": self.scrollView,
         @"overlay": self.reviewModeView.dropOverlay,
         @"filter": self.filterControl,
@@ -980,10 +1255,15 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     };
 
     [self.reviewModeView addConstraints:
+        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[targetLabel]-6-[target(64)]-6-[targetUnit]-12-[targetError]->=20-|"
+                                                options:NSLayoutFormatAlignAllCenterY metrics:nil views:rv]];
+    [self.targetErrorLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+        forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.reviewModeView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[scroll]-20-|"
                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[scroll]-8-[filter(28)]-12-[remove(28)]-8-[status]-4-[progress(==spin)]-6-|"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-16-[target(24)]-12-[scroll]-8-[filter(28)]-12-[remove(28)]-8-[status]-4-[progress(==spin)]-6-|"
                                                  options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[filter]-20-|"
@@ -996,7 +1276,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[overlay]-20-|"
                                                 options:0 metrics:nil views:rv]];
     [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-20-[overlay]-8-[filter(28)]"
+        [NSLayoutConstraint constraintsWithVisualFormat:@"V:[target]-12-[overlay]-8-[filter(28)]"
                                                 options:0 metrics:nil views:rv]];
 
     [self.reviewModeView addConstraints:
@@ -1082,7 +1362,8 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     self.openOutputBtn.nextKeyView = self.applyBtn;
     self.applyBtn.nextKeyView = self.settingsBtn;
     self.settingsBtn.nextKeyView = self.filterControl;
-    self.filterControl.nextKeyView = self.tableView;
+    self.filterControl.nextKeyView = self.targetField;
+    self.targetField.nextKeyView = self.tableView;
 }
 
 
@@ -1286,6 +1567,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     self.lastApplySummary = nil;
     self.applyBtn.enabled = NO;
     self.removeBtn.enabled = self.fileList.count > 0;
+    [self updateTargetValidation];
     [self updateStatusForCount];
     [self switchToReviewMode];
 }
@@ -1299,8 +1581,27 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(undo:)) return [self textEditingUndoManager].canUndo;
+    if (item.action == @selector(redo:)) return [self textEditingUndoManager].canRedo;
     if (item.action == @selector(addMoreFiles:)) return self.activeTask == nil && !self.operationInProgress;
     return YES;
+}
+
+- (NSUndoManager *)textEditingUndoManager {
+    NSResponder *responder = (NSApp.keyWindow ?: self.window).firstResponder;
+    return [responder isKindOfClass:NSTextView.class] ? responder.undoManager : nil;
+}
+
+- (void)undo:(id)sender {
+    (void)sender;
+    NSUndoManager *manager = [self textEditingUndoManager];
+    if (manager.canUndo) [manager undo];
+}
+
+- (void)redo:(id)sender {
+    (void)sender;
+    NSUndoManager *manager = [self textEditingUndoManager];
+    if (manager.canRedo) [manager redo];
 }
 
 - (void)removeSelected:(id)sender {
@@ -1329,6 +1630,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     }];
     [self.fileList removeObjectsAtIndexes:fileListIndices];
     [self rebuildPathIndex];
+    self.removeBtn.enabled = self.fileList.count > 0;
 
     self.dryRunDone = NO;
     self.applyDone = NO;
@@ -1339,6 +1641,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     [self updateFilteredFileList];
 
     if (self.fileList.count == 0) {
+        self.targetPreviewStale = NO;
         [self.window setTitle:@"LUFSpot"];
         [self updateOverlayVisibility];
         [self updateStatusForCount];
@@ -1347,11 +1650,14 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         [self.window setTitle:[NSString stringWithFormat:@"LUFSpot \u2014 %lu file(s)",
                                (unsigned long)self.fileList.count]];
     }
+    [self updateTargetValidation];
 }
 
 - (void)updateStatusForCount {
     NSUInteger total = self.fileList.count;
-    if (self.applyDone) {
+    if (self.targetPreviewStale && total > 0) {
+        self.statusLabel.stringValue = @"Target changed — click Analyze to refresh.";
+    } else if (self.applyDone) {
         self.statusLabel.stringValue = [NSString stringWithFormat:
             @"Normalize complete \u2014 %@", self.lastApplySummary ?: @"done"];
     } else if (self.dryRunDone) {
@@ -1378,6 +1684,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 
 - (void)setBusy:(BOOL)busy {
     self.operationInProgress = busy;
+    self.targetField.enabled = !busy;
     self.reviewModeView.acceptsImports = !busy;
     if (busy) {
         [self.spinner startAnimation:nil];
@@ -1395,8 +1702,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         [self.applyBtn setHidden:NO];
         [self.removeBtn setEnabled:YES];
         [self.addMoreBtn setEnabled:YES];
-        [self.dryRunBtn setEnabled:YES];
-        [self.applyBtn setEnabled:self.dryRunDone];
+        [self updateTargetValidation];
     }
 }
 
@@ -1741,6 +2047,10 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         NSString *st = row[@"status"] ?: @"";
         if (st.length) e.status = st;
         e.outputPath = row[@"output_path"] ?: @"";
+        if ([st isEqualToString:@"NORMALIZED"] || [st isEqualToString:@"CAP_NORMALIZED"]) {
+            e.publishedOutputPath = e.outputPath;
+            e.publishedTargetLUFS = @(self.targetLUFS);
+        }
         e.reason = row[@"reason"] ?: @"";
         e.warnings = row[@"warnings"] ?: @"";
         e.resultingLufs = row[@"resulting_lufs"] ?: @"";
@@ -1866,12 +2176,9 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 }
 
 - (void)restorePublishedOutputAccess {
-    if (self.activeTaskIsDryRun) return;
     BOOL hasPublishedOutput = NO;
     for (FileEntry *entry in self.fileList) {
-        if (([entry.status isEqualToString:@"NORMALIZED"] ||
-             [entry.status isEqualToString:@"CAP_NORMALIZED"]) &&
-            [entry.outputPath isAbsolutePath]) {
+        if ([entry.publishedOutputPath isAbsolutePath]) {
             hasPublishedOutput = YES;
             break;
         }
@@ -1881,10 +2188,8 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     if (!self.activeTaskIsDryRun && !self.outputRoot.length) {
         NSString *commonDirectory = nil;
         for (FileEntry *entry in self.fileList) {
-            if (!([entry.status isEqualToString:@"NORMALIZED"] ||
-                  [entry.status isEqualToString:@"CAP_NORMALIZED"]) ||
-                ![entry.outputPath isAbsolutePath]) continue;
-            NSString *directory = entry.outputPath.stringByDeletingLastPathComponent;
+            if (![entry.publishedOutputPath isAbsolutePath]) continue;
+            NSString *directory = entry.publishedOutputPath.stringByDeletingLastPathComponent;
             if (!commonDirectory) commonDirectory = directory;
             while (![directory isEqualToString:commonDirectory] &&
                    ![directory hasPrefix:[commonDirectory stringByAppendingString:@"/"]] &&
@@ -1922,7 +2227,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
         if (!e.analyzed) allAnalyzed = NO;
     }
     [self updateFilteredFileList];
-    if (allAnalyzed && self.fileList.count) {
+    if (allAnalyzed && self.fileList.count && !self.targetPreviewStale && self.targetInputValid) {
         self.applyDone = NO;
         self.lastApplySummary = nil;
         self.dryRunDone = YES;
@@ -2093,9 +2398,12 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     revealInputItem.representedObject = entry;
     [menu addItem:revealInputItem];
     
-    if (([entry.status isEqualToString:@"NORMALIZED"] || [entry.status isEqualToString:@"CAP_NORMALIZED"]) &&
-        entry.outputPath.length && [[NSFileManager defaultManager] fileExistsAtPath:entry.outputPath]) {
-        NSMenuItem *revealOutputItem = [[NSMenuItem alloc] initWithTitle:@"Reveal Output in Finder"
+    if (entry.publishedOutputPath.length &&
+        [[NSFileManager defaultManager] fileExistsAtPath:entry.publishedOutputPath]) {
+        NSString *title = entry.publishedTargetLUFS ? [NSString stringWithFormat:
+            @"Reveal Last Output (%g LUFS) in Finder", entry.publishedTargetLUFS.doubleValue] :
+            @"Reveal Last Output in Finder";
+        NSMenuItem *revealOutputItem = [[NSMenuItem alloc] initWithTitle:title
                                                                    action:@selector(revealOutputInFinder:)
                                                             keyEquivalent:@""];
         revealOutputItem.target = self;
@@ -2118,8 +2426,8 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     NSMenuItem *item = (NSMenuItem *)sender;
     FileEntry *entry = item.representedObject;
     if (entry) {
-        if (entry.outputPath.length && [[NSFileManager defaultManager] fileExistsAtPath:entry.outputPath]) {
-            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:entry.outputPath]]];
+        if (entry.publishedOutputPath.length && [[NSFileManager defaultManager] fileExistsAtPath:entry.publishedOutputPath]) {
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:entry.publishedOutputPath]]];
         } else if (self.outputRoot.length) {
             [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.outputRoot]];
         }
@@ -2346,7 +2654,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     }
     NSMutableDictionary *request = [@{
         @"protocol_version": @(LUFSpotWorkerProtocolVersion), @"operation": operation,
-        @"paths": paths, @"content_roots": roots,
+        @"paths": paths, @"content_roots": roots, @"target_lufs": @(self.targetLUFS),
         @"output_dir": directory.length ? directory : [NSNull null]
     } mutableCopy];
     if (entries.count) request[@"analysis_cache"] = @{@"version": @1, @"entries": entries};
@@ -2356,6 +2664,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
 - (void)performDryRun:(id)sender {
     if (self.operationInProgress) return;
     if (self.activeTask != nil || !self.fileList.count) return;
+    if (![self commitTargetInput]) return;
     // Every Analyze revalidates fingerprints in the worker; unchanged files use cache.
     NSArray *paths = [self.fileList valueForKey:@"path"];
     self.dryRunDone = NO;
@@ -2371,6 +2680,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     self.applyDone = NO;
     self.lastApplySummary = nil;
     self.dryRunDone = YES;
+    self.targetPreviewStale = NO;
     [self updateFilteredFileList];
     [self updateStatusForCount];
 
@@ -2406,6 +2716,7 @@ static NSDictionary<NSString *, NSNumber *> *LUFSpotStatusCounts(NSArray<FileEnt
     if (self.operationInProgress) return;
     if (self.activeTask != nil) return;
     if (!self.fileList.count) return;
+    if (![self commitTargetInput] || !self.dryRunDone || self.targetPreviewStale) return;
 
     [self setBusy:YES];
 

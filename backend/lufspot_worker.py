@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lufspot_core as C  # noqa: E402
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 OPERATIONS = {"check_dependencies", "analyze", "normalize"}
 
 
@@ -43,7 +43,7 @@ def _read_request(stream: TextIO) -> dict[str, Any]:
 
 
 def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"protocol_version", "operation", "paths", "output_dir", "analysis_cache", "content_roots"}
+    allowed = {"protocol_version", "operation", "paths", "output_dir", "analysis_cache", "content_roots", "target_lufs"}
     unknown = set(request) - allowed
     if unknown:
         raise RequestError(f"unknown request field: {sorted(unknown)[0]}")
@@ -52,6 +52,14 @@ def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
     operation = request.get("operation")
     if operation not in OPERATIONS:
         raise RequestError("unknown operation")
+
+    if "target_lufs" in request and operation == "check_dependencies":
+        raise RequestError("target_lufs is accepted only for audio operations")
+    if operation in {"analyze", "normalize"}:
+        try:
+            C.validate_target_lufs(request.get("target_lufs", C.TARGET_LUFS))
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
 
     paths = request.get("paths", [])
     if operation == "check_dependencies":
@@ -130,6 +138,7 @@ def run(request: dict[str, Any]) -> int:
             output_root=output_dir,
             analysis_cache=analysis_cache,
             content_roots=request.get("content_roots"),
+            target_lufs=request.get("target_lufs", C.TARGET_LUFS),
         )
         C._check_cancelled()
         counts: dict[str, int] = {}
@@ -151,6 +160,7 @@ def run(request: dict[str, Any]) -> int:
         on_result=emit_file_done,
         output_root=output_dir,
         content_roots=request.get("content_roots"),
+        target_lufs=request.get("target_lufs", C.TARGET_LUFS),
     )
     C._check_cancelled()
     try:

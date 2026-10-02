@@ -6,8 +6,9 @@
 - Never transcode. Only `mp3rgain` may change MP3 frame/global-gain data.
 - Publish changed output only after every verification check passes.
 - Treat missing/inconclusive verification as failure and remove the candidate.
-- Keep the v1 target fixed at approximately -14 LUFS with a -1 dBTP boost peak
-  ceiling. Do not add limiting, compression, or formats incidentally.
+- Default to approximately -14 LUFS; custom targets range from -30 to -5 LUFS
+  with up to one decimal place. Preserve the -1 dBTP boost peak ceiling.
+  Do not add limiting, compression, or formats incidentally.
 - Already-normal or immutably peak-capped tracks produce no duplicate copy.
 
 ## Contracts
@@ -15,6 +16,8 @@
 - `backend/lufspot_core.py` owns collection, analysis, gain selection,
   verification, transactional publication, reporting, and the analysis-cache
   schema.
+- Pass the validated target explicitly per operation; never mutate a global
+  target. Preview/report rows and CSV reports include `target_lufs`.
 - Cache documents are `{version: 1, entries: {...}}`. Each entry contains the
   canonical path, size, nanosecond mtime, SHA-256, complete analysis, and probe
   data. Never reuse it without revalidating the fingerprint.
@@ -22,7 +25,8 @@
   request on stdin and emits versioned JSON Lines on stdout, ending with exactly
   one `result` or `fatal_error`. Stderr is diagnostic-only. AppKit must use
   returned `input_path`/`output_path` mappings rather than reconstructing
-  destinations.
+  destinations. Protocol version 4 audio requests accept `target_lufs`, defaulting
+  to -14 when omitted. Measurements in the version 1 cache remain target-independent.
 - Internal CSV/JSON status codes are stable. Translate them only at the UI edge.
 
 ## Commands

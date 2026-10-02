@@ -103,7 +103,7 @@ static void Check(BOOL condition, NSString *message) {
 @end
 
 static NSData *EventData(NSDictionary *fields) {
-    NSMutableDictionary *event = [@{@"protocol_version": @3, @"operation": @"normalize"} mutableCopy];
+    NSMutableDictionary *event = [@{@"protocol_version": @4, @"operation": @"normalize"} mutableCopy];
     [event addEntriesFromDictionary:fields];
     NSMutableData *data = [[NSJSONSerialization dataWithJSONObject:event options:0 error:nil] mutableCopy];
     [data appendData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
@@ -262,6 +262,7 @@ static void TestStreams(NSString *root) {
     apply.script = script;
     apply.defaultOutputDirectory = root;
     [apply.fileList addObject:[FileEntry withPath:[root stringByAppendingPathComponent:@"source.mp3"]]];
+    apply.dryRunDone = YES;
     [apply performApply:nil];
     Check(apply.outputRoot == nil, @"Normalize does not guess the output root");
     WaitForWorker(apply);
@@ -277,6 +278,239 @@ static void TestStreams(NSString *root) {
     WaitForWorker(cancel);
     Check(cancel.didCancel && !cancel.presentedResult && !cancel.presentedError && !task.running,
         @"running worker cancellation is finalized without success or error");
+}
+
+static void SaveWindowImage(TestDelegate *app, NSString *path) {
+    // PNGs are manual-review artifacts. Automated checks below assert geometry
+    // and control behavior; successful image encoding is not a visual assertion.
+    // Let AppKit finish a pending resize before reading the content bounds.
+    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+        beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    [app.window.contentView layoutSubtreeIfNeeded];
+    NSView *view = app.window.contentView;
+    // The window normally supplies this background, outside cacheDisplay's view
+    // snapshot. Include it so text and buttons are visible in the saved PNG.
+    view.wantsLayer = YES;
+    [view.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        view.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+    }];
+    NSBitmapImageRep *image = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];
+    Check([[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+        writeToFile:path atomically:YES], @"save rendered target layout");
+}
+
+static void ClickWindow(NSWindow *window, NSPoint point) {
+    // Supply a complete click so native controls can finish their mouse tracking.
+    NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:point
+        modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil
+        eventNumber:1 clickCount:1 pressure:0];
+    [NSApp postEvent:up atStart:YES];
+    NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:point
+        modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil
+        eventNumber:0 clickCount:1 pressure:1];
+    [window sendEvent:down];
+}
+
+static void TestTargets(NSString *root) {
+    NSString *suite = [@"LUFSpotTargetTests." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+    TestDelegate *app = [TestDelegate new];
+    app.targetDefaults = defaults;
+    [app loadTargetPreference];
+    Check(app.targetLUFS == -14, @"missing preference uses default");
+    for (id bad in @[@YES, @"-16", @(-31), @(-4), @(-14.25), @(NAN)]) {
+        [defaults setObject:bad forKey:@"LUFSpotTargetLUFS"];
+        [app loadTargetPreference];
+        Check(app.targetLUFS == -14, @"invalid persisted value uses default");
+    }
+    [defaults setDouble:nextafter(-16.5, -INFINITY) forKey:@"LUFSpotTargetLUFS"];
+    [app loadTargetPreference];
+    Check(app.targetLUFS == -16.5, @"persisted decimal canonicalized despite binary representation noise");
+    [app buildMenu];
+    [app buildWindow];
+    Check([app.targetField.stringValue isEqual:@"16.5"], @"saved magnitude loaded into field");
+    [app.window makeFirstResponder:app.targetField];
+    NSEvent *selectAll = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:app.window.windowNumber
+        context:nil characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0];
+    Check([NSApp.mainMenu performKeyEquivalent:selectAll], @"Cmd+A has a standard Edit action");
+    Check(((NSTextView *)app.targetField.currentEditor).selectedRange.length == 4,
+        @"Cmd+A selects target text");
+    NSTextView *editor = (NSTextView *)app.targetField.currentEditor;
+    [editor insertText:@"18.5" replacementRange:editor.selectedRange];
+    NSEvent *undo = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:app.window.windowNumber
+        context:nil characters:@"z" charactersIgnoringModifiers:@"z" isARepeat:NO keyCode:6];
+    Check([NSApp.mainMenu performKeyEquivalent:undo], @"Cmd+Z has a standard Undo action");
+    Check([app.targetField.stringValue isEqual:@"16.5"], @"Undo restores target editing text");
+    Check(editor.undoManager.canRedo, @"target text edit has a redo operation");
+    [NSApp.mainMenu.itemArray[2].submenu update];
+    NSEvent *redo = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagShift timestamp:0
+        windowNumber:app.window.windowNumber context:nil characters:@"Z"
+        charactersIgnoringModifiers:@"Z" isARepeat:NO keyCode:6];
+    Check([NSApp.mainMenu performKeyEquivalent:redo], @"Cmd+Shift+Z has a standard Redo action");
+    Check([app.targetField.stringValue isEqual:@"18.5"], @"Redo reapplies target editing text");
+    [NSApp.mainMenu.itemArray[2].submenu update];
+    [NSApp.mainMenu performKeyEquivalent:undo];
+    Check([app.targetField.cell isKindOfClass:TargetLUFSCell.class] &&
+        [app.targetLabel.stringValue isEqual:@"Target Volume:"] && app.targetField.frame.size.width == 64,
+        @"compact native field owns the fixed minus sign");
+    NSPoint prefixPoint = [app.targetField convertPoint:NSMakePoint(6, 12) toView:nil];
+    ClickWindow(app.window, prefixPoint);
+    Check(app.targetField.currentEditor != nil && app.targetLUFS == -16.5,
+        @"clicking the fixed sign stays inside the editor without committing");
+    [app.targetField selectText:nil];
+    editor = (NSTextView *)app.targetField.currentEditor;
+    [editor insertText:@"30.0" replacementRange:editor.selectedRange];
+    NSRect editorBounds = [app.targetField convertRect:editor.bounds fromView:editor];
+    Check(NSMinX(editorBounds) >= 10 && NSMaxX(editorBounds) <= NSWidth(app.targetField.bounds),
+        @"editable text cannot overlap the fixed sign or exceed the field");
+    NSSize widest = [@"14.33" sizeWithAttributes:@{NSFontAttributeName: editor.font}];
+    Check(widest.width <= NSWidth(editor.bounds), @"excessive-precision magnitude fits for correction");
+    SaveWindowImage(app, [root stringByAppendingPathComponent:@"target-focused.png"]);
+    app.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    SaveWindowImage(app, [root stringByAppendingPathComponent:@"target-focused-dark.png"]);
+    app.window.appearance = nil;
+    NSPoint labelPoint = [app.targetLabel convertPoint:NSMakePoint(5, 5) toView:nil];
+    ClickWindow(app.window, labelPoint);
+    Check(!app.targetField.currentEditor && app.targetLUFS == -30 &&
+        [app.targetField.stringValue isEqual:@"30"], @"clicking the label commits and dismisses focus");
+    [app.targetField selectText:nil];
+    editor = (NSTextView *)app.targetField.currentEditor;
+    [editor insertText:@"invalid" replacementRange:editor.selectedRange];
+    ClickWindow(app.window, [app.reviewModeView convertPoint:NSMakePoint(5, 5) toView:nil]);
+    Check(!app.targetField.currentEditor && !app.targetInputValid && app.targetLUFS == -30 &&
+        [defaults doubleForKey:@"LUFSpotTargetLUFS"] == -30,
+        @"blank-area click dismisses invalid editing without saving it");
+    app.targetField.stringValue = @"16.5";
+    [app commitTargetInput];
+    SaveWindowImage(app, [root stringByAppendingPathComponent:@"target-empty.png"]);
+    NSSize minimum = app.window.minSize;
+    [app.window setFrame:NSMakeRect(100, 100, minimum.width, minimum.height) display:YES];
+    SaveWindowImage(app, [root stringByAppendingPathComponent:@"target-minimum.png"]);
+    Check(fabs(app.window.frame.size.height - minimum.height) < 1,
+        @"window actually resized to its minimum height");
+    Check(!app.targetField.hidden && NSContainsRect(app.reviewModeView.bounds, app.targetField.frame),
+        @"target visible at minimum size");
+    Check(NSMaxY(app.scrollView.frame) < NSMinY(app.targetField.frame), @"target above list");
+    Check(NSMaxY(app.reviewModeView.dropOverlay.frame) < NSMinY(app.targetField.frame),
+        @"empty-state overlay does not cover target");
+    FileEntry *entry = [FileEntry withPath:[root stringByAppendingPathComponent:@"Library/Artist/Album/track.mp3"]];
+    entry.status = @"NORMALIZED";
+    entry.gain = @"-3.00";
+    entry.lufs = @"-16.50";
+    entry.outputPath = [root stringByAppendingPathComponent:@"published.mp3"];
+    entry.publishedOutputPath = entry.outputPath;
+    entry.publishedTargetLUFS = @(-16.5);
+    entry.resultingLufs = @"-16.50";
+    entry.resultingTruePeak = @"-4.00";
+    app.outputRoot = root;
+    app.openOutputBtn.hidden = NO;
+    app.analysisCache = [@{@"version": @1, @"entries": [@{
+        entry.path: @{@"analysis": @{@"integrated_lufs": @(-13.5), @"true_peak_dbtp": @(-1)}}}
+        mutableCopy]} mutableCopy];
+    [app.fileList addObject:entry];
+    [app rebuildPathIndex];
+    [app switchToReviewMode];
+    app.dryRunDone = YES;
+    app.targetLUFS = nextafter(-16.5, -INFINITY);
+    for (NSString *equivalent in @[@"16.5", @"-16.5", @"−16,5", @"  −16.5  "]) {
+        app.targetField.stringValue = equivalent;
+        Check([app commitTargetInput] && app.dryRunDone && !app.targetPreviewStale,
+            @"equivalent signed decimal does not invalidate the preview");
+        Check([app.targetField.stringValue isEqual:@"16.5"], @"signed input committed as a magnitude");
+    }
+    double savedBeforeInvalid = [defaults doubleForKey:@"LUFSpotTargetLUFS"];
+    NSString *rangeError = @"Target must be between -30 and -5 LUFS.";
+    NSString *precisionError = @"Target can have at most one decimal place.";
+    NSArray<NSArray<NSString *> *> *invalidCases = @[
+        @[@"", @"Enter a target volume."], @[@"  −  ", @"Enter a target volume."],
+        @[@"abc", @"Enter a valid number."], @[@"4.9", rangeError], @[@"30.1", rangeError],
+        @[@"14.25", precisionError], @[@"--14", @"Enter a valid number."],
+        @[@"−-14", @"Enter a valid number."], @[@"14x", @"Enter a valid number."],
+        // Both errors: range wins, then precision surfaces after range correction.
+        @[@"30.25", rangeError], @[@"29.25", precisionError], @[@"-4.999", rangeError],
+        @[@"−5,999", precisionError], @[@"30.00", precisionError], @[@"5.00", precisionError],
+        @[@"14.000000000000000000000001", precisionError], @[@"30.00001", rangeError],
+    ];
+    for (NSArray<NSString *> *invalidCase in invalidCases) {
+        NSString *bad = invalidCase[0];
+        app.targetField.stringValue = bad;
+        [app controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification
+            object:app.targetField]];
+        Check(!app.targetInputValid && !app.dryRunBtn.enabled && !app.applyBtn.enabled,
+            @"invalid edit disables actions immediately");
+        Check([app.targetErrorLabel.stringValue isEqual:invalidCase[1]],
+            [NSString stringWithFormat:@"specific target error for %@: %@", bad, app.targetErrorLabel.stringValue]);
+        Check([app.targetField.accessibilityHelp hasPrefix:app.targetErrorLabel.stringValue],
+            @"visible validation and accessibility use the same specific error");
+        NSUInteger launches = app.launchCount;
+        [app performDryRun:nil];
+        [app performApply:nil];
+        Check(app.launchCount == launches && !app.operationInProgress, @"invalid actions cannot launch worker");
+        Check([defaults doubleForKey:@"LUFSpotTargetLUFS"] == savedBeforeInvalid, @"invalid edit not persisted");
+    }
+    SaveWindowImage(app, [root stringByAppendingPathComponent:@"target-invalid.png"]);
+    Check([app control:app.targetField textView:[NSTextView new] doCommandBySelector:@selector(cancelOperation:)],
+        @"Escape handled");
+    Check([app.targetField.stringValue isEqual:@"16.5"] && app.targetInputValid && app.dryRunDone,
+        @"Escape restores valid target and existing preview");
+    app.targetField.stringValue = @"18.5";
+    NSUInteger launches = app.launchCount;
+    [app performApply:nil];
+    Check(app.launchCount == launches && !app.dryRunDone && app.targetPreviewStale,
+        @"Normalize commits pending target but refuses stale preview");
+    Check([defaults doubleForKey:@"LUFSpotTargetLUFS"] == -18.5, @"valid target persisted");
+    Check(!entry.gain.length && !entry.status.length && !entry.analyzed, @"obsolete plan cleared");
+    Check([entry.lufs isEqual:@"-13.50"], @"source measurement restored instead of prior output loudness");
+    Check(!entry.outputPath.length && !entry.resultingLufs.length && !entry.resultingTruePeak.length,
+        @"obsolete result fields cleared");
+    Check([entry.publishedOutputPath isEqual:[root stringByAppendingPathComponent:@"published.mp3"]] &&
+        !app.openOutputBtn.hidden,
+        @"published mapping and output access retained");
+    Check([app.statusLabel.stringValue containsString:@"Target changed"], @"stale preview explained");
+    NSPoint rowPoint = [app.tableView convertPoint:NSMakePoint(5, 10) toView:nil];
+    NSEvent *rowEvent = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:rowPoint
+        modifierFlags:0 timestamp:0 windowNumber:app.window.windowNumber context:nil
+        eventNumber:0 clickCount:1 pressure:1];
+    NSMenu *previousOutput = [app tableView:app.tableView menuForEvent:rowEvent];
+    Check(previousOutput.numberOfItems == 2 &&
+        [previousOutput.itemArray[1].title containsString:@"Last Output (-16.5 LUFS)"],
+        @"retargeted row identifies the older output target");
+    SaveWindowImage(app, [root stringByAppendingPathComponent:@"target-populated.png"]);
+    [app performDryRun:nil];
+    Check([app.capturedRequest[@"target_lufs"] isEqual:@(-18.5)] && app.launchCount == launches + 1,
+        @"Analyze carries new target");
+    Check(!app.targetField.enabled && ![app commitTargetInput], @"busy operation freezes target");
+    [app handleDryRunResultFromDict:@{@"output_path": root}];
+    [app setBusy:NO];
+    Check(app.targetField.enabled && app.applyBtn.enabled && !app.targetPreviewStale,
+        @"completed preview permits normalization");
+    [app performApply:nil];
+    Check([app.capturedRequest[@"target_lufs"] isEqual:@(-18.5)] && app.launchCount == launches + 2,
+        @"Normalize uses same target as preview");
+    [app setBusy:NO];
+    TestDelegate *reopened = [TestDelegate new];
+    reopened.targetDefaults = defaults;
+    [reopened loadTargetPreference];
+    Check(reopened.targetLUFS == -18.5, @"target persists across delegates");
+    for (NSString *valid in @[@"30", @"5", @"16,5", @"-16.5", @"−16.5"]) {
+        app.targetField.stringValue = valid;
+        Check([app commitTargetInput], @"endpoints and decimal comma accepted");
+    }
+    Check(app.targetPreviewStale, @"target change has a stale preview before removal");
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    [app removeSelected:nil];
+    Check(!app.fileList.count && !app.targetPreviewStale && !app.dryRunBtn.enabled && !app.removeBtn.enabled,
+        @"empty list clears stale target state and disables Analyze");
+    [app commitImportedPaths:@[entry.path] contentRoots:@{}];
+    Check(app.dryRunBtn.enabled && !app.targetPreviewStale &&
+        ![app.statusLabel.stringValue containsString:@"Target changed"],
+        @"reimport after empty list shows the normal ready state");
+    [app.window close];
+    [defaults removePersistentDomainForName:suite];
 }
 
 int main(int argc, const char *argv[]) {
@@ -363,6 +597,7 @@ int main(int argc, const char *argv[]) {
               @"cancelled discovery cannot launch a late worker");
         NSString *root = [NSString stringWithUTF8String:argv[1]];
         TestStreams(root);
+        TestTargets(root);
         TestDelegate *app = [TestDelegate new];
         app.applyOutputPath = [root stringByAppendingPathComponent:@"folder\nOutput: misleading"];
         app.applyReportPath = [root stringByAppendingPathComponent:@"report\nReport: misleading.csv"];
@@ -412,7 +647,7 @@ int main(int argc, const char *argv[]) {
         }
         Check(app.fileList.count == 1, @"overlapping imports collected one input");
         [app performDryRun:nil];
-        Check([app.capturedRequest[@"protocol_version"] isEqual:@3], @"request version");
+        Check([app.capturedRequest[@"protocol_version"] isEqual:@4], @"request version");
         Check([app.capturedRequest[@"content_roots"][path] isEqual:contentRoot], [NSString stringWithFormat:@"folder root survived import: expected %@ for %@, got %@", contentRoot, path, app.capturedRequest]);
         NSDictionary *firstRequest = app.capturedRequest;
         [app handleFileDone:@{@"row": @{@"input_path": path, @"status": @"FAILED", @"warnings": @"damaged"}}];
@@ -467,8 +702,11 @@ int main(int argc, const char *argv[]) {
             modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:1];
         NSMenu *menu = [app.tableView menuForEvent:event];
         Check(menu.numberOfItems == 2, @"real table menu exposes input and published output");
+        Check([menu.itemArray[1].title containsString:@"Last Output (-14 LUFS)"],
+            @"output link identifies the target of the last verified copy");
         Check([menu.itemArray[1].representedObject outputPath] == app.fileList[0].outputPath, @"menu uses actual output mapping");
         app.fileList[0].status = @"FAILED";
+        app.fileList[0].publishedOutputPath = @"";
         Check([app.tableView menuForEvent:event].numberOfItems == 1, @"failed output is not offered");
 
         // A whole batch must measure one changed string per event, not every row.
@@ -491,6 +729,9 @@ int main(int argc, const char *argv[]) {
         [app updateFilteredFileList];
         Check(app.filteredFileList.count == 0, @"Ready filter rebuilt");
         NSData *data = [NSJSONSerialization dataWithJSONObject:@{
+            @"target_policy": @{@"default": @(LUFSpotDefaultTargetLUFS),
+                @"minimum": @(LUFSpotMinTargetLUFS), @"maximum": @(LUFSpotMaxTargetLUFS),
+                @"decimal_places": @(LUFSpotTargetDecimalPlaces)},
             @"request": firstRequest, @"dependency_request": LUFSpotDependencyRequest(), @"large_table_seconds": @(elapsed), @"status_measurements": @5000
         } options:0 error:nil];
         fwrite(data.bytes, 1, data.length, stdout);

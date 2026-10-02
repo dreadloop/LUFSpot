@@ -64,17 +64,20 @@ except Exception:
     MUTAGEN_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
-# Policy constants (hard-coded on purpose: this utility has exactly one job)
+# Normalization policy and defaults
 # ---------------------------------------------------------------------------
 
-TARGET_LUFS = -14.0          # Spotify "Normal" behaviour target (approx)
+TARGET_LUFS = -14.0          # Default target (approximately Spotify "Normal")
+MIN_TARGET_LUFS = -30.0
+MAX_TARGET_LUFS = -5.0
+TARGET_DECIMAL_PLACES = 1
 PEAK_CEILING_DBTP = -1.0     # maximum allowed true peak when boosting
 STEP_DB = 1.5                # display/target quantization (approximately 1.5 dB)
 EXACT_STEP_DB = 20 * math.log10(2) / 4  # MP3 global gain multiplies by 2^(1/4)
 MAX_STEPS = 30               # safety cap (~ +45 dB / -45 dB)
 OUTPUT_FOLDER_NAME = "Normalized Audio"
 ANALYSIS_CACHE_VERSION = 1
-# A file whose measured loudness is within this distance of the -14 LUFS
+# A file whose measured loudness is within this distance of the selected LUFS
 # target is treated as "already optimal" (do nothing). The natural
 # nearest-step boundary is +/-0.75 LU (half of one 1.5 dB step); this band
 # of 0.8 LU adds a little hysteresis for measurement / gain-step variance
@@ -134,7 +137,7 @@ class GainPlan:
     """Result of the gain selection decision.
 
     Attributes:
-        ideal_gain_db: Theoretical gain (dB) to reach TARGET_LUFS.
+        ideal_gain_db: Theoretical gain (dB) to reach the selected target.
         peak_limited_max_db: Maximum positive gain (dB) allowed by true-peak ceiling.
         steps: Integer number of approximately 1.5 dB steps to apply (signed).
         internal_status: One of "ALREADY_OPTIMAL", "NORMALIZED", "PEAK_LIMITED".
@@ -650,17 +653,30 @@ def cached_analysis_for(path, cache):
 # Gain selection
 # ---------------------------------------------------------------------------
 
-def choose_gain(integrated_lufs, true_peak_dbtp):
+def validate_target_lufs(target_lufs):
+    """Validate a target without silently rounding or accepting JSON booleans."""
+    scale = 10 ** TARGET_DECIMAL_PLACES
+    if (not isinstance(target_lufs, (int, float)) or isinstance(target_lufs, bool)
+            or not MIN_TARGET_LUFS <= target_lufs <= MAX_TARGET_LUFS
+            or not math.isfinite(target_lufs)
+            or not math.isclose(target_lufs * scale, round(target_lufs * scale), abs_tol=1e-9,
+                                rel_tol=0)):
+        raise ValueError("target LUFS must be a number from -30 to -5 with at most one decimal place")
+    return float(target_lufs)
+
+
+def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
     """Decide the lossless MP3 gain step.
 
     Returns a GainPlan with:
-        ideal_gain_db        theoretical gain to hit -14 LUFS
+        ideal_gain_db        theoretical gain to hit the selected target
         peak_limited_max_db  largest *positive* gain allowed by true-peak rule
         steps                integer number of 1.5 dB steps (signed)
         internal_status      one of "ALREADY_OPTIMAL", "NORMALIZED", "PEAK_LIMITED"
         reason               human readable explanation
         warnings             list of warning strings
     """
+    target_lufs = validate_target_lufs(target_lufs)
     if not isinstance(integrated_lufs, (int, float)) or isinstance(integrated_lufs, bool):
         raise ValueError("integrated loudness must be a finite number")
     if not math.isfinite(integrated_lufs):
@@ -673,7 +689,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
     # Silent/degenerate file: true peak is -inf, cannot measure peak safely.
     # Reject any positive gain (boosting) to avoid massive unsafe amplification.
     if true_peak_dbtp == float("-inf") or math.isinf(true_peak_dbtp):
-        ideal = TARGET_LUFS - integrated_lufs
+        ideal = target_lufs - integrated_lufs
         warnings = []
         if ideal > 0:
             warnings.append("silent or degenerate audio; cannot measure true peak, boost rejected")
@@ -686,20 +702,20 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
             warnings=warnings,
         )
 
-    ideal = TARGET_LUFS - integrated_lufs
+    ideal = target_lufs - integrated_lufs
     peak_limited_max = PEAK_CEILING_DBTP - true_peak_dbtp
     warnings = []
 
     # Already close enough to target -> do not rewrite (idempotency + the
-    # "approximately -14 LUFS" tolerance from the spec).
+    # approximately-target tolerance).
     if abs(ideal) <= NO_CHANGE_BAND_DB:
         return GainPlan(
             ideal_gain_db=ideal,
             peak_limited_max_db=peak_limited_max,
             steps=0,
             internal_status="ALREADY_OPTIMAL",
-            reason="within %.1f dB of -14 LUFS target; no change needed"
-                   % NO_CHANGE_BAND_DB,
+            reason="within %.1f dB of %g LUFS target; no change needed"
+                   % (NO_CHANGE_BAND_DB, target_lufs),
             warnings=warnings,
         )
 
@@ -736,9 +752,9 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
             peak_limited_max_db=peak_limited_max,
             steps=steps,
             internal_status="NORMALIZED",
-            reason=("attenuate %s%.1f dB to approach -14 LUFS"
+            reason=("attenuate %s%.1f dB to approach %g LUFS"
                     % ("+" if steps * STEP_DB > 0 else "",
-                       steps * STEP_DB)),
+                       steps * STEP_DB, target_lufs)),
             warnings=warnings,
         )
 
@@ -788,7 +804,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp):
         peak_limited_max_db=peak_limited_max,
         steps=steps,
         internal_status="NORMALIZED",
-        reason=("boost %+.1f dB to approach -14 LUFS" % (steps * STEP_DB)),
+        reason=("boost %+.1f dB to approach %g LUFS" % (steps * STEP_DB, target_lufs)),
         warnings=warnings,
     )
 
@@ -1274,8 +1290,10 @@ def verify(original, result, plan, tools, original_probe=None):
 # File / path orchestration
 # ---------------------------------------------------------------------------
 
-def _blank_row(input_path, output_path):
+def _blank_row(input_path, output_path, target_lufs=TARGET_LUFS):
+    target_lufs = validate_target_lufs(target_lufs)
     return {
+        "target_lufs": "%g" % target_lufs,
         "input_path": input_path,
         "output_path": output_path if output_path else "",
         "original_lufs": "",
@@ -1291,15 +1309,15 @@ def _blank_row(input_path, output_path):
     }
 
 
-def _failed_row(src, dst, error):
+def _failed_row(src, dst, error, target_lufs=TARGET_LUFS):
     """Build a report row marking a file as failed with the given error."""
-    row = _blank_row(src, dst)
+    row = _blank_row(src, dst, target_lufs)
     row["status"] = "FAILED"
     row["warnings"] = str(error)
     return row
 
 
-def _validate_and_plan(src, dst, tools, analysis_cache=None):
+def _validate_and_plan(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     """Shared validation, analysis, and gain planning for process/preview.
 
     Returns ``(row, analysis, plan, warn)`` on success where *row* has the
@@ -1310,7 +1328,8 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
     *analysis_cache* maps input paths to fingerprinted entries. Reuse always
     requires a matching stat and SHA-256 fingerprint.
     """
-    row = _blank_row(src, dst)
+    target_lufs = validate_target_lufs(target_lufs)
+    row = _blank_row(src, dst, target_lufs)
     if not src.lower().endswith(".mp3"):
         row["status"] = "SKIPPED_NOT_MP3"
         row["warnings"] = "not an MP3 file"
@@ -1328,7 +1347,7 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
             raise ToolError("input changed during analysis")
         a["_fingerprint"] = before
     except (OSError, ToolError) as exc:
-        return _failed_row(src, dst, str(exc)), None, None, None
+        return _failed_row(src, dst, str(exc), target_lufs), None, None, None
     if not a["ok"]:
         row["status"] = "FAILED"
         row["warnings"] = a["error"]
@@ -1338,7 +1357,7 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
     row["original_tp"] = "%.2f" % a["true_peak_dbtp"]
 
     try:
-        plan = choose_gain(a["integrated_lufs"], a["true_peak_dbtp"])
+        plan = choose_gain(a["integrated_lufs"], a["true_peak_dbtp"], target_lufs)
     except (TypeError, ValueError) as exc:
         row["status"] = "FAILED"
         row["warnings"] = "invalid audio analysis: " + str(exc)
@@ -1350,9 +1369,10 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None):
     return row, a, plan, warn
 
 
-def process_file(src, dst, tools, analysis_cache=None):
+def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     """Normalize a single file. Returns a report row dict."""
-    row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache)
+    row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache,
+                                          target_lufs=target_lufs)
     if a is None:
         return row
 
@@ -1439,19 +1459,20 @@ def _publish_candidate(candidate, destination):
 
 
 PREVIEW_COLUMNS = [
-    "input_path", "output_path", "original_lufs", "original_tp",
+    "input_path", "output_path", "target_lufs", "original_lufs", "original_tp",
     "ideal_gain_db", "peak_limited_max_gain_db", "actual_mp3_gain_db",
     "status", "reason", "warnings",
 ]
 
 
-def preview_file(src, dst, tools, analysis_cache=None):
+def preview_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     """Analyze a single file and return a plan without applying changes.
 
     Returns a report-row-style dict with analysis results and the planned
     gain step, but never modifies any file.
     """
-    row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache)
+    row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache,
+                                          target_lufs=target_lufs)
     if a is None:
         return row
 
@@ -1579,7 +1600,7 @@ def _collect_items(paths, output_root_override=None):
 
 
 def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
-               analysis_cache=None, on_result=None):
+               analysis_cache=None, on_result=None, target_lufs=TARGET_LUFS):
     """Run *worker_fn* over *destinations* with optional parallelism.
 
     *destinations* is a list of ``(src, dst)`` tuples.  Returns a list of
@@ -1591,6 +1612,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
     stream per-file results live instead of waiting for the whole batch
     to finish — so a cancelled run still preserves whatever was done.
     """
+    target_lufs = validate_target_lufs(target_lufs)
     total = len(destinations)
     if total == 0:
         return []
@@ -1606,9 +1628,9 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
         fp, dst = item
         _check_cancelled()
         try:
-            row = worker_fn(fp, dst, tools, analysis_cache=analysis_cache)
+            row = worker_fn(fp, dst, tools, analysis_cache=analysis_cache, target_lufs=target_lufs)
         except Exception as exc:  # noqa: BLE001
-            row = _failed_row(fp, dst, "worker error: " + str(exc))
+            row = _failed_row(fp, dst, "worker error: " + str(exc), target_lufs)
         if on_progress or on_result:
             with _lock:
                 _done[0] += 1
@@ -1644,7 +1666,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
                     rows[idx] = future.result()
                 except Exception as exc:
                     fp, dst = destinations[idx]
-                    rows[idx] = _failed_row(fp, dst, "worker error: " + str(exc))
+                    rows[idx] = _failed_row(fp, dst, "worker error: " + str(exc), target_lufs)
 
     return rows
 
@@ -1675,7 +1697,8 @@ def _build_destinations(paths, output_root=None, content_roots=None):
 
 
 def preview_paths(paths, tools, max_workers=None, on_progress=None,
-                   on_result=None, analysis_cache=None, output_root=None, content_roots=None):
+                   on_result=None, analysis_cache=None, output_root=None, content_roots=None,
+                   target_lufs=TARGET_LUFS):
     """Analyze a list of dropped files/folders without applying changes.
 
     Returns (preview_rows, output_root) -- same layout as process_paths()
@@ -1688,15 +1711,17 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None,
     If *output_root* is provided, it overrides the auto-computed output
     directory.
     """
+    target_lufs = validate_target_lufs(target_lufs)
     destinations, output_root = _build_destinations(paths, output_root, content_roots)
     rows = _run_batch(destinations, tools, preview_file, max_workers,
                       on_progress, analysis_cache=analysis_cache,
-                      on_result=on_result)
+                      on_result=on_result, target_lufs=target_lufs)
     return rows, output_root
 
 
 def process_paths(paths, tools, max_workers=None, on_progress=None,
-                   analysis_cache=None, on_result=None, output_root=None, content_roots=None):
+                   analysis_cache=None, on_result=None, output_root=None, content_roots=None,
+                   target_lufs=TARGET_LUFS):
     """Process a list of dropped files/folders.
 
     Returns (rows, output_root).
@@ -1715,10 +1740,11 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
     If *output_root* is provided, it overrides the auto-computed output
     directory.
     """
+    target_lufs = validate_target_lufs(target_lufs)
     destinations, output_root = _build_destinations(paths, output_root, content_roots)
     rows = _run_batch(destinations, tools, process_file, max_workers,
                       on_progress, analysis_cache=analysis_cache,
-                      on_result=on_result)
+                      on_result=on_result, target_lufs=target_lufs)
     return rows, output_root
 
 
@@ -1727,7 +1753,7 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
 # ---------------------------------------------------------------------------
 
 REPORT_COLUMNS = [
-    "input_path", "output_path", "original_lufs", "original_tp",
+    "input_path", "output_path", "target_lufs", "original_lufs", "original_tp",
     "ideal_gain_db", "peak_limited_max_gain_db", "actual_mp3_gain_db",
     "resulting_lufs", "resulting_tp", "status", "reason", "warnings",
 ]

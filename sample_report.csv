@@ -1,3 +1,3 @@
-input_path,output_path,original_lufs,original_tp,ideal_gain_db,peak_limited_max_gain_db,actual_mp3_gain_db,resulting_lufs,resulting_tp,status,reason,warnings
-/Music/Library/Artist/Album/Loud_Track.mp3,/Music/Normalized Audio/Artist/Album/Loud_Track.mp3,-22.45,-18.77,+8.45,+17.77,+9.00,-13.45,-9.74,NORMALIZED,boost +9.0 dB to approach -14 LUFS,
-/Music/Library/Artist/Album/Already_Normal.mp3,,-14.22,-3.10,+0.22,+2.10,+0.00,,,ALREADY_NORMAL,within 0.8 dB of -14 LUFS target; no change needed,
+input_path,output_path,target_lufs,original_lufs,original_tp,ideal_gain_db,peak_limited_max_gain_db,actual_mp3_gain_db,resulting_lufs,resulting_tp,status,reason,warnings
+/Music/Library/Artist/Album/Loud_Track.mp3,/Music/Normalized Audio/Artist/Album/Loud_Track.mp3,-14,-22.45,-18.77,+8.45,+17.77,+9.00,-13.45,-9.74,NORMALIZED,boost +9.0 dB to approach -14 LUFS,
+/Music/Library/Artist/Album/Already_Normal.mp3,,-14,-14.22,-3.10,+0.22,+2.10,+0.00,,,ALREADY_NORMAL,within 0.8 dB of -14 LUFS target; no change needed,

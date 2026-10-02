@@ -456,7 +456,7 @@ class TestBatchStreaming(unittest.TestCase):
         dests = self._make_dests(4)
         seen = []
 
-        def worker(fp, dst, tools, analysis_cache=None):
+        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
             return C._failed_row(fp, dst, "stub")
 
         C._run_batch(
@@ -476,7 +476,7 @@ class TestBatchStreaming(unittest.TestCase):
         seen = []
         seen_lock = threading.Lock()
 
-        def worker(fp, dst, tools, analysis_cache=None):
+        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
             return C._blank_row(fp, dst)
 
         def collect(r, c, t):
@@ -496,7 +496,7 @@ class TestBatchStreaming(unittest.TestCase):
         dests = self._make_dests(3)
         seen = []
 
-        def worker(fp, dst, tools, analysis_cache=None):
+        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
             if fp.endswith("1.mp3"):
                 raise RuntimeError("boom")
             return C._blank_row(fp, dst)
@@ -514,7 +514,7 @@ class TestBatchStreaming(unittest.TestCase):
         dests = self._make_dests(3)
         returned = []
 
-        def worker(fp, dst, tools, analysis_cache=None):
+        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
             row = C._blank_row(fp, dst)
             returned.append(row)
             return row
@@ -534,7 +534,7 @@ class TestBatchStreaming(unittest.TestCase):
         prog = []
         done = []
 
-        def worker(fp, dst, tools, analysis_cache=None):
+        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
             return C._blank_row(fp, dst)
 
         C._run_batch(

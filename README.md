@@ -4,10 +4,12 @@ LUFSpot is a small native macOS utility for making MP3 Local Files feel closer
 to Spotify's Normal playback level. Drop MP3 files or folders, review the safe
 lossless gain changes, and create verified copies without re-encoding.
 
-LUFSpot targets approximately **-14 LUFS** and allows boosts only when the
-measured result remains at or below **-1 dBTP**. These are practical Spotify-like
-targets, not a guarantee of identical playback: Spotify does not publish a
-stable Local Files normalization contract.
+LUFSpot defaults to approximately **-14 LUFS**. The main-window **Target Volume**
+control accepts **-30 to -5 LUFS**, with up to one decimal place, and remembers
+the last valid target across launches. LUFSpot allows boosts only when the
+measured result remains at or below **-1 dBTP**. The default target and peak
+ceiling are practical Spotify-like values, not a guarantee of identical playback:
+Spotify does not publish a stable Local Files normalization contract.
 
 ## Install
 
@@ -30,13 +32,22 @@ Open.
 
 1. Open `LUFSpot.app`.
 2. Drop MP3 files or folders into the window, or choose **Add More...**.
-3. Choose **Analyze** to review measured loudness, true peak, and planned gain.
-4. Choose **Normalize** to create verified copies.
+3. Set **Target Volume** if desired; enter the magnitude or paste a signed value.
+4. Choose **Analyze** to review measured loudness, true peak, and planned gain.
+5. Choose **Normalize** to create verified copies.
+
+Changing the target clears the old gain preview and requires **Analyze** again
+before **Normalize**. Invalid target entries show a validation message; Escape
+restores the last committed target. Targets are approximate because MP3 gain
+uses roughly 1.5 dB steps, and peak safety can cap boosts below the target.
+CSV reports include the selected target as the third column, `target_lufs`.
+Read columns by name rather than fixed positions when consuming reports.
 
 Choose **Analyze** again to refresh the preview or retry failed files. Unchanged
 files reuse fingerprint-validated analysis; changed files are measured again.
-Right-click a row to reveal its input in Finder, or its successfully published
-output after normalization. New imports are disabled during a run; an import
+Right-click a row to reveal its input in Finder, or its last verified output,
+whose menu label shows the target used to produce it. A target change does not
+change or remove that earlier output. New imports are disabled during a run; an import
 already being collected waits until that run finishes.
 
 By default, output is written to `~/Desktop/Normalized Audio/` so every run has
@@ -46,6 +57,9 @@ Folder contents retain their relative layout, and collisions receive ` (2)`,
 ` (3)`, and so on. Publication never replaces an existing output, including
 case-equivalent names and files created by another run. Existing output folders
 are excluded when scanning inputs.
+Normalizing the same unchanged source again, including at a different target,
+creates a new numbered copy if gain is needed. The earlier copy is preserved;
+the row's output link then points to the newest verified copy.
 
 Tracks already within 0.8 dB of the target, or unable to accept one safe MP3
 gain step, are not copied. The table labels these as **Already normal - no copy**

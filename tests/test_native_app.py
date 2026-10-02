@@ -1,4 +1,8 @@
-"""Compile and exercise the real AppDelegate without touching its saved settings."""
+"""Exercise AppDelegate with isolated settings and assert geometry and behavior.
+
+The temporary target-*.png images are artifacts for manual visual review,
+not automatic pixel-based acceptance tests.
+"""
 
 import json
 import subprocess
@@ -26,6 +30,12 @@ def test_native_app_requests_review_and_large_table(tmp_path):
     result = subprocess.run([str(binary), str(tmp_path)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     metrics = json.loads(result.stdout)
+    assert metrics["target_policy"] == {
+        "default": C.TARGET_LUFS,
+        "minimum": C.MIN_TARGET_LUFS,
+        "maximum": C.MAX_TARGET_LUFS,
+        "decimal_places": C.TARGET_DECIMAL_PLACES,
+    }
     assert W._validate_request(metrics["dependency_request"])["operation"] == "check_dependencies"
     request = W._validate_request(metrics["request"])
     destinations, output = C._build_destinations(request["paths"], request["output_dir"], request["content_roots"])

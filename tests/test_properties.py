@@ -426,7 +426,7 @@ class TestBatchProcessingProperties:
         dests = [(f"/src/{i}.mp3", f"/dst/{i}.mp3") for i in range(5)]
         seen = []
 
-        def worker(fp, dst, tools, analysis_cache=None):
+        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
             seen.append(fp)
             return C._blank_row(fp, dst)
 
@@ -439,7 +439,7 @@ class TestBatchProcessingProperties:
         """Worker exceptions are caught and returned as FAILED rows."""
         dests = [("/src/1.mp3", "/dst/1.mp3"), ("/src/2.mp3", "/dst/2.mp3")]
 
-        def worker(fp, dst, tools, analysis_cache=None):
+        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
             if "1.mp3" in fp:
                 raise RuntimeError("worker crash")
             return C._blank_row(fp, dst)
@@ -455,7 +455,7 @@ class TestBatchProcessingProperties:
         dests = [(f"/src/{i}.mp3", f"/dst/{i}.mp3") for i in range(3)]
         calls = []
 
-        def worker(fp, dst, tools, analysis_cache=None):
+        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
             return C._blank_row(fp, dst)
 
         C._run_batch(
