@@ -80,11 +80,10 @@ ANALYSIS_CACHE_VERSION = 1
 # A file whose measured loudness is within this distance of the selected LUFS
 # target is treated as "already optimal" (do nothing). The natural
 # nearest-step boundary is +/-0.75 LU (half of one 1.5 dB step); this band
-# of 0.8 LU adds a little hysteresis for measurement / gain-step variance
-# (~0.1 dB, measured) while still choosing the closer available step whenever
-# it is meaningfully better. After a normalisation pass the result is at most
-# ~0.75 dB (rounding) + ~0.1 dB (mp3rgain step inaccuracy) from target, so
-# re-processing converges and never oscillates.
+# of 0.8 LU accommodates measurement precision and the exact MP3 step size.
+# Large gains use a corrected nearest step if approximate 1.5 dB rounding would
+# leave the result outside this band. Peak and maximum-step caps can still
+# prevent reaching the target in one pass.
 NO_CHANGE_BAND_DB = 0.8
 
 # Verification tolerances
@@ -509,6 +508,8 @@ def analyze(path, tools, _probed_info=None):
     """
     try:
         info = _probed_info or _probe_all(path, tools)
+        if info.get("codec") != "mp3":
+            raise ToolError("input audio codec is not MP3")
         sr = info["sample_rate"]
         duration = info.get("duration")
         lufs = measure_integrated_lufs(path, tools, duration=duration)
@@ -646,6 +647,9 @@ def cached_analysis_for(path, cache):
     required = ("ok", "integrated_lufs", "true_peak_dbtp", "probe_info")
     if not all(key in analysis for key in required) or not analysis.get("ok"):
         return None
+    probe = analysis["probe_info"]
+    if not isinstance(probe, dict) or probe.get("codec") != "mp3":
+        return None
     return analysis
 
 
@@ -663,6 +667,23 @@ def validate_target_lufs(target_lufs):
                                 rel_tol=0)):
         raise ValueError("target LUFS must be a number from -30 to -5 with at most one decimal place")
     return float(target_lufs)
+
+
+def _within_no_change_band(gain):
+    # Decimal measurements such as -14.8 must include the 0.8 dB boundary
+    # despite binary floating-point subtraction error.
+    return abs(gain) <= NO_CHANGE_BAND_DB or math.isclose(
+        abs(gain), NO_CHANGE_BAND_DB, rel_tol=0, abs_tol=1e-9,
+    )
+
+
+def _target_gain_steps(gain):
+    steps = _round_half_away_from_zero(gain / STEP_DB)
+    # Preserve the established approximate rounding except where the exact
+    # multiplier would require another normalization pass to correct it.
+    if not _within_no_change_band(gain - steps * EXACT_STEP_DB):
+        steps = _round_half_away_from_zero(gain / EXACT_STEP_DB)
+    return max(-MAX_STEPS, min(MAX_STEPS, steps))
 
 
 def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
@@ -688,6 +709,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
 
     # Silent/degenerate file: true peak is -inf, cannot measure peak safely.
     # Reject any positive gain (boosting) to avoid massive unsafe amplification.
+    # Attenuation still obeys the same per-pass MAX_STEPS cap as measured audio.
     if true_peak_dbtp == float("-inf") or math.isinf(true_peak_dbtp):
         ideal = target_lufs - integrated_lufs
         warnings = []
@@ -696,7 +718,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
         return GainPlan(
             ideal_gain_db=ideal,
             peak_limited_max_db=0.0,
-            steps=0 if ideal >= 0 else _round_half_away_from_zero(ideal / STEP_DB),
+            steps=0 if ideal >= 0 else _target_gain_steps(ideal),
             internal_status="PEAK_LIMITED" if ideal > 0 else "NORMALIZED",
             reason="silent or degenerate audio; cannot measure true peak",
             warnings=warnings,
@@ -708,7 +730,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
 
     # Already close enough to target -> do not rewrite (idempotency + the
     # approximately-target tolerance).
-    if abs(ideal) <= NO_CHANGE_BAND_DB:
+    if _within_no_change_band(ideal):
         return GainPlan(
             ideal_gain_db=ideal,
             peak_limited_max_db=peak_limited_max,
@@ -736,7 +758,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
         # rule, so we simply pick the 1.5 dB step closest to the target.
         # Use deterministic rounding (half-away-from-zero) to avoid banker's
         # rounding ambiguity at exact half-step boundaries.
-        steps = _round_half_away_from_zero(desired / STEP_DB)
+        steps = _target_gain_steps(desired)
         if steps == 0:
             return GainPlan(
                 ideal_gain_db=ideal,
@@ -777,7 +799,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
         )
 
     max_steps = int(math.floor(peak_limited_max / EXACT_STEP_DB))
-    desired_steps = _round_half_away_from_zero(desired / STEP_DB)
+    desired_steps = _target_gain_steps(desired)
     steps = min(desired_steps, max_steps)
 
     if steps <= 0:
@@ -1182,14 +1204,15 @@ def _compare_id3_frames(original, result):
             missing.append(frame_id)
         else:
             result_frame = result_frames[frame_id]
-            # Compare frame data (text content, etc.)
-            if orig_frame != result_frame:
-                # For text frames, compare the text content
-                if hasattr(orig_frame, 'text') and hasattr(result_frame, 'text'):
-                    if orig_frame.text != result_frame.text:
-                        changed.append(frame_id)
-                else:
-                    changed.append(frame_id)
+            # Mutagen frame equality compares only selected fields (e.g. APIC
+            # image bytes or SYLT text). Compare complete serialized payloads,
+            # including MIME, picture type, timestamps and nested frames.
+            try:
+                payloads_match = orig_frame._writeData() == result_frame._writeData()
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(f"could not verify ID3 frame {frame_id}: {exc}") from exc
+            if not payloads_match:
+                changed.append(frame_id)
 
     # Also check for unexpected new frames (not in original, not ignored)
     for frame_id in result_frames:
@@ -1309,9 +1332,9 @@ def _blank_row(input_path, output_path, target_lufs=TARGET_LUFS):
     }
 
 
-def _failed_row(src, dst, error, target_lufs=TARGET_LUFS):
+def _failed_row(src, error, target_lufs=TARGET_LUFS):
     """Build a report row marking a file as failed with the given error."""
-    row = _blank_row(src, dst, target_lufs)
+    row = _blank_row(src, None, target_lufs)
     row["status"] = "FAILED"
     row["warnings"] = str(error)
     return row
@@ -1347,7 +1370,9 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None, target_lufs=TARGET_
             raise ToolError("input changed during analysis")
         a["_fingerprint"] = before
     except (OSError, ToolError) as exc:
-        return _failed_row(src, dst, str(exc), target_lufs), None, None, None
+        row["status"] = "FAILED"
+        row["warnings"] = str(exc)
+        return row, None, None, None
     if not a["ok"]:
         row["status"] = "FAILED"
         row["warnings"] = a["error"]
@@ -1373,11 +1398,16 @@ def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     """Normalize a single file. Returns a report row dict."""
     row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache,
                                           target_lufs=target_lufs)
+    # Apply rows name only verified, published outputs. Failures and no-copy
+    # apply rows have no destination. Preview rows retain their proposed path.
+    row["output_path"] = ""
+    row["actual_mp3_gain_db"] = ""
     if a is None:
         return row
 
     if plan.steps == 0:
         # Idempotent: do not rewrite the file unnecessarily.
+        row["actual_mp3_gain_db"] = "+0.00"
         row["status"] = resolve_status(plan, phase="apply", apply_ok=True, verify_ok=True)
         row["reason"] = plan.reason
         row["warnings"] = "; ".join(warn)
@@ -1396,8 +1426,6 @@ def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
             {"steps": plan.steps, "orig_lufs": a["integrated_lufs"], "orig_tp": a["true_peak_dbtp"]},
             tools, original_probe=a.get("probe_info"),
         )
-        for key in ("resulting_lufs", "resulting_tp"):
-            row[key] = "%.2f" % checks[key] if checks.get(key) is not None else ""
         if not ok:
             failed = [key for key, value in checks.items() if value is False]
             raise ToolError("verification failed: " + ", ".join(failed))
@@ -1408,6 +1436,9 @@ def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
         except OSError as exc:
             raise _filesystem_tool_error("failed to publish verified output", exc) from exc
         row["output_path"] = published
+        row["actual_mp3_gain_db"] = "%+.2f" % (plan.steps * STEP_DB)
+        for key in ("resulting_lufs", "resulting_tp"):
+            row[key] = "%.2f" % checks[key] if checks.get(key) is not None else ""
         row["status"] = resolve_status(plan, phase="apply")
         row["reason"] = plan.reason
     except Exception as exc:  # A single failed file must not abort its batch.
@@ -1517,7 +1548,7 @@ def _collect_items(paths, output_root_override=None):
             roots.append(os.path.dirname(p) or p)
 
     try:
-        base = os.path.commonpath(roots) if len(roots) > 1 else roots[0]
+        base = os.path.commonpath(roots) if len(roots) > 1 else roots[0] if roots else os.getcwd()
     except ValueError:
         base = roots[0] if roots else os.getcwd()
 
@@ -1630,7 +1661,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
         try:
             row = worker_fn(fp, dst, tools, analysis_cache=analysis_cache, target_lufs=target_lufs)
         except Exception as exc:  # noqa: BLE001
-            row = _failed_row(fp, dst, "worker error: " + str(exc), target_lufs)
+            row = _failed_row(fp, "worker error: " + str(exc), target_lufs)
         if on_progress or on_result:
             with _lock:
                 _done[0] += 1
@@ -1666,7 +1697,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
                     rows[idx] = future.result()
                 except Exception as exc:
                     fp, dst = destinations[idx]
-                    rows[idx] = _failed_row(fp, dst, "worker error: " + str(exc), target_lufs)
+                    rows[idx] = _failed_row(fp, "worker error: " + str(exc), target_lufs)
 
     return rows
 
@@ -1773,7 +1804,10 @@ def write_csv(report_path, rows):
                 w.writerow({key: row.get(key, "") for key in REPORT_COLUMNS})
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temporary, report_path)
+        _check_cancelled()
+        _publish_exclusive(temporary, report_path)
+    except FileExistsError as exc:
+        raise ToolError("Report already exists; choose a different report path") from exc
     except OSError as exc:
         raise _filesystem_tool_error("Failed to write report", exc) from exc
     finally:

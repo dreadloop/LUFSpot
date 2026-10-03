@@ -133,8 +133,9 @@ def test_failed_report_write_preserves_previous_report(tmp_path):
         C.write_csv(str(report), rows())
     assert report.read_bytes() == b"previous report"
     assert not list(tmp_path.glob("*.lufspot_tmp"))
-    C.write_csv(str(report), [{"input_path": "song\nname.mp3", "status": "NORMALIZED"}])
-    assert '"song\nname.mp3"' in report.read_text()
+    new_report = tmp_path / "new-report.csv"
+    C.write_csv(str(new_report), [{"input_path": "song\nname.mp3", "status": "NORMALIZED"}])
+    assert '"song\nname.mp3"' in new_report.read_text()
 
 
 @pytest.mark.parametrize("metadata", ["ape_text", "ape_artwork", "id3v1"])

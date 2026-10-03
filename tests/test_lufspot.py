@@ -457,7 +457,7 @@ class TestBatchStreaming(unittest.TestCase):
         seen = []
 
         def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
-            return C._failed_row(fp, dst, "stub")
+            return C._failed_row(fp, "stub")
 
         C._run_batch(
             dests, tools={}, worker_fn=worker, max_workers=1,

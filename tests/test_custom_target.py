@@ -110,7 +110,7 @@ def test_retarget_uses_measurements_but_revalidates_changed_source(tmp_path):
     source = tmp_path / "a.mp3"
     source.write_bytes(b"original")
     analysis = {"ok": True, "integrated_lufs": -20, "true_peak_dbtp": -10,
-                "error": None, "probe_info": {}}
+                "error": None, "probe_info": {"codec": "mp3"}}
     with patch.object(C, "analyze", return_value=analysis) as analyze:
         first, _ = C.preview_paths([str(source)], {}, target_lufs=-14)
         cache = {str(source): first[0]["_analysis_cache_entry"]}
@@ -135,8 +135,12 @@ def test_custom_targets_keep_boosts_safe_and_converge(target, lufs, tp):
     assert abs(plan.steps) <= C.MAX_STEPS
     if plan.steps > 0:
         assert tp + plan.steps * C.EXACT_STEP_DB <= C.PEAK_CEILING_DBTP + 1e-9
-    # Exact MP3 steps may need one correction at large gains; a safety-capped
-    # 45 dB gain also may need a second pass. Further corrections are a regression.
+    # A target within the per-pass gain cap must need no correction after an
+    # uncapped adjustment. Peak caps also prohibit another safe boost.
+    if abs(plan.ideal_gain_db) <= C.MAX_STEPS * C.STEP_DB and plan.steps:
+        gain = plan.steps * C.EXACT_STEP_DB
+        assert C.choose_gain(lufs + gain, tp + gain, target_lufs).steps == 0
+    # Sources beyond the 30-step safety cap may still need a second pass.
     for _ in range(2):
         if plan.steps == 0:
             break

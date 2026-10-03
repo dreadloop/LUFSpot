@@ -50,7 +50,7 @@ def test_file_created_during_verification_is_not_replaced(tmp_path):
         destination.write_bytes(b"another writer")
         return True, {"resulting_lufs": -14, "resulting_tp": -3}
 
-    analysis = {"ok": True, "integrated_lufs": -20, "true_peak_dbtp": -10, "probe_info": {}}
+    analysis = {"ok": True, "integrated_lufs": -20, "true_peak_dbtp": -10, "probe_info": {"codec": "mp3"}}
     with patch.object(C, "analyze", return_value=analysis), patch.object(C, "apply_lossless_gain", side_effect=apply), patch.object(C, "verify", side_effect=verify):
         row = C.process_file(str(source), str(destination), {})
     assert row["status"] == "NORMALIZED"
@@ -88,7 +88,7 @@ def test_decoded_correspondence_rejects_empty_and_nonfinite(samples):
 def test_verification_messages_only_name_failed_checks(tmp_path):
     source = tmp_path / "a.mp3"
     source.write_bytes(b"source")
-    analysis = {"ok": True, "integrated_lufs": -20, "true_peak_dbtp": -10, "probe_info": {}}
+    analysis = {"ok": True, "integrated_lufs": -20, "true_peak_dbtp": -10, "probe_info": {"codec": "mp3"}}
     checks = {"true_peak_safe": False, "metadata_ok": True, "metadata_missing_frames": [],
               "metadata_changed_frames": [], "resulting_lufs": -14, "resulting_tp": 0}
     with patch.object(C, "analyze", return_value=analysis), patch.object(C, "apply_lossless_gain"), patch.object(C, "verify", return_value=(False, checks)):
@@ -117,7 +117,7 @@ def test_explicit_content_roots_preserve_layout_without_rescanning(tmp_path):
 def test_analyze_cache_refresh_and_failure_retry(tmp_path):
     path = tmp_path / "song.mp3"
     path.write_bytes(b"source")
-    analysis = {"ok": True, "integrated_lufs": -20, "true_peak_dbtp": -10, "error": None, "probe_info": {}}
+    analysis = {"ok": True, "integrated_lufs": -20, "true_peak_dbtp": -10, "error": None, "probe_info": {"codec": "mp3"}}
     with patch.object(C, "analyze", return_value=analysis):
         first = C.preview_file(str(path), None, {})
     cache = {str(path): first["_analysis_cache_entry"]}
@@ -266,7 +266,7 @@ def test_cache_rejects_inconclusive_peak(tmp_path):
     source.write_bytes(b"source")
     entry = C.make_analysis_cache_entry(str(source), {
         "ok": True, "integrated_lufs": -20, "true_peak_dbtp": float("-inf"),
-        "error": None, "probe_info": {},
+        "error": None, "probe_info": {"codec": "mp3"},
     })
     assert not C.validate_analysis_cache_document({"version": 1, "entries": {str(source): entry}})
 

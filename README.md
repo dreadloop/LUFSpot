@@ -16,7 +16,8 @@ Spotify does not publish a stable Local Files normalization contract.
 LUFSpot v1 is a locally built utility. It is not notarized or distributed with
 a private Python runtime.
 
-Requirements: macOS 11 or later, Homebrew, and Xcode Command Line Tools. Setup
+Requirements: macOS 11 or later, Python 3.10 or newer with pip, Homebrew, and
+Xcode Command Line Tools. Setup
 installs ffmpeg, mp3rgain, and librsvg (used to build the application icon).
 
 ```sh
@@ -94,6 +95,11 @@ the row's output link then points to the newest verified copy.
 Tracks already within 0.8 dB of the target, or unable to accept one safe MP3
 gain step, are not copied. The table labels these as **Already normal - no copy**
 or **Already safe - no copy**. Originals are never modified.
+The 0.8 dB boundary is inclusive. For large adjustments, LUFSpot corrects
+approximate step rounding if the exact MP3 multiplier would otherwise leave
+the result outside that band. A source that needs more than the 30-step safety
+cap can still need another pass; a peak-capped result cannot accept another
+safe boost.
 
 Notifications are off on fresh installs. Enabling them in Settings triggers the
 standard macOS permission request.
@@ -126,8 +132,9 @@ and the row menu.
   fail verification. Sample correspondence uses the exact MP3 multiplier with
   a small absolute and relative numerical tolerance.
 - Metadata verification includes ID3 frames, unknown ID3 frame data, ID3v1,
-  and APEv2 text/binary values. A gain tool that changes artwork metadata causes
-  rejection of the candidate.
+  and APEv2 text/binary values. It compares complete ID3 frame payloads, including
+  artwork MIME/type and synchronized-lyrics fields. A gain tool that changes
+  artwork metadata causes rejection of the candidate.
 - Cancelling stops tool process groups before removing owned temporary files.
 - Failed or cancelled candidates are deleted. Successfully verified candidates
   are atomically published into the output tree. Failed deletion is retried
@@ -136,9 +143,15 @@ and the row menu.
 
 Every completed normalization attempts to write a collision-resistant CSV report.
 Reports are published atomically after writing completes; a failed write leaves
-no partial final report. Columns:
+no partial final report, and an existing file at the report path is never replaced.
+Only published outputs have an `output_path` and post-processing measurements;
+failed, skipped, and no-copy rows leave those fields empty. Failed or skipped
+rows also leave `actual_mp3_gain_db` empty. No-copy rows record `+0.00`.
+`actual_mp3_gain_db` retains the report convention of 1.5 dB per applied MP3
+step. Gain selection and safety checks use the exact step of approximately
+1.50515 dB. Columns:
 
-`input_path`, `output_path`, `original_lufs`, `original_tp`, `ideal_gain_db`,
+`input_path`, `output_path`, `target_lufs`, `original_lufs`, `original_tp`, `ideal_gain_db`,
 `peak_limited_max_gain_db`, `actual_mp3_gain_db`, `resulting_lufs`,
 `resulting_tp`, `status`, `reason`, `warnings`.
 

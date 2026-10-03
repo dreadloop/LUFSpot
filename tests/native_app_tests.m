@@ -15,6 +15,15 @@ static void Check(BOOL condition, NSString *message) {
     }
 }
 
+// Model the interval after cancellation but before NSTask observes child exit.
+@interface UnreapedTask : NSTask
+@property (nonatomic, assign) BOOL terminateCalled;
+@end
+@implementation UnreapedTask
+- (BOOL)isRunning { return YES; }
+- (void)terminate { self.terminateCalled = YES; }
+@end
+
 @interface TestTable : LUFSpotTableView
 @end
 @implementation TestTable
@@ -204,6 +213,52 @@ static void TestStreams(NSString *root) {
     }
     NSString *inside = [root stringByAppendingPathComponent:@"inside.mp3"];
     NSString *outside = [root stringByAppendingPathComponent:@"outside.mp3"];
+    for (NSString *key in @[@"status", @"original_lufs", @"warnings", @"output_path",
+                           @"ideal_gain_db", @"peak_limited_max_gain_db", @"target_lufs"]) {
+        StreamDelegate *bad = StreamApp();
+        bad.activeRequestPathSet = [NSSet setWithObject:inside];
+        bad.completedRequestPaths = [NSMutableSet set];
+        [bad.fileList addObject:[FileEntry withPath:inside]];
+        [bad rebuildPathIndex];
+        NSMutableDictionary *row = [@{@"input_path": inside, @"status": @"FAILED"} mutableCopy];
+        row[key] = NSNull.null;
+        [bad.taskOutputBuffer appendData:EventData(@{@"type": @"file_done", @"row": row})];
+        [bad processBufferedOutput];
+        Check(bad.workerProtocolError.length && !bad.completedRequestPaths.count,
+            @"invalid row fields fail before entering UI state");
+    }
+    for (NSDictionary *invalid in @[
+        @{@"operation": @"analyze", @"row": @{@"status": @"NORMALIZED", @"output_path": @"/out.mp3"}},
+        @{@"operation": @"normalize", @"row": @{@"status": @"READY"}},
+        @{@"operation": @"normalize", @"row": @{@"status": @"NORMALIZED"}},
+        @{@"operation": @"normalize", @"row": @{@"status": @"CAP_NORMALIZED", @"output_path": @""}},
+        @{@"operation": @"normalize", @"row": @{@"status": @"NORMALIZED", @"output_path": @"relative.mp3"}}
+    ]) {
+        StreamDelegate *bad = StreamApp();
+        bad.activeOperation = invalid[@"operation"];
+        bad.activeRequestPathSet = [NSSet setWithObject:inside];
+        bad.completedRequestPaths = [NSMutableSet set];
+        [bad.fileList addObject:[FileEntry withPath:inside]];
+        [bad rebuildPathIndex];
+        NSMutableDictionary *row = [invalid[@"row"] mutableCopy];
+        row[@"input_path"] = inside;
+        [bad.taskOutputBuffer appendData:EventData(@{@"type": @"file_done",
+            @"operation": bad.activeOperation, @"row": row})];
+        [bad processBufferedOutput];
+        Check(bad.workerProtocolError.length && !bad.completedRequestPaths.count,
+            @"wrong-phase statuses and missing published mappings fail before entering UI state");
+    }
+    for (NSDictionary *invalid in @[@{@"current": @"1"}, @{@"total": @0},
+                                   @{@"current": @2}, @{@"status": NSNull.null}, @{@"status": @"done"}, @{@"file": @7}]) {
+        StreamDelegate *bad = StreamApp();
+        bad.activeRequestPathSet = [NSSet setWithObject:inside];
+        NSMutableDictionary *progress = [@{@"type": @"progress", @"path": inside,
+            @"current": @1, @"total": @1, @"status": @"processing"} mutableCopy];
+        [progress addEntriesFromDictionary:invalid];
+        [bad.taskOutputBuffer appendData:EventData(progress)];
+        [bad processBufferedOutput];
+        Check(bad.workerProtocolError.length, @"malformed progress cannot crash or misreport completion");
+    }
     for (NSString *operation in @[@"analyze", @"normalize"]) {
         for (NSString *type in @[@"progress", @"file_done"]) {
             StreamDelegate *scoped = StreamApp();
@@ -262,6 +317,41 @@ static void TestStreams(NSString *root) {
     Check([invalid.workerProtocolError containsString:@"UTF-8"], @"invalid UTF-8 fails closed");
 
     NSString *script = [root stringByAppendingPathComponent:@"stream-worker.sh"];
+    StreamDelegate *launchFailure = StreamApp();
+    launchFailure.script = script;
+    [launchFailure setBusy:YES];
+    [launchFailure launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO
+        python:[root stringByAppendingPathComponent:@"missing-python"]];
+    NSDate *launchDeadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    while (launchFailure.operationInProgress && launchDeadline.timeIntervalSinceNow > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    Check(launchFailure.presentedError.length && !launchFailure.operationInProgress &&
+        !launchFailure.activeTask && !launchFailure.taskOutputBuffer && !launchFailure.activeOperation,
+        @"launch failure closes the request pipe and releases operation state without throwing");
+    for (NSString *error in @[@"", @"fixture failure"]) {
+        NSString *event = [[NSString alloc] initWithData:EventData(@{@"type": @"fatal_error", @"error": error}) encoding:NSUTF8StringEncoding];
+        [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@EVENT\nexit 1\n", event]
+            writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        StreamDelegate *fatal = StreamApp();
+        fatal.script = script;
+        [fatal setBusy:YES];
+        [fatal launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+        WaitForWorker(fatal);
+        Check(fatal.presentedError.length && !fatal.presentedResult, @"even an empty fatal message cannot report success");
+    }
+    NSString *invalidCompletion = [[NSString alloc] initWithData:EventData(@{
+        @"operation": @"analyze", @"type": @"result"}) encoding:NSUTF8StringEncoding];
+    [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@EVENT\nexit 3\n", invalidCompletion]
+        writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    StreamDelegate *badExit = StreamApp();
+    badExit.script = script;
+    [badExit setBusy:YES];
+    [badExit launchWorkerWithRequest:@{@"operation": @"analyze"} isDryRun:YES python:@"/bin/sh"];
+    WaitForWorker(badExit);
+    Check(badExit.presentedError.length && !badExit.completionNotice,
+        @"analysis completion waits for a consistent process exit");
     for (NSString *type in @[@"result", @"fatal_error"]) {
         for (NSNumber *exitCode in @[@0, @1, @2, @3]) {
             NSDictionary *fields = [type isEqual:@"result"] ? result : @{@"type": type, @"error": @"fixture failure"};
@@ -397,6 +487,38 @@ static void TestStreams(NSString *root) {
     WaitForWorker(cancel);
     Check(cancel.didCancel && !cancel.presentedResult && !cancel.presentedError && !task.running,
         @"running worker cancellation is finalized without success or error");
+
+    // A worker that has not started reading must not block the main thread on
+    // a request larger than the pipe buffer. Cancellation must still run.
+    [@"exec /bin/sleep 10\n" writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    StreamDelegate *blocked = StreamApp();
+    blocked.script = script;
+    [blocked setBusy:YES];
+    NSString *padding = [@"x" stringByPaddingToLength:1024 * 1024 withString:@"x" startingAtIndex:0];
+    [blocked launchWorkerWithRequest:@{@"operation": @"normalize", @"padding": padding} isDryRun:NO python:@"/bin/sh"];
+    Check(blocked.activeTask.running, @"launch returns while the worker is alive and not reading its full stdin pipe");
+    [blocked cancelTask:nil];
+    WaitForWorker(blocked);
+    Check(blocked.didCancel && !blocked.presentedResult && !blocked.presentedError,
+        @"cancellation interrupts a worker before it reads its request without a pipe error alert");
+
+    StreamDelegate *race = StreamApp();
+    UnreapedTask *unreaped = [UnreapedTask new];
+    race.activeTask = unreaped;
+    NSUInteger generation = race.workerLaunchGeneration;
+    [race cancelTask:nil];
+    [race handleWorkerRequestWriteError:@"broken pipe" task:unreaped generation:generation];
+    Check(unreaped.terminateCalled && unreaped.running && !race.workerProtocolError,
+        @"cancel intent suppresses a write error even before NSTask reaps the child");
+    race.terminationPending = YES;
+    [race handleWorkerRequestWriteError:@"broken pipe" task:unreaped generation:race.workerLaunchGeneration];
+    Check(!race.workerProtocolError, @"quit intent suppresses a write error from its terminating worker");
+    race.terminationPending = NO;
+    unreaped.terminateCalled = NO;
+    [race handleWorkerRequestWriteError:@"broken pipe" task:unreaped generation:race.workerLaunchGeneration];
+    Check([race.workerProtocolError isEqual:@"broken pipe"] && unreaped.terminateCalled,
+        @"a current uncancelled request write failure still terminates and reports its worker");
+    race.activeTask = nil;
 }
 
 static void SaveWindowImage(TestDelegate *app, NSString *path) {
@@ -1262,6 +1384,13 @@ int main(int argc, const char *argv[]) {
             @"original_lufs": @"-11.00", @"original_tp": @"-0.50",
             @"resulting_lufs": @"-14.01", @"resulting_tp": @"-3.51"}}];
         Check([app.fileList[0].gain isEqual:@"-3.00"] && [app.fileList[0].lufs isEqual:@"-14.01"], @"actual result replaces stale preview");
+        [app handleFileDone:@{@"row": @{@"input_path": path, @"status": @"FAILED",
+            @"output_path": @"/unpublished/candidate.mp3", @"original_lufs": @"-11.00", @"original_tp": @"-0.50",
+            @"resulting_lufs": @"-14.01", @"resulting_tp": @"-3.51"}}];
+        Check([app.fileList[0].lufs isEqual:@"-11.00"] && [app.fileList[0].truePeak isEqual:@"-0.50"] &&
+            !app.fileList[0].outputPath.length && !app.fileList[0].resultingLufs.length &&
+            [app.fileList[0].publishedOutputPath isEqual:output], @"failed candidates do not replace source measurements or earlier verified output links");
+        [app handleFileDone:@{@"row": @{@"input_path": path, @"status": @"NORMALIZED", @"output_path": output}}];
         [app cancelCompleted];
         Check(!app.openOutputBtn.hidden && [app.outputRoot isEqual:root] && [app.fileList[0].outputPath isEqual:output], @"cancel preserves output access");
         NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSMakePoint(1, 1)

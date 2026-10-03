@@ -93,7 +93,7 @@ rm -rf "$ICONSET"
 # Compile the native drop-target executable.
 echo "==> Compiling native app executable"
 clang -framework AppKit -framework Foundation -framework UniformTypeIdentifiers -framework UserNotifications -framework QuartzCore \
-      -fobjc-arc -Wall -Wextra -O2 -o "$MACOS/LUFSpot" "$SCRIPT_DIR/main.m"
+      -mmacosx-version-min=11.0 -fobjc-arc -Wall -Wextra -O2 -o "$MACOS/LUFSpot" "$SCRIPT_DIR/main.m"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
