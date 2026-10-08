@@ -1142,6 +1142,15 @@ static NSDictionary *TestSelected(NSString *root) {
     [renderSelection addIndex:4];
     [app.tableView selectRowIndexes:renderSelection byExtendingSelection:NO];
     app.openOutputBtn.hidden = NO;
+    NSTableColumn *statusColumn = [app.tableView tableColumnWithIdentifier:@"status"];
+    NSRect tooltipRect = NSZeroRect;
+    NSString *statusTooltip = [app tableView:app.tableView toolTipForCell:statusColumn.dataCell rect:&tooltipRect
+        tableColumn:statusColumn row:2 mouseLocation:NSZeroPoint];
+    Check([statusTooltip hasPrefix:LUFSpotStatusLabel(@"NORMAL")],
+        @"status tooltip includes the complete status when its column is offscreen");
+    Check([app tableView:app.tableView toolTipForCell:statusColumn.dataCell rect:&tooltipRect
+        tableColumn:statusColumn row:-1 mouseLocation:NSZeroPoint] == nil,
+        @"status tooltip ignores invalid rows");
     for (NSNumber *dark in @[@NO, @YES]) {
         app.window.appearance = [NSAppearance appearanceNamed:dark.boolValue ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
         [app.window setFrame:[app.window frameRectForContentRect:NSMakeRect(100, 100, 580, 480)] display:YES];

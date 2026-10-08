@@ -2,11 +2,11 @@
 """
 Property-based tests for LUFSpot core algorithm.
 
-These tests use Hypothesis to verify invariants that must hold
-for ALL valid inputs, not just hand-picked examples.
+These tests use Hypothesis to sample valid inputs and check gain-selection
+invariants. Explicit examples retain known boundary cases.
 
 Run with: pytest tests/test_properties.py -v --tb=short
-Mark as @pytest.mark.slow for selective execution.
+The property-test classes use pytest's slow marker.
 """
 
 from __future__ import annotations

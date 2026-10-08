@@ -22,10 +22,11 @@
   canonical path, size, nanosecond mtime, SHA-256, complete analysis, and probe
   data. Never reuse it without revalidating the fingerprint.
 - `backend/lufspot_worker.py`, the private worker, accepts one versioned JSON
-  request on stdin and emits versioned JSON Lines on stdout, ending with exactly
-  one `result` or `fatal_error`. Stderr is diagnostic-only. AppKit must use
-  returned `input_path`/`output_path` mappings rather than reconstructing
-  destinations. Protocol version 4 audio requests accept `target_lufs`, defaulting
+  request on stdin and emits versioned JSON Lines on stdout. Normal completion
+  ends with exactly one `result` or `fatal_error`; signal cancellation cleans up
+  and terminates by that signal without a terminal event. Stderr is
+  diagnostic-only. AppKit must use returned `input_path`/`output_path` mappings
+  rather than reconstructing destinations. Protocol version 4 audio requests accept `target_lufs`, defaulting
   to -14 when omitted. Measurements in the version 1 cache remain target-independent.
 - Internal CSV/JSON status codes are stable. Translate them only at the UI edge.
 

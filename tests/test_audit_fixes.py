@@ -1,4 +1,4 @@
-"""Adversarial regressions for confirmed repository-audit findings."""
+"""Regressions for input stability, metadata preservation, and cleanup."""
 
 import errno
 import os

@@ -1,10 +1,10 @@
 #!/bin/bash
-# Builds LUFSpot.app — a tiny native macOS drop-target app.
+# Builds the local LUFSpot.app development bundle.
 #
 # The app executable is a small Objective-C / AppKit program (app/main.m)
 # that shows a "drop here" window when opened directly, accepts file/folder
 # drops on the app icon or inside the window, and runs the bundled Python
-# backend. No Electron, no web UI, no large framework.
+# backend.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
@@ -157,7 +157,8 @@ plutil -replace CFBundleShortVersionString -string "$VERSION" "$CONTENTS/Info.pl
 test -f "$CONTENTS/Resources/appicon.icns"
 test -d "$VENDOR/mutagen"
 
-# Ad-hoc sign so local launches are not quarantined (no Apple ID required).
+# Ad-hoc sign and verify the local development bundle. This does not provide
+# Developer ID verification, notarization, or remove download quarantine.
 if command -v codesign >/dev/null 2>&1; then
   echo "==> Ad-hoc signing"
   find "$APP" -type d -name __pycache__ -prune -exec rm -rf {} +

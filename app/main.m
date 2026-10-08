@@ -8,7 +8,7 @@
 //    * offers an "Add More\u2026" action for files and folders,
 //    * lets the user analyze to preview changes, then normalize them.
 //
-//  No Electron, no web view, no extra framework beyond AppKit.
+//  The UI uses AppKit; the Python worker owns audio processing.
 //
 #import <Cocoa/Cocoa.h>
 #import <signal.h>
@@ -2507,11 +2507,13 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     (void)tableView;
     (void)cell;
     (void)rect;
-    (void)tableColumn;
     (void)mouseLocation;
     if (row < 0 || row >= (NSInteger)self.filteredFileList.count) return nil;
     FileEntry *entry = self.filteredFileList[(NSUInteger)row];
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if ([tableColumn.identifier isEqualToString:@"status"]) {
+        [parts addObject:LUFSpotStatusLabel(entry.status)];
+    }
     if (entry.reason.length) [parts addObject:entry.reason];
     if (entry.warnings.length) [parts addObject:entry.warnings];
     NSString *tooltip = [parts componentsJoinedByString:@"\n"];

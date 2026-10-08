@@ -100,7 +100,7 @@ REENCODE_ABS_TOL = 1e-6
 REENCODE_REL_TOL = 1e-4
 REENCODE_CHUNK_SAMPLES = 65536
 
-# Bitrate verification: lossless gain must not change bitstream at all.
+# Bitrate verification: gain changes must preserve bitrate and frame count.
 # Use 0 tolerance + frame count check for robustness against ffprobe variance.
 BITRATE_TOL_BPS = 0
 
@@ -361,20 +361,14 @@ def _safe_int(val):
 def _round_half_away_from_zero(x):
     """Deterministic rounding: round-half-away-from-zero (not banker's rounding).
 
-    Python's round() uses round-half-to-even (banker's rounding), which can
-    produce non-deterministic results for values exactly halfway between steps
-    (e.g., -0.5 rounds to 0 instead of -1). This function ensures consistent
-    behavior for gain step calculation.
+    Python's round() uses round-half-to-even, so round(-0.5) returns 0.
+    Gain selection instead rounds halfway values away from zero.
     """
     return int(x + 0.5) if x >= 0 else int(x - 0.5)
 
 
 def _probe_all(path, tools):
-    """One ffprobe call returning codec, sample_rate, bit_rate, tags, artwork.
-
-    Replaces the previous pattern of separate _probe_audio / _format_tags /
-    _has_artwork calls, each of which spawned its own ffprobe process.
-    """
+    """Return codec, sample rate, bitrate, duration, tags, and artwork presence."""
     cmd = [
         tools["ffprobe"], "-v", "error",
         "-show_entries", "stream=codec_name,sample_rate,bit_rate,codec_type,disposition,attached_pic:format=duration:format_tags",
@@ -741,7 +735,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
             warnings=warnings,
         )
 
-     # Bound the requested gain so a pathological file cannot drive mp3rgain
+    # Bound the requested gain so a pathological file cannot drive mp3rgain
     # into clamping/wrapping surprises.
     desired = ideal
     if desired > MAX_STEPS * STEP_DB:
@@ -908,10 +902,10 @@ def _copy_input(src, dst):
 
 
 def apply_lossless_gain(src, dst, steps, tools):
-    """Copy src -> dst (atomic), then apply `steps` MP3 gain steps losslessly.
+    """Prepare a gain-adjusted candidate without modifying the source.
 
-    The source is never touched. A temporary file is used and only renamed
-    into place on success.
+    Replace the caller-owned candidate at dst only after mp3rgain succeeds.
+    The caller must verify the candidate before publishing it.
     """
     _check_cancelled()
     dst_dir = os.path.dirname(dst) or "."
@@ -1226,9 +1220,8 @@ def _compare_id3_frames(original, result):
 def verify(original, result, plan, tools, original_probe=None):
     """Run all post-change checks. Returns (ok, checks_dict).
 
-    Uses ``_probe_all`` for a single ffprobe call per file instead of
-    the previous 3-4 separate calls.  If *original_probe* is provided (from
-    an earlier ``analyze()`` call), re-probing the original is skipped.
+    If *original_probe* is provided from analysis, reuse it for the original
+    file's format checks. Probe and measure the candidate independently.
     """
     checks = {}
 
@@ -1324,7 +1317,7 @@ def _blank_row(input_path, output_path, target_lufs=TARGET_LUFS):
         "ideal_gain_db": "",
         "peak_limited_max_gain_db": "",
         "actual_mp3_gain_db": "",
-         "resulting_lufs": "",
+        "resulting_lufs": "",
         "resulting_tp": "",
         "status": "",
         "reason": "",

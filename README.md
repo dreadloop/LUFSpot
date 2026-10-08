@@ -1,33 +1,36 @@
 # LUFSpot
 
-LUFSpot is a small native macOS utility for making MP3 Local Files feel closer
-to Spotify's Normal playback level. Drop MP3 files or folders, review the safe
-lossless gain changes, and create verified copies without re-encoding.
+LUFSpot is a native macOS utility that adjusts MP3 loudness without re-encoding.
+Drop MP3 files or folders, review the planned lossless gain changes, and create
+verified copies. Originals are never modified.
 
 LUFSpot defaults to approximately **-14 LUFS**. The main-window **Target Volume**
 control accepts **-30 to -5 LUFS**, with up to one decimal place, and remembers
 the last valid target across launches. LUFSpot allows boosts only when the
 measured result remains at or below **-1 dBTP**. The default target and peak
-ceiling are practical Spotify-like values, not a guarantee of identical playback:
-Spotify does not publish a stable Local Files normalization contract.
+ceiling approximate [Spotify's Normal setting](https://support.spotify.com/us/artists/article/loudness-normalization/).
+LUFSpot processes each file independently and does not control Spotify playback.
+It also works with MP3s used in other players.
 
 ## Install
 
 LUFSpot v1 is a locally built utility. It is not notarized or distributed with
-a private Python runtime.
+a bundled Python runtime.
 
-Requirements: macOS 11 or later, Python 3.10 or newer with pip, Homebrew, and
-Xcode Command Line Tools. Setup
-installs ffmpeg, mp3rgain, and librsvg (used to build the application icon).
+Build requirements are Python 3.10 or newer with pip, Homebrew, and Xcode Command
+Line Tools. The app has a macOS 11 deployment target; the selected Python and
+Homebrew packages must also support your macOS version. Older macOS versions
+and Intel Macs have not been validated for distribution.
+Setup installs ffmpeg, mp3rgain, and librsvg (used to build the application icon).
 
 ```sh
 ./setup.sh
 ```
 
 The setup script installs ffmpeg/mp3rgain when missing, bundles the pinned
-Mutagen metadata verifier, builds the native app, and ad-hoc signs it. If
-Gatekeeper blocks the locally built app, right-click `LUFSpot.app` and choose
-Open.
+Mutagen metadata verifier, builds the native app, and ad-hoc signs it. This is a
+development build. Ad-hoc signing does not provide Developer ID verification or
+notarization for downloaded apps.
 
 ## Use
 
@@ -142,6 +145,8 @@ and the row menu.
   suffix; a forced termination can leave temporary files for manual review.
 
 Every completed normalization attempts to write a collision-resistant CSV report.
+Reports contain full input and output paths. Redact those paths before sharing
+a report or a screenshot of file details.
 Reports are published atomically after writing completes; a failed write leaves
 no partial final report, and an existing file at the report path is never replaced.
 Only published outputs have an `output_path` and post-processing measurements;
@@ -163,6 +168,8 @@ into concise user-facing labels.
 ## Development
 
 ```sh
+python3 -m venv .venv
+source .venv/bin/activate
 python3 -m pip install -e '.[dev]'
 make check             # lint, types, fast tool-free tests
 make test-integration  # real ffmpeg/mp3rgain tests
@@ -197,3 +204,11 @@ See `AGENTS.md` for invariants and safe agentic-development guidance.
 LUFSpot stores settings in macOS user defaults and writes only the outputs and
 reports the user requests. It has no analytics or network service; setup/build
 may access package repositories to install declared dependencies.
+
+## License
+
+LUFSpot's source is available under the [MIT license](LICENSE).
+[Mutagen](https://mutagen.readthedocs.io/en/latest/) uses GPL-2.0-or-later.
+The external audio tools retain their own licenses. LUFSpot's MIT license does
+not replace dependency licenses; distributing a bundled app requires their
+notices and any required corresponding source.
