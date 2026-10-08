@@ -16,7 +16,7 @@
 #   make install-dev   # Install dev dependencies
 #   make clean         # Clean test artifacts
 
-.PHONY: help test test-fast test-integration test-properties test-all cov lint fmt typecheck mutate check install-dev clean
+.PHONY: help test test-fast test-integration test-properties test-all cov lint fmt typecheck mutate check publish-check install-dev clean
 
 # Default target
 help:
@@ -38,6 +38,7 @@ help:
 	@echo ""
 	@echo "Combined:"
 	@echo "  make check             - lint + typecheck + test-fast"
+	@echo "  make publish-check     - full tests, native compile, local app build, whitespace"
 	@echo ""
 	@echo "Setup:"
 	@echo "  make install-dev       - Install dev dependencies"
@@ -95,6 +96,14 @@ mutate:
 
 # Combined check
 check: lint typecheck test-fast
+
+# Local source-publication checks. This builds the existing development app;
+# it does not certify a distributable app or upload anything.
+publish-check: lint typecheck test-all
+	clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror app/main.m
+	bash app/build_app.sh
+	git diff --check
+	@echo "Local checks passed. Review history, licenses, and packaging before publishing."
 
 # ---------------------------------------------------------------------------
 # Setup

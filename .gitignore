@@ -10,6 +10,11 @@ __pycache__/
 htmlcov/
 .coverage
 .DS_Store
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
 
 # Temp files from crash/interrupt
 *.lufspot_tmp
@@ -18,6 +23,10 @@ htmlcov/
 # Environment / secrets
 .env
 .env.*
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
 
 # Logs
 *.log
