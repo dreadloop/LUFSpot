@@ -29,6 +29,24 @@ MACOS="$CONTENTS/MacOS"
 RES="$CONTENTS/Resources/lufspot"
 VENDOR="$RES/vendor"
 
+for tool in clang rsvg-convert iconutil xcrun; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "error: required build tool is missing: $tool. See README.md." >&2
+    exit 1
+  fi
+done
+if ! xcrun --show-sdk-path >/dev/null 2>&1; then
+  echo "error: Xcode Command Line Tools are required. Run xcode-select --install." >&2
+  exit 1
+fi
+ICONSET=""
+ASSET_TMP=""
+cleanup_assets() {
+  if [ -n "$ICONSET" ]; then rm -rf "$ICONSET"; fi
+  if [ -n "$ASSET_TMP" ]; then rm -rf "$ASSET_TMP"; fi
+}
+trap cleanup_assets EXIT
+
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RES"
 

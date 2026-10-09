@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "lufspot"
 version = "1.0.0"
-description = "MP3 loudness normalizer for Spotify Local Files"
+description = "MP3 loudness normalizer that creates verified copies without re-encoding"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -21,6 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Multimedia :: Sound/Audio",
 ]
 
@@ -50,15 +51,11 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "-ra --tb=short -q"
+addopts = "-ra --tb=short -q --strict-markers"
 markers = [
     "unit: fast tests that don't require external tools (ffmpeg, mp3rgain)",
     "integration: tests that require ffmpeg and mp3rgain",
     "slow: property-based tests, mutation tests, or stress tests",
-]
-filterwarnings = [
-    "ignore::DeprecationWarning",
-    "ignore::pytest.PytestUnraisableExceptionWarning",
 ]
 # Optional pytest CLI flags (not enabled by addopts):
 # -n auto uses all cores

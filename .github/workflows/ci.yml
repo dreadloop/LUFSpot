@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,7 +34,7 @@ jobs:
         run: python3 -I -c 'import backend.lufspot_core'
       - run: git show --format= --check --diff-merges=first-parent HEAD
       - run: make lint
-      - run: python3 -m mypy backend
+      - run: make typecheck
       - run: make test-fast
       - run: clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror app/main.m
       - run: clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -DLUFSPOT_BUNDLED_RUNTIME=1 app/main.m

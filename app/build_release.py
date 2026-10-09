@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import copy
 import fcntl
 import gzip
 import hashlib
@@ -13,6 +14,7 @@ import os
 import pathlib
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import tarfile
@@ -66,7 +68,7 @@ def digest(path: pathlib.Path) -> str:
 def fetch(spec: dict, cache: pathlib.Path) -> pathlib.Path:
     """Verify cached files too; never execute or unpack an unchecked download."""
     expected = spec["sha256"]
-    destination = cache / expected
+    destination: pathlib.Path = cache / expected
     if not destination.exists():
         request = urllib.request.Request(spec["url"], headers={"User-Agent": "LUFSpot-local-build"})
         temporary = cache / (expected + ".part")
@@ -105,8 +107,20 @@ def extract(archive: pathlib.Path, destination: pathlib.Path) -> None:
                     target = destination / member.linkname
                 if not target.resolve().is_relative_to(destination.resolve()):
                     raise ValueError(f"Archive link escapes extraction directory: {member.name}")
-        # Checks above also support the Python 3.10 development toolchain.
-        tar.extractall(destination)
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(destination, filter="data")
+        else:
+            # Older Python 3.10 builds lack data_filter. Apply equivalent path
+            # and permission restrictions at extraction time, after each link.
+            for member in tar.getmembers():
+                target = destination / member.name
+                if not target.resolve().is_relative_to(destination.resolve()):
+                    raise ValueError(f"Archive path escapes extraction directory: {member.name}")
+                member = copy.copy(member)
+                member.mode &= 0o755
+                member.uid, member.gid = os.getuid(), os.getgid()
+                member.uname = member.gname = ""
+                tar.extract(member, destination)
 
 
 def run(
@@ -122,10 +136,17 @@ def run(
         subprocess.run(command, cwd=cwd, check=True)
 
 
-def prune_runtime(runtime: pathlib.Path) -> None:
+def python_minor(lock: dict) -> str:
+    version = lock["python"]["version"]
+    if not isinstance(version, str) or not re.fullmatch(r"3\.\d+\.\d+", version):
+        raise ValueError("Release Python version must be a major.minor.patch string")
+    return version.rsplit(".", 1)[0]
+
+
+def prune_runtime(runtime: pathlib.Path, minor: str = "3.13") -> None:
     for name in ("include", "share", "lib/pkgconfig"):
         shutil.rmtree(runtime / name, ignore_errors=True)
-    library = runtime / "lib/python3.13"
+    library = runtime / f"lib/python{minor}"
     unused = [library / n for n in ("test", "ensurepip", "idlelib", "tkinter", "turtledemo")]
     unused.extend((library / "site-packages").glob("pip*"))
     unused.extend(library.glob("config-*"))
@@ -145,7 +166,7 @@ def prune_runtime(runtime: pathlib.Path) -> None:
     for path in runtime.rglob("*.pyc"):
         path.unlink()
     for path in (runtime / "bin").iterdir():
-        if path.name != "python3.13":
+        if path.name not in (f"python{minor}", "python3"):
             path.unlink()
 
 
@@ -220,7 +241,11 @@ def rust_sources(
             for member in found:
                 output = directory / pathlib.PurePosixPath(member.name).relative_to(name)
                 output.parent.mkdir(parents=True, exist_ok=True)
-                output.write_bytes(tar.extractfile(member).read())
+                content = tar.extractfile(member)
+                if content is None:
+                    raise RuntimeError(f"Cannot read license: {member.name}")
+                with content:
+                    output.write_bytes(content.read())
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(collect, specs))
@@ -278,7 +303,7 @@ def source_archive(directory: pathlib.Path, output: pathlib.Path) -> None:
 
 def sign(app: pathlib.Path) -> None:
     framework = app / "Contents/Frameworks/Python.framework"
-    framework_binary = framework / "Versions/3.13/Python"
+    framework_binary = (framework / "Versions/Current/Python").resolve()
     for path in sorted(app.rglob("*")):
         if path.is_file() and not path.is_symlink():
             with path.open("rb") as stream:
@@ -345,6 +370,7 @@ def build(jobs: int) -> None:
             shutil.copy2(file, target)
         lock_file = snapshot / "app/release-dependencies.json"
         lock = json.loads(lock_file.read_text())
+        minor = python_minor(lock)
         if (lock["schema_version"], lock["architecture"], lock["minimum_macos"]) != (
             1,
             "arm64",
@@ -371,15 +397,15 @@ def build(jobs: int) -> None:
         notices = contents / "Resources/Licenses"
         notices.mkdir(parents=True)
         framework = contents / "Frameworks/Python.framework"
-        runtime = framework / "Versions/3.13"
+        runtime = framework / f"Versions/{minor}"
         unpacked = work / "unpacked-python"
         unpacked.mkdir()
         extract(downloaded["python"]["runtime"], unpacked)
         runtime.parent.mkdir(parents=True)
         shutil.move(unpacked / "python", runtime)
-        prune_runtime(runtime)
-        (runtime / "lib/libpython3.13.dylib").rename(runtime / "Python")
-        (runtime / "lib/libpython3.13.dylib").symlink_to("../Python")
+        prune_runtime(runtime, minor)
+        (runtime / f"lib/libpython{minor}.dylib").rename(runtime / "Python")
+        (runtime / f"lib/libpython{minor}.dylib").symlink_to("../Python")
         (runtime / "Resources").mkdir()
         with (runtime / "Resources/Info.plist").open("wb") as stream:
             plistlib.dump(
@@ -391,10 +417,10 @@ def build(jobs: int) -> None:
                 },
                 stream,
             )
-        (framework / "Versions/Current").symlink_to("3.13")
+        (framework / "Versions/Current").symlink_to(minor)
         (framework / "Python").symlink_to("Versions/Current/Python")
         (framework / "Resources").symlink_to("Versions/Current/Resources")
-        python = runtime / "bin/python3.13"
+        python = runtime / f"bin/python{minor}"
         python_licenses(downloaded["python"]["metadata"], notices / "Python")
 
         vendor = contents / "Resources/lufspot/vendor"
@@ -435,7 +461,10 @@ def build(jobs: int) -> None:
         mp3_dir = work / "mp3rgain"
         mp3_dir.mkdir()
         extract(downloaded["mp3rgain"]["binary"], mp3_dir)
-        binary = next(mp3_dir.rglob("mp3rgain"))
+        binaries = [path for path in mp3_dir.rglob("mp3rgain") if path.is_file()]
+        if len(binaries) != 1:
+            raise RuntimeError("mp3rgain archive must contain exactly one executable")
+        binary = binaries[0]
         run(["lipo", str(binary), "-thin", "arm64", "-output", str(tools / "mp3rgain")])
         mp3_source = work / "mp3rgain-source"
         mp3_source.mkdir()
@@ -466,9 +495,19 @@ def build(jobs: int) -> None:
         shutil.copytree(notices, sources / "Licenses")
         print("Signing locally and testing the relocated bundle...", flush=True)
         sign(app)
-        run([str(python), "-I", "-B", str(snapshot / "tools/verify_release.py"), str(app)])
         archive = work / "LUFSpot-sources.tar.gz"
         source_archive(sources, archive)
+        run(
+            [
+                str(python),
+                "-I",
+                "-B",
+                str(snapshot / "tools/verify_release.py"),
+                str(app),
+                "--sources",
+                str(archive),
+            ]
+        )
         publish_local(app, archive, dist)
         print(f"Built {dist / 'LUFSpot.app'}\nSource companion: {dist / archive.name}")
 
@@ -490,7 +529,16 @@ def main() -> None:
             except BlockingIOError as exc:
                 raise RuntimeError("Another release build is running") from exc
             build(args.jobs)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        KeyError,
+        TypeError,
+        tarfile.TarError,
+        zipfile.BadZipFile,
+        subprocess.SubprocessError,
+    ) as exc:
         parser.exit(1, f"Release build failed: {exc}\n")
 
 

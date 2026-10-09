@@ -25,6 +25,9 @@ def elapsed(callable_):
 
 def main():
     tools = C.find_tools()
+    ffmpeg = tools["ffmpeg"]
+    environment = tools["env"]
+    assert isinstance(ffmpeg, str) and isinstance(environment, dict)
     duration_seconds = 30
     with tempfile.TemporaryDirectory(prefix="lufspot_bench_") as temp:
         root = Path(temp)
@@ -33,14 +36,14 @@ def main():
             source = root / f"track_{index}.mp3"
             subprocess.run(
                 [
-                    tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                     "-f", "lavfi", "-i",
                     f"sine=frequency=440:duration={duration_seconds}:sample_rate=44100",
                     "-af", f"volume={volume}", "-c:a", "libmp3lame", "-b:a", "192k",
                     str(source),
                 ],
                 check=True,
-                env=tools["env"],
+                env=environment,
             )
             sources.append(str(source))
 

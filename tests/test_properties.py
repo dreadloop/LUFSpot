@@ -6,14 +6,17 @@ These tests use Hypothesis to sample valid inputs and check gain-selection
 invariants. Explicit examples retain known boundary cases.
 
 Run with: pytest tests/test_properties.py -v --tb=short
-The property-test classes use pytest's slow marker.
+Only audio integration property tests use pytest's slow marker.
 """
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
 import lufspot_core as C
 import pytest
-from hypothesis import HealthCheck, assume, example, given, settings
+from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 # ---------------------------------------------------------------------------
@@ -53,7 +56,6 @@ def audio_analysis_strategy(draw):
 # Core invariant tests for choose_gain()
 # ---------------------------------------------------------------------------
 
-@pytest.mark.slow
 class TestChooseGainProperties:
     """Property-based tests for the gain selection algorithm."""
 
@@ -196,7 +198,6 @@ class TestChooseGainProperties:
 # Property tests for _round_half_away_from_zero
 # ---------------------------------------------------------------------------
 
-@pytest.mark.slow
 class TestRoundingProperties:
     """Test the deterministic rounding function."""
 
@@ -266,58 +267,61 @@ class TestIntegrationProperties:
         subprocess.run(cmd, check=True, env=tools["env"])
         return path
 
-    @settings(max_examples=10, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @settings(max_examples=10, deadline=None)
     @given(count=st.integers(1, 10))
-    def test_multiple_files_parallel_consistency(self, count, tools, temp_dir):
+    def test_multiple_files_parallel_consistency(self, count, tools):
         """Processing N files in parallel gives same result as serial."""
-        paths = [self._gen_mp3(tools, temp_dir, f"test_{i}.mp3", volume=0.3 + i * 0.05) for i in range(count)]
+        with tempfile.TemporaryDirectory(prefix="lufspot-property-") as temporary:
+            temp_dir = Path(temporary)
+            paths = [self._gen_mp3(tools, temp_dir, f"test_{i}.mp3", volume=0.3 + i * 0.05) for i in range(count)]
 
-        # Serial processing
-        serial_rows = []
-        for src in paths:
-            dst = temp_dir / f"serial_{src.name}"
-            row = C.process_file(str(src), str(dst), tools)
-            serial_rows.append(row)
+            # Serial processing
+            serial_rows = []
+            for src in paths:
+                dst = temp_dir / f"serial_{src.name}"
+                row = C.process_file(str(src), str(dst), tools)
+                serial_rows.append(row)
 
-        parallel_rows, _ = C.process_paths(
-            [str(src) for src in paths], tools, max_workers=4,
-            output_root=str(temp_dir / "parallel"),
-        )
+            parallel_rows, _ = C.process_paths(
+                [str(src) for src in paths], tools, max_workers=4,
+                output_root=str(temp_dir / "parallel"),
+            )
 
-        # Results should match (status, gain, resulting loudness)
-        assert len(serial_rows) == len(parallel_rows)
-        for s, p in zip(serial_rows, parallel_rows):
-            assert s["status"] != "FAILED", s
-            assert s["status"] == p["status"]
-            assert s["actual_mp3_gain_db"] == p["actual_mp3_gain_db"]
-            if s["resulting_lufs"] and p["resulting_lufs"]:
-                assert abs(float(s["resulting_lufs"]) - float(p["resulting_lufs"])) < 0.5
+            # Results should match (status, gain, resulting loudness)
+            assert len(serial_rows) == len(parallel_rows)
+            for s, p in zip(serial_rows, parallel_rows):
+                assert s["status"] != "FAILED", s
+                assert s["status"] == p["status"]
+                assert s["actual_mp3_gain_db"] == p["actual_mp3_gain_db"]
+                if s["resulting_lufs"] and p["resulting_lufs"]:
+                    assert abs(float(s["resulting_lufs"]) - float(p["resulting_lufs"])) < 0.5
 
-    @settings(max_examples=5, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @settings(max_examples=5, deadline=None)
     @given(iteration=st.integers(1, 5))
-    def test_idempotent_rerun_property(self, iteration, tools, temp_dir):
+    def test_idempotent_rerun_property(self, iteration, tools):
         """Re-processing an already-normalized file should be a no-op."""
-        src = self._gen_mp3(tools, temp_dir, f"idem_{iteration}.mp3", volume=0.5)
+        with tempfile.TemporaryDirectory(prefix="lufspot-property-") as temporary:
+            temp_dir = Path(temporary)
+            src = self._gen_mp3(tools, temp_dir, f"idem_{iteration}.mp3", volume=0.5)
 
-        # First pass
-        dst1 = temp_dir / f"pass1_{iteration}.mp3"
-        C.process_file(str(src), str(dst1), tools)
+            # First pass
+            dst1 = temp_dir / f"pass1_{iteration}.mp3"
+            C.process_file(str(src), str(dst1), tools)
 
-        # Second pass on output
-        dst2 = temp_dir / f"pass2_{iteration}.mp3"
-        row2 = C.process_file(str(dst1), str(dst2), tools)
+            # Second pass on output
+            dst2 = temp_dir / f"pass2_{iteration}.mp3"
+            row2 = C.process_file(str(dst1), str(dst2), tools)
 
-        # Second pass should be ALREADY_NORMAL (no change needed)
-        assert row2["status"] == "ALREADY_NORMAL"
-        # Output should not exist (idempotent: no rewrite)
-        assert not dst2.exists() or row2["actual_mp3_gain_db"] == "+0.00"
+            # Second pass should be ALREADY_NORMAL (no change needed)
+            assert row2["status"] == "ALREADY_NORMAL"
+            # Output should not exist (idempotent: no rewrite)
+            assert not dst2.exists() or row2["actual_mp3_gain_db"] == "+0.00"
 
 
 # ---------------------------------------------------------------------------
 # Regression property tests (specific bug patterns)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.slow
 class TestRegressionProperties:
     """Tests for specific regression patterns we want to prevent."""
 

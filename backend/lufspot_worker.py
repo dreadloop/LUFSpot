@@ -29,7 +29,13 @@ def _emit(operation: str, event_type: str, **fields: Any) -> None:
         "type": event_type,
         **fields,
     }
-    print(json.dumps(event, ensure_ascii=False), flush=True)
+    try:
+        print(json.dumps(event, ensure_ascii=False), flush=True)
+    except BrokenPipeError:
+        # The app has closed the protocol pipe. Unwind active work and owned
+        # candidates through the same cleanup path as signal cancellation.
+        C.cleanup_inflight_tmps(signum=C.signal.SIGTERM)
+        raise C.CancelledError() from None
 
 
 def _read_request(stream: TextIO) -> dict[str, Any]:
@@ -90,7 +96,12 @@ def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
                     or os.path.realpath(root) == os.path.realpath(path)
                     or os.path.isdir(path)):
                 raise RequestError("invalid content root for selected file")
-    return request
+    normalized_paths = [os.path.abspath(path) for path in paths]
+    if roots is not None and len(set(normalized_paths)) != len(set(paths)):
+        raise RequestError("selected paths must be unique after normalization")
+    return {**request, "paths": normalized_paths,
+            **({"content_roots": {os.path.abspath(path): root for path, root in roots.items()}}
+               if roots is not None else {})}
 
 
 def run(request: dict[str, Any]) -> int:
@@ -192,7 +203,8 @@ def run(request: dict[str, Any]) -> int:
     return 2 if counts.get("FAILED", 0) else 0
 
 
-def main() -> int:
+def _main() -> int:
+    """Return 0 on success, 2 for file failures, or 1 for a fatal request error."""
     operation = "unknown"
     try:
         request = _read_request(sys.stdin)
@@ -200,15 +212,20 @@ def main() -> int:
         if isinstance(candidate_operation, str):
             operation = candidate_operation
         return run(request)
-    except C.CancelledError:
-        C._finish_cancellation()
-        return 1
     except (RequestError, C.ToolError) as exc:
         _emit(operation, "fatal_error", error=str(exc))
         return 1
     except Exception as exc:  # noqa: BLE001 - worker must terminate with one structured error
         print(f"worker failure: {exc}", file=sys.stderr)
         _emit(operation, "fatal_error", error=str(exc))
+        return 1
+
+
+def main() -> int:
+    try:
+        return _main()
+    except C.CancelledError:
+        C._finish_cancellation()
         return 1
 
 

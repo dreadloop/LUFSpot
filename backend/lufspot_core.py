@@ -17,10 +17,10 @@ Hard requirements honoured here:
 
 Performance notes:
   * File analysis and processing use concurrent.futures.ThreadPoolExecutor
-    for parallelism. Since all heavy work is subprocess-based (which releases
-    the GIL), threads provide true parallel speedup on multi-core machines.
-  * A single _probe_all() call replaces what used to be 3-4 separate ffprobe
-    invocations per file during verification.
+    for parallelism. Audio tools run outside the GIL; decoded sample comparison
+    still runs in Python. Worker count is bounded to limit resource contention.
+  * _probe_all() consolidates format and metadata probes. Frame counts require
+    separate probes during verification.
   * The re-encode check decodes full files at native sample rate using chunked
     streaming (64K-sample chunks) to compare every sample against the expected
     gain factor, with bounded memory.
@@ -170,7 +170,6 @@ def resolve_status(
           Preview: READY, CAP_READY, CAP_NORMAL, NORMAL
           Apply:   NORMALIZED, CAP_NORMALIZED, ALREADY_CAP_NORMAL, ALREADY_NORMAL
           Failure: FAILED
-          Skip:    SKIPPED_NOT_MP3, SKIPPED_NOT_FOUND
     """
     if phase == "apply":
         if not apply_ok:
@@ -300,7 +299,13 @@ def _start_process(cmd, **kwargs):
 
 
 def _stop_process(proc):
-    # Each tool owns a process group, including any children it launches.
+    """Stop and reap a live tool without signalling a reaped process ID."""
+    if proc.poll() is not None:
+        proc.wait()
+        with _process_lock:
+            _active_processes.discard(proc)
+        return
+    # Each live tool owns a process group, including children it launches.
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -314,18 +319,16 @@ def _stop_process(proc):
     try:
         proc.wait(timeout=0.5)
     except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except PermissionError:
-        # macOS can deny a group signal after its last live member exits.
-        # Reap our child before treating that denial as completed cleanup;
-        # a denial for a still-running child remains an error.
-        if proc.poll() is None:
-            raise
-    proc.wait()
+        # A timed-out wait has not reaped the group leader, so its PID still
+        # belongs to this tool. Do not signal a group after a successful wait.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if proc.poll() is None:
+                raise
+        proc.wait()
     with _process_lock:
         _active_processes.discard(proc)
 
@@ -627,7 +630,7 @@ def validate_analysis_cache_document(cache):
     return True
 
 
-def cached_analysis_for(path, cache):
+def cached_analysis_for(path, cache, *, current_fingerprint=None):
     """Return cached analysis only when the current input is byte-identical."""
     if not isinstance(cache, dict):
         return None
@@ -645,7 +648,7 @@ def cached_analysis_for(path, cache):
                 or fingerprint.get("size") != stat.st_size
                 or fingerprint.get("mtime_ns") != stat.st_mtime_ns):
             return None
-        if fingerprint != input_fingerprint(path):
+        if fingerprint != (current_fingerprint if current_fingerprint is not None else input_fingerprint(path)):
             return None
     except (OSError, ToolError):
         return None
@@ -720,11 +723,13 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
         warnings = []
         if ideal > 0:
             warnings.append("silent or degenerate audio; cannot measure true peak, boost rejected")
+        steps = 0 if ideal >= 0 else _target_gain_steps(ideal)
         return GainPlan(
             ideal_gain_db=ideal,
             peak_limited_max_db=0.0,
-            steps=0 if ideal >= 0 else _target_gain_steps(ideal),
-            internal_status="PEAK_LIMITED" if ideal > 0 else "NORMALIZED",
+            steps=steps,
+            internal_status=("PEAK_LIMITED" if ideal > 0 else
+                             "ALREADY_OPTIMAL" if steps == 0 else "NORMALIZED"),
             reason="silent or degenerate audio; cannot measure true peak",
             warnings=warnings,
         )
@@ -1069,7 +1074,7 @@ def _get_sample_rate(path, tools):
     return int(out.splitlines()[0])
 
 
-def no_reencode_detected(original, result, expected_gain_db, tools, duration=None):
+def no_reencode_detected(original, result, expected_gain_db, tools, duration=None, *, sample_rates=None):
     """Confirm the change is pure multiplicative gain, i.e. no re-encode.
 
     Returns True if no re-encode detected, False if re-encode detected,
@@ -1079,10 +1084,13 @@ def no_reencode_detected(original, result, expected_gain_db, tools, duration=Non
     into memory. Compares at native sample rate (no resampling).
     """
     try:
-        orig_sr = _get_sample_rate(original, tools)
-        result_sr = _get_sample_rate(result, tools)
+        orig_sr, result_sr = sample_rates if sample_rates is not None else (
+            _get_sample_rate(original, tools), _get_sample_rate(result, tools),
+        )
         if orig_sr != result_sr:
             return False  # Sample rate change = re-encode
+        # This API accepts the nominal gain shown in reports. Recover the
+        # integer step count to compare the exact MP3 multiplier.
         g = 2 ** (expected_gain_db / STEP_DB / 4.0)
         sample_count = 0
         orig_stream = _decode_raw_stream(original, tools, duration=duration)
@@ -1263,7 +1271,7 @@ def verify(original, result, plan, tools, original_probe=None):
     a = analyze(result, tools, _probed_info=r_probe)
     checks["reanalyze_ok"] = a["ok"]
     if a["ok"]:
-        expected = plan["steps"] * STEP_DB
+        expected = plan["steps"] * EXACT_STEP_DB
         actual = a["integrated_lufs"] - plan["orig_lufs"]
         checks["gain_matches"] = abs(actual - expected) <= GAIN_TOL_DB
         if plan["steps"] > 0:
@@ -1291,11 +1299,12 @@ def verify(original, result, plan, tools, original_probe=None):
         checks["metadata_changed_frames"] = changed_frames
     else:
         checks["metadata_ok"] = False
-        checks["metadata_missing"] = ["metadata verifier unavailable"]
+        checks["metadata_missing_frames"] = ["metadata verifier unavailable"]
 
     reencode = no_reencode_detected(
         original, result, plan["steps"] * STEP_DB, tools,
         duration=_max_audio_duration(o_probe.get("duration"), r_probe.get("duration")),
+        sample_rates=(o_probe.get("sample_rate"), r_probe.get("sample_rate")),
     )
     checks["no_reencode"] = reencode is True
 
@@ -1368,7 +1377,7 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None, target_lufs=TARGET_
 
     try:
         before = input_fingerprint(src)
-        cached = cached_analysis_for(src, analysis_cache)
+        cached = cached_analysis_for(src, analysis_cache, current_fingerprint=before)
         a = dict(cached if cached else analyze(src, tools))
         if input_fingerprint(src) != before:
             raise ToolError("input changed during analysis")
@@ -1671,7 +1680,10 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
                 _done[0] += 1
                 cur = _done[0]
                 if on_progress:
-                    on_progress(cur, total, fp, "processing")
+                    try:
+                        on_progress(cur, total, fp, "processing")
+                    except Exception:  # Progress observers cannot change a file's outcome.
+                        pass
                 if on_result:
                     try:
                         on_result(row, cur, total)
@@ -1712,6 +1724,8 @@ def _build_destinations(paths, output_root=None, content_roots=None):
     *destinations* is a list of ``(src, dst)`` tuples with unique output
     paths.
     """
+    if content_roots is not None:
+        content_roots = {os.path.abspath(path): root for path, root in content_roots.items()}
     items, computed_output_root = _collect_items(paths, output_root)
     output_root = computed_output_root
     destinations = []
@@ -1719,6 +1733,8 @@ def _build_destinations(paths, output_root=None, content_roots=None):
     for fp, cr in items:
         _check_cancelled()
         if content_roots is not None:
+            if fp not in content_roots:
+                raise ToolError("content_roots must include every selected file")
             cr = content_roots[fp]
             if os.path.commonpath([os.path.realpath(fp), os.path.realpath(cr)]) != os.path.realpath(cr):
                 raise ToolError("input is outside its content root")
@@ -1739,9 +1755,9 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None,
     Returns (preview_rows, output_root) -- same layout as process_paths()
     but only runs analysis and gain selection (no file modification).
 
-    If *analysis_cache* is provided (a dict mapping input paths to
-    pre-computed analysis results from a prior dry-run), the expensive
-    ffmpeg analysis phase is skipped for cached files.
+    *analysis_cache* maps canonical input paths to fingerprinted entries
+    from a prior preview. Matching stat and SHA-256 checks are required
+    before reusing source measurements.
 
     If *output_root* is provided, it overrides the auto-computed output
     directory.
@@ -1768,9 +1784,9 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
       * Dropped files (or multiple items) are mirrored under
         <common parent>/Normalized Audio/, preserving relative layout.
 
-    If *analysis_cache* is provided (a dict mapping input paths to
-    pre-computed analysis results from a prior dry-run), the expensive
-    ffmpeg analysis phase is skipped for cached files.
+    *analysis_cache* maps canonical input paths to fingerprinted entries
+    from a prior preview. Matching stat and SHA-256 checks are required
+    before reusing source measurements.
 
     If *output_root* is provided, it overrides the auto-computed output
     directory.
@@ -1795,6 +1811,7 @@ REPORT_COLUMNS = [
 
 
 def write_csv(report_path, rows):
+    """Publish a complete, synced report without replacing an existing file."""
     temporary = None
     try:
         directory = os.path.dirname(report_path) or "."

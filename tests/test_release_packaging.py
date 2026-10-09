@@ -4,6 +4,7 @@ import importlib.util
 import io
 import pathlib
 import tarfile
+from types import SimpleNamespace
 
 import lufspot_core as C
 import pytest
@@ -178,3 +179,153 @@ def test_runtime_pruning_removes_development_and_tk_files_but_keeps_runtime(tmp_
         "lib/python3.13/json/__init__.py",
         "bin/python3.13",
     }
+
+
+@pytest.mark.parametrize("minor", ["3.13", "3.14"])
+def test_runtime_pruning_preserves_versioned_interpreter_and_stable_link(tmp_path, minor):
+    interpreter = tmp_path / f"bin/python{minor}"
+    interpreter.parent.mkdir()
+    interpreter.write_text("interpreter")
+    (interpreter.parent / "python3").symlink_to(interpreter.name)
+    library = tmp_path / f"lib/python{minor}"
+    (library / "test").mkdir(parents=True)
+    (library / "test/local.py").touch()
+    (library / "json").mkdir()
+    (library / "json/__init__.py").touch()
+    B.prune_runtime(tmp_path, minor)
+    assert interpreter.is_file()
+    assert (interpreter.parent / "python3").resolve() == interpreter
+    assert (library / "json/__init__.py").is_file()
+    assert not (library / "test").exists()
+    assert B.python_minor({"python": {"version": minor + ".1"}}) == minor
+
+
+@pytest.mark.parametrize("version", ["../3.13", "3.13", None, 3.13])
+def test_python_runtime_version_rejects_unsafe_or_incomplete_values(version):
+    with pytest.raises(ValueError, match="major.minor.patch"):
+        B.python_minor({"python": {"version": version}})
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_dependency_extraction_strips_special_and_writable_mode_bits(
+    tmp_path, monkeypatch, fallback
+):
+    if fallback:
+        monkeypatch.setattr(B, "tarfile", SimpleNamespace(open=tarfile.open))
+    archive = tmp_path / "dependency.tar"
+    with tarfile.open(archive, "w") as tar:
+        member = tarfile.TarInfo("tool")
+        member.mode = 0o6777
+        member.size = 7
+        tar.addfile(member, io.BytesIO(b"content"))
+    destination = tmp_path / "unpacked"
+    destination.mkdir()
+    B.extract(archive, destination)
+    assert (destination / "tool").read_bytes() == b"content"
+    assert (destination / "tool").stat().st_mode & 0o6022 == 0
+
+
+def test_release_verifier_requires_complete_license_inventory(tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "lufspot_verify_release",
+        pathlib.Path(__file__).resolve().parents[1] / "tools/verify_release.py",
+    )
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    names = [
+        "Mutagen.txt",
+        "mp3rgain.txt",
+        "GPL-3.0.txt",
+        "LUFSpot-MIT.txt",
+        "README.txt",
+        "FFmpeg/LICENSE.md",
+        "FFmpeg/COPYING.LGPLv2.1",
+        "FFmpeg/JPEG.txt",
+        "Python/LICENSE.txt",
+        "Python/PYTHON.json",
+        "Rust-crates/example/LICENSE-MIT",
+    ]
+    for name in names:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("license fixture")
+    verifier.inspect_licenses(tmp_path)
+    for name in names:
+        path = tmp_path / name
+        path.unlink()
+        with pytest.raises(RuntimeError, match="license"):
+            verifier.inspect_licenses(tmp_path)
+        path.write_text("license fixture")
+
+
+@pytest.mark.parametrize("damage", [None, "backend", "dependency", "missing_rust", "identity"])
+def test_source_companion_verification_requires_matching_anonymous_sources(tmp_path, damage):
+    import hashlib
+    import json
+
+    spec = importlib.util.spec_from_file_location(
+        "lufspot_verify_release",
+        pathlib.Path(__file__).resolve().parents[1] / "tools/verify_release.py",
+    )
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    app = tmp_path / "LUFSpot.app"
+    resources = app / "Contents/Resources"
+    (resources / "lufspot").mkdir(parents=True)
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    payload = b"synthetic dependency archive"
+    lock = {
+        name: {"source": {"sha256": hashlib.sha256(payload).hexdigest()}}
+        for name in ("mutagen", "ffmpeg", "mp3rgain")
+    }
+    lock_bytes = json.dumps(lock).encode()
+    (resources / "release-dependencies.json").write_bytes(lock_bytes)
+    files = {
+        "LUFSpot/app/release-dependencies.json": lock_bytes,
+        "mutagen.tar.gz": payload,
+        "ffmpeg.tar.xz": payload,
+        "mp3rgain.tar.gz": payload,
+    }
+    for name in ("lufspot_core.py", "lufspot_worker.py"):
+        (resources / "lufspot" / name).write_bytes(b"bundled source")
+        files[f"LUFSpot/backend/{name}"] = b"bundled source"
+    for name in (
+        "LUFSpot/app/build_release.py",
+        "LUFSpot/app/build_app.sh",
+        "LUFSpot/app/main.m",
+        "LUFSpot/tools/verify_release.py",
+        "LUFSpot/Makefile",
+        "README.txt",
+        "Licenses/README.txt",
+        "ffmpeg-configure.json",
+        "Rust-crates/example.crate",
+    ):
+        files[name] = b"fixture"
+    if damage == "backend":
+        files["LUFSpot/backend/lufspot_core.py"] = b"different code"
+    elif damage == "dependency":
+        files["ffmpeg.tar.xz"] = b"incorrect source"
+    elif damage == "missing_rust":
+        files.pop("Rust-crates/example.crate")
+    for name, value in files.items():
+        path = sources / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(value)
+    archive = tmp_path / "sources.tar.gz"
+    B.source_archive(sources, archive)
+    if damage == "identity":
+        with tarfile.open(archive) as tar:
+            entries = [
+                (member, tar.extractfile(member).read() if member.isfile() else None)
+                for member in tar
+            ]
+        with tarfile.open(archive, "w:gz") as tar:
+            for member, value in entries:
+                member.uname = "unexpected-builder"
+                tar.addfile(member, io.BytesIO(value) if value is not None else None)
+    if damage:
+        with pytest.raises(RuntimeError):
+            verifier.inspect_sources(app, archive)
+    else:
+        verifier.inspect_sources(app, archive)

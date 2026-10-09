@@ -21,6 +21,12 @@ if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) e
   exit 1
 fi
 
+# Fail before dependency installation when the native build tools are absent.
+if ! xcrun --find clang >/dev/null 2>&1 || ! xcrun --show-sdk-path >/dev/null 2>&1; then
+  echo "ERROR: Xcode Command Line Tools are required. Run xcode-select --install, then re-run setup." >&2
+  exit 1
+fi
+
 # 1. Homebrew must be present.
 if ! command -v brew >/dev/null 2>&1; then
   echo "ERROR: Homebrew is not installed." >&2

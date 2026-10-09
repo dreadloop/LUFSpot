@@ -18,6 +18,7 @@ import tempfile
 import threading
 import unittest
 import zlib
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -232,13 +233,13 @@ class TestIntegration(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "tagged.mp3")
         row = C.process_file(src, dst, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        if os.path.exists(dst):
-            self.assertTrue(C._probe_all(dst, self.tools)["has_artwork"],
-                            "artwork must be preserved")
-            tags = C._probe_all(dst, self.tools)["tags"]
-            self.assertEqual(tags.get("title"), "Héllo Wörld 🎵")
-            self.assertEqual(tags.get("artist"), "Artïst")
-            self.assertEqual(tags.get("album"), "Albüm (Vol.1)")
+        self.assertTrue(os.path.isfile(dst), row)
+        self.assertTrue(C._probe_all(dst, self.tools)["has_artwork"],
+                        "artwork must be preserved")
+        tags = C._probe_all(dst, self.tools)["tags"]
+        self.assertEqual(tags.get("title"), "Héllo Wörld 🎵")
+        self.assertEqual(tags.get("artist"), "Artïst")
+        self.assertEqual(tags.get("album"), "Albüm (Vol.1)")
 
     def test_mp3gain_preprocessed_delta(self):
         # Simulate a file previously modified by MP3Gain (mp3rgain -g).
@@ -249,13 +250,13 @@ class TestIntegration(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "pre.mp3")
         row = C.process_file(pre, dst, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        if os.path.exists(dst):
-            a_after = C.analyze(dst, self.tools)
-            applied = float(row["actual_mp3_gain_db"])
-            shift = a_after["integrated_lufs"] - a_before["integrated_lufs"]
-            self.assertAlmostEqual(shift, applied, delta=0.6)
-            # verify gain processing occurred
-            self.assertIsNotNone(row.get("actual_mp3_gain_db"))
+        self.assertTrue(os.path.isfile(dst), row)
+        a_after = C.analyze(dst, self.tools)
+        applied = float(row["actual_mp3_gain_db"])
+        shift = a_after["integrated_lufs"] - a_before["integrated_lufs"]
+        self.assertAlmostEqual(shift, applied, delta=0.6)
+        # verify gain processing occurred
+        self.assertIsNotNone(row.get("actual_mp3_gain_db"))
 
     def test_zero_byte_fails(self):
         path = os.path.join(self.tmp, "zero.mp3")
@@ -360,8 +361,8 @@ class TestIntegration(LUFSpotTestCase):
         row = C.process_file(vbr, os.path.join(self.tmp, "o", "vbr.mp3"), self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         dst = os.path.join(self.tmp, "o", "vbr.mp3")
-        if os.path.exists(dst):
-            self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
+        self.assertTrue(os.path.isfile(dst), row)
+        self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
         # Mono MP3
         mono = os.path.join(self.tmp, "mono.mp3")
         subprocess.run([self.tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
@@ -371,8 +372,8 @@ class TestIntegration(LUFSpotTestCase):
         row = C.process_file(mono, os.path.join(self.tmp, "o", "mono.mp3"), self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         dst = os.path.join(self.tmp, "o", "mono.mp3")
-        if os.path.exists(dst):
-            self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
+        self.assertTrue(os.path.isfile(dst), row)
+        self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
 
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
@@ -600,9 +601,9 @@ class TestEdgeCases(LUFSpotTestCase):
         row = C.process_file(src, dst, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         # ID3v1 tags may not be visible to ffprobe format tags; just ensure no crash
-        if os.path.exists(dst):
-            probe = C._probe_all(dst, self.tools)
-            self.assertEqual(probe["codec"], "mp3")
+        self.assertTrue(os.path.isfile(dst), row)
+        probe = C._probe_all(dst, self.tools)
+        self.assertEqual(probe["codec"], "mp3")
 
     def test_mp3_with_multiple_attached_pictures(self):
         """MP3 with multiple APIC frames should preserve all artwork."""
@@ -626,24 +627,22 @@ class TestEdgeCases(LUFSpotTestCase):
 
         src = self._gen("multiart.mp3", "volume=0.5", br=192, cover=cover1,
                         meta={"title": "Multi Art"})
-        # Add second cover using ffmpeg
-        tmp = src + ".tmp.mp3"
-        subprocess.run([self.tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
-                        "-i", src, "-i", cover2, "-map", "0", "-map", "1",
-                        "-c", "copy", "-id3v2_version", "3", tmp],
-                       check=True, env=self.tools["env"])
-        os.replace(tmp, src)
-
-        # Verify we have 2 attached pictures
-        probe = C._probe_all(src, self.tools)
-        self.assertTrue(probe["has_artwork"])
-
+        from mutagen.id3 import APIC, ID3
+        tags = ID3(src)
+        tags.add(APIC(mime="image/png", type=4, desc="Back", data=Path(cover2).read_bytes()))
+        tags.save(src)
+        def pictures(path):
+            return sorted((frame.mime, frame.type, frame.desc, frame.data)
+                          for frame in ID3(path).getall("APIC"))
+        expected = pictures(src)
+        self.assertEqual(len(expected), 2)
+        before = self._md5(src)
         dst = os.path.join(self.tmp, "out", "multiart.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        if os.path.exists(dst):
-            probe2 = C._probe_all(dst, self.tools)
-            self.assertTrue(probe2["has_artwork"])
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"), row)
+        self.assertTrue(os.path.isfile(dst))
+        self.assertEqual(pictures(dst), expected)
+        self.assertEqual(self._md5(src), before)
 
     def test_unicode_cjk_tags(self):
         """CJK (Chinese/Japanese/Korean) tags should be preserved."""
@@ -652,11 +651,11 @@ class TestEdgeCases(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "cjk.mp3")
         row = C.process_file(src, dst, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        if os.path.exists(dst):
-            tags = C._probe_all(dst, self.tools)["tags"]
-            self.assertEqual(tags.get("title"), "测试歌曲")
-            self.assertEqual(tags.get("artist"), "アーティスト")
-            self.assertEqual(tags.get("album"), "앨범")
+        self.assertTrue(os.path.isfile(dst), row)
+        tags = C._probe_all(dst, self.tools)["tags"]
+        self.assertEqual(tags.get("title"), "测试歌曲")
+        self.assertEqual(tags.get("artist"), "アーティスト")
+        self.assertEqual(tags.get("album"), "앨범")
 
     def test_rtl_tags(self):
         """RTL (Right-to-Left) script tags should be preserved."""
@@ -665,10 +664,10 @@ class TestEdgeCases(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "rtl.mp3")
         row = C.process_file(src, dst, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        if os.path.exists(dst):
-            tags = C._probe_all(dst, self.tools)["tags"]
-            self.assertEqual(tags.get("title"), "שיר בדיקה")
-            self.assertEqual(tags.get("artist"), "فنان")
+        self.assertTrue(os.path.isfile(dst), row)
+        tags = C._probe_all(dst, self.tools)["tags"]
+        self.assertEqual(tags.get("title"), "שיר בדיקה")
+        self.assertEqual(tags.get("artist"), "فنان")
 
     def test_very_short_mp3(self):
         """Very short MP3 (< 1 second) should be handled gracefully."""
@@ -681,8 +680,8 @@ class TestEdgeCases(LUFSpotTestCase):
 
         dst = os.path.join(self.tmp, "out", "short.mp3")
         row = C.process_file(src, dst, self.tools)
-        # Short files may fail analysis or be processed
-        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "FAILED"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"), row)
+        self.assertTrue(os.path.isfile(dst))
 
     def test_vbr_with_xing_header(self):
         """VBR MP3 with Xing header should preserve bitrate info."""
@@ -695,24 +694,26 @@ class TestEdgeCases(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "vbr_xing.mp3")
         row = C.process_file(src, dst, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        if os.path.exists(dst):
-            probe = C._probe_all(dst, self.tools)
-            self.assertEqual(probe["codec"], "mp3")
-            # Frame count should match
-            o_frames = C._get_frame_count(src, self.tools)
-            r_frames = C._get_frame_count(dst, self.tools)
-            self.assertEqual(o_frames, r_frames)
+        self.assertTrue(os.path.isfile(dst), row)
+        probe = C._probe_all(dst, self.tools)
+        self.assertEqual(probe["codec"], "mp3")
+        # Frame count should match
+        o_frames = C._get_frame_count(src, self.tools)
+        r_frames = C._get_frame_count(dst, self.tools)
+        self.assertEqual(o_frames, r_frames)
 
-    def test_lame_info_tag_preserved(self):
-        """LAME info tag (encoder info) should be preserved or updated appropriately."""
-        src = self._gen("lame.mp3", "volume=0.5", br=192)
-        dst = os.path.join(self.tmp, "out", "lame.mp3")
+    def test_encoder_tag_preserved(self):
+        """The ID3 encoder tag must survive normalization unchanged."""
+        from mutagen.id3 import ID3, TENC
+        src = self._gen("encoder.mp3", "volume=0.5", br=192)
+        tags = ID3(src)
+        tags.add(TENC(encoding=3, text=["Synthetic encoder metadata"]))
+        tags.save(src)
+        dst = os.path.join(self.tmp, "out", "encoder.mp3")
         row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        if os.path.exists(dst):
-            # LAME tag is in TXXX:LAME or similar; should not be stripped
-            probe = C._probe_all(dst, self.tools)
-            self.assertEqual(probe["codec"], "mp3")
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"), row)
+        self.assertTrue(os.path.isfile(dst))
+        self.assertEqual(ID3(dst)["TENC"].text, ID3(src)["TENC"].text)
 
     def test_corrupt_mp3_truncated(self):
         """Truncated MP3 should result in FAILED, not crash."""
@@ -765,7 +766,7 @@ class TestEdgeCases(LUFSpotTestCase):
         dst = os.path.join(self.tmp, "out", "link.mp3")
         row = C.process_file(link, dst, self.tools)
         # Should process the target file
-        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND", "FAILED"))
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"))
 
     def test_filenames_with_special_chars(self):
         """Filenames with newlines, leading spaces, quotes should be handled."""
@@ -789,7 +790,7 @@ class TestEdgeCases(LUFSpotTestCase):
             dst = os.path.join(self.tmp, "out", name)
             row = C.process_file(src, dst, self.tools)
             # Should not crash
-            self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "FAILED", "SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND"))
+            self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"))
 
     def test_process_file_creates_output_dir(self):
         """process_file should create nested output directories."""

@@ -14,6 +14,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 
 MACHO = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
@@ -74,7 +75,7 @@ def inspect_bundle(app: pathlib.Path) -> None:
         commands = subprocess.check_output(["/usr/bin/otool", "-l", str(path)], text=True)
         executable_directory = app / "Contents/MacOS"
         if path.is_relative_to(app / "Contents/Frameworks/Python.framework"):
-            executable_directory = app / "Contents/Frameworks/Python.framework/Versions/3.13/bin"
+            executable_directory = app / "Contents/Frameworks/Python.framework/Versions/Current/bin"
 
         search_paths = [
             expand_library_path(value, path, executable_directory)
@@ -111,13 +112,108 @@ def inspect_bundle(app: pathlib.Path) -> None:
                 raise RuntimeError(f"External or unresolved library in {path.name}: {library}")
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], check=True)
     check(not list(app.rglob("*.pyc")), "Bundle contains generated Python bytecode")
-    for name in ("Mutagen.txt", "mp3rgain.txt", "GPL-3.0.txt", "LUFSpot-MIT.txt"):
-        check((app / "Contents/Resources/Licenses" / name).is_file(), f"Missing license: {name}")
+    inspect_licenses(app / "Contents/Resources/Licenses")
 
 
-def verify(original: pathlib.Path) -> None:
+def inspect_licenses(notices: pathlib.Path) -> None:
+    for name in (
+        "Mutagen.txt",
+        "mp3rgain.txt",
+        "GPL-3.0.txt",
+        "LUFSpot-MIT.txt",
+        "README.txt",
+        "FFmpeg/LICENSE.md",
+        "FFmpeg/COPYING.LGPLv2.1",
+        "FFmpeg/JPEG.txt",
+        "Python/PYTHON.json",
+    ):
+        path = notices / name
+        check(path.is_file() and path.stat().st_size > 0, f"Missing or empty license: {name}")
+    for name in ("Python", "Rust-crates"):
+        check(
+            any(
+                path.is_file()
+                and path.stat().st_size > 0
+                and path.name.upper().startswith(("LICENSE", "COPYING", "NOTICE"))
+                for path in (notices / name).rglob("*")
+            ),
+            f"Missing license inventory: {name}",
+        )
+
+
+def inspect_sources(app: pathlib.Path, archive: pathlib.Path) -> None:
+    """Check the anonymous companion's source/runtime match and pinned archives."""
+    contents = app / "Contents"
+    lock_bytes = (contents / "Resources/release-dependencies.json").read_bytes()
+    lock = json.loads(lock_bytes)
+    with tarfile.open(archive) as tar:
+        members = tar.getmembers()
+        names = {member.name for member in members}
+        check(len(names) == len(members), "Source companion contains duplicate entries")
+        for member in members:
+            path = pathlib.PurePosixPath(member.name)
+            check(
+                not path.is_absolute() and ".." not in path.parts and "\\" not in member.name,
+                "Source companion contains an unsafe path",
+            )
+            check(
+                member.isfile() or member.isdir(),
+                "Source companion contains a link or special file",
+            )
+            check(
+                (member.uid, member.gid, member.uname, member.gname, member.mtime)
+                == (0, 0, "", "", 0),
+                "Source companion contains builder identity or timestamps",
+            )
+
+        def content(name: str) -> bytes:
+            check(name in names, f"Source companion is missing {name}")
+            stream = tar.extractfile(name)
+            if stream is None:
+                raise RuntimeError(f"Cannot read source entry: {name}")
+            with stream:
+                return stream.read()
+
+        check(
+            content("LUFSpot/app/release-dependencies.json") == lock_bytes,
+            "Source companion dependency manifest does not match the app",
+        )
+        for name in ("lufspot_core.py", "lufspot_worker.py"):
+            check(
+                content(f"LUFSpot/backend/{name}")
+                == (contents / "Resources/lufspot" / name).read_bytes(),
+                f"Source companion does not match bundled {name}",
+            )
+        for name in (
+            "LUFSpot/app/build_release.py",
+            "LUFSpot/app/build_app.sh",
+            "LUFSpot/app/main.m",
+            "LUFSpot/tools/verify_release.py",
+            "LUFSpot/Makefile",
+            "README.txt",
+            "Licenses/README.txt",
+            "ffmpeg-configure.json",
+        ):
+            check(bool(content(name)), f"Empty source companion entry: {name}")
+        for name, component in (
+            ("mutagen.tar.gz", "mutagen"),
+            ("ffmpeg.tar.xz", "ffmpeg"),
+            ("mp3rgain.tar.gz", "mp3rgain"),
+        ):
+            check(
+                hashlib.sha256(content(name)).hexdigest() == lock[component]["source"]["sha256"],
+                f"Source companion dependency checksum mismatch: {component}",
+            )
+        check(
+            any(name.startswith("Rust-crates/") and name.endswith(".crate") for name in names),
+            "Source companion is missing Rust dependency source",
+        )
+
+
+def verify(original: pathlib.Path, sources: pathlib.Path | None = None) -> None:
     generator = shutil.which("ffmpeg")
-    check(generator is not None, "A developer ffmpeg is required to generate smoke-test fixtures")
+    if generator is None:
+        raise RuntimeError("A developer ffmpeg is required to generate smoke-test fixtures")
     with tempfile.TemporaryDirectory(
         prefix="lufspot-release-check-", dir="/private/tmp"
     ) as temporary:
@@ -125,9 +221,11 @@ def verify(original: pathlib.Path) -> None:
         app = root / "Moved app with spaces/LUFSpot.app"
         shutil.copytree(original, app, symlinks=True)
         inspect_bundle(app)
+        if sources is not None:
+            inspect_sources(app, sources)
         contents = app / "Contents"
         executable = contents / "MacOS/LUFSpot"
-        python = contents / "Frameworks/Python.framework/Versions/3.13/bin/python3.13"
+        python = contents / "Frameworks/Python.framework/Versions/Current/bin/python3"
         worker = contents / "Resources/lufspot/lufspot_worker.py"
         tools = contents / "MacOS/tools"
         # Hostile inherited Python settings must not affect a release process.
@@ -344,10 +442,22 @@ for ext, mime in (("png", "image/png"), ("jpg", "image/jpeg")):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=pathlib.Path)
+    parser.add_argument(
+        "--sources", type=pathlib.Path, help="matching source companion to validate"
+    )
     args = parser.parse_args()
     try:
-        verify(args.app.resolve())
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        verify(args.app.resolve(), args.sources.resolve() if args.sources else None)
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        tarfile.TarError,
+        plistlib.InvalidFileException,
+        subprocess.SubprocessError,
+    ) as exc:
         parser.exit(1, f"Release verification failed: {exc}\n")
 
 

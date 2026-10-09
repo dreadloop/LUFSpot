@@ -9,6 +9,9 @@
 //    * lets the user analyze to preview changes, then normalize them.
 //
 //  The UI uses AppKit; the Python worker owns audio processing.
+//  Worker protocol v4 uses JSON stdin and JSON Lines stdout. Normal completion
+//  requires one result or fatal_error; cancellation terminates by signal.
+//  Finalization waits for exit and pipe EOFs, with bounded drain/kill deadlines.
 //
 #import <Cocoa/Cocoa.h>
 #ifndef LUFSPOT_BUNDLED_RUNTIME
@@ -399,7 +402,7 @@ static NSString *LUFSpotStatusLabel(NSString *status) {
             @"NORMALIZED": @"Normalized", @"CAP_NORMALIZED": @"Normalized (peak-capped)",
             @"ALREADY_CAP_NORMAL": @"Already safe — no copy",
             @"ALREADY_NORMAL": @"Already normal — no copy",
-            @"FAILED": @"Failed", @"SKIPPED_NOT_MP3": @"Skipped (not MP3)",
+            @"processing": @"Processing", @"FAILED": @"Failed", @"SKIPPED_NOT_MP3": @"Skipped (not MP3)",
             @"SKIPPED_NOT_FOUND": @"Skipped (missing)"
         };
     });
@@ -446,15 +449,19 @@ static BOOL LUFSpotValidResultRow(NSDictionary *row, NSString *operation) {
     return YES;
 }
 
-static BOOL LUFSpotValidProgress(NSDictionary *event) {
+static BOOL LUFSpotValidCounts(NSDictionary *event) {
     for (NSString *key in @[@"current", @"total"]) {
         id value = event[key];
         if (![value isKindOfClass:NSNumber.class] ||
             CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return NO;
         double number = [value doubleValue];
-        if (!isfinite(number) || number < 1 || number != floor(number)) return NO;
+        if (!isfinite(number) || number < 1 || number != floor(number) || number >= (double)NSUIntegerMax) return NO;
     }
-    return [event[@"current"] doubleValue] <= [event[@"total"] doubleValue] &&
+    return [event[@"current"] doubleValue] <= [event[@"total"] doubleValue];
+}
+
+static BOOL LUFSpotValidProgress(NSDictionary *event) {
+    return LUFSpotValidCounts(event) &&
         [event[@"status"] isKindOfClass:NSString.class] &&
         [event[@"status"] isEqualToString:@"processing"] &&
         (!event[@"file"] || [event[@"file"] isKindOfClass:NSString.class]);
@@ -554,6 +561,7 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
     @property (nonatomic, assign) BOOL processTerminated;
     @property (nonatomic, strong) NSTask *terminatedTask;
     @property (nonatomic, assign) BOOL terminationPending;
+    @property (nonatomic, assign) BOOL cancellationRequested;
     @property (nonatomic, assign) NSUInteger workerLaunchGeneration;
     @end
 
@@ -763,7 +771,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     NSString *contents = NSBundle.mainBundle.bundlePath;
     contents = [contents stringByAppendingPathComponent:@"Contents"];
     NSMutableArray<NSString *> *cands = [NSMutableArray arrayWithObject:
-        [contents stringByAppendingPathComponent:@"Frameworks/Python.framework/Versions/3.13/bin/python3.13"]];
+        [contents stringByAppendingPathComponent:@"Frameworks/Python.framework/Versions/Current/bin/python3"]];
 #else
     NSMutableArray<NSString *> *cands = [NSMutableArray arrayWithArray:
         @[@"/opt/homebrew/bin/python3", @"/usr/local/bin/python3", @"/usr/bin/python3"]];
@@ -1023,7 +1031,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    if (!self.activeTask.isRunning) return NSTerminateNow;
+    if (!self.activeTask.isRunning) {
+        self.workerLaunchGeneration++;
+        return NSTerminateNow;
+    }
     if (self.terminationPending) return NSTerminateLater;
 
     NSAlert *alert = [[NSAlert alloc] init];
@@ -1037,19 +1048,24 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
 
     self.terminationPending = YES;
-    NSTask *taskBeingCancelled = self.activeTask;
-    [taskBeingCancelled terminate];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (self.terminationPending && self.activeTask == taskBeingCancelled && taskBeingCancelled.isRunning) {
-            kill(taskBeingCancelled.processIdentifier, SIGKILL);
-        }
-    });
+    self.cancellationRequested = YES;
+    [self terminateWorker:self.activeTask];
     return NSTerminateLater;
 }
 
 // ---------------------------------------------------------------------------
 #pragma mark - Window construction
+
+- (void)showHelp:(id)sender {
+    (void)sender;
+    [self alertWithTitle:@"LUFSpot Help" message:
+        @"Add MP3 files or folders, then choose Analyze All or Analyze Selected to preview changes. "
+         "Normalize All or Normalize Selected writes verified copies to the chosen output folder. "
+         "Original files remain unchanged.\n\n"
+         "The default target is -14 LUFS. Custom targets range from -30 to -5 LUFS. "
+         "MP3 gain changes in steps of about 1.5 dB. Boosts respect a -1 dBTP peak ceiling. "
+         "Files already at their achievable target produce no duplicate copy."];
+}
 // ---------------------------------------------------------------------------
 
 - (void)buildWindow {
@@ -1571,7 +1587,12 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (void)addFiles:(NSArray *)files {
-    if (!files.count || self.activeTask || self.operationInProgress) return;
+    if (!files.count) return;
+    if (self.activeTask || self.operationInProgress) {
+        if (!self.pendingFiles) self.pendingFiles = [NSMutableArray array];
+        [self.pendingFiles addObjectsFromArray:files];
+        return;
+    }
 
     if (!self.pathSet) self.pathSet = [NSMutableSet set];
     if (!self.fileIdentitySet) self.fileIdentitySet = [NSMutableSet set];
@@ -1696,6 +1717,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     for (NSDictionary *item in pending) {
         [self commitImportedPaths:item[@"paths"] contentRoots:item[@"roots"]];
     }
+    NSArray *files = [self.pendingFiles copy];
+    self.pendingFiles = nil;
+    if (files.count) [self addFiles:files];
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
@@ -1733,10 +1757,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         (void)stop;
         if (idx < self.filteredFileList.count) {
             FileEntry *entry = self.filteredFileList[idx];
-                NSUInteger fileListIdx = [self.fileList indexOfObject:entry];
-                if (fileListIdx != NSNotFound) {
-                    [fileListIndices addIndex:fileListIdx];
-                }
+            NSNumber *fileListIndex = self.pathIndex[entry.path];
+            if (fileListIndex) [fileListIndices addIndex:fileListIndex.unsignedIntegerValue];
         }
     }];
 
@@ -1754,7 +1776,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.applyDone = NO;
     self.lastApplySummary = nil;
     self.outputRoot = nil;
-    self.openOutputBtn.hidden = YES;
+    [self restorePublishedOutputAccess];
     [self.applyBtn setEnabled:NO];
     [self updateFilteredFileList];
 
@@ -1836,7 +1858,19 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
 }
 
+- (void)terminateWorker:(NSTask *)task {
+    if (!task.running) return;
+    [task terminate];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self.activeTask == task && task.running && task.processIdentifier > 0)
+            kill(task.processIdentifier, SIGKILL);
+    });
+}
+
 - (void)cancelTask:(id)sender {
+    (void)sender;
+    self.cancellationRequested = YES;
     self.workerLaunchGeneration++;
     if (!self.activeTask && self.operationInProgress) {
         [self resetInFlightStatus];
@@ -1844,7 +1878,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [self drainDeferredImports];
     }
     if (self.activeTask && [self.activeTask isRunning]) {
-        [self.activeTask terminate];
+        [self terminateWorker:self.activeTask];
     }
 }
 
@@ -1862,6 +1896,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             if (generation != self.workerLaunchGeneration) return;
             if (!py.length) {
                 [self setBusy:NO];
+                [self updateStatusForCount];
                 [self showSetupAlertWithError:@"Python 3.10 or newer was not found or did not respond."];
                 [self drainDeferredImports];
                 return;
@@ -1894,6 +1929,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.workerProtocolError = nil;
     self.terminalEventReceived = NO;
     self.terminalEventWasFatal = NO;
+    self.cancellationRequested = NO;
     self.stdoutEOF = NO;
     self.stderrEOF = NO;
     self.processTerminated = NO;
@@ -1932,9 +1968,29 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     __weak typeof(self) weakSelf = self;
     task.terminationHandler = ^(NSTask *t) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (weakSelf.activeTask != t) return;
             weakSelf.processTerminated = YES;
             weakSelf.terminatedTask = t;
             [weakSelf finalizeTaskIfReady];
+            // A descendant can retain a pipe after the worker exits. Bound
+            // draining so cancellation, completion and quitting cannot hang.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (weakSelf.activeTask != t || !weakSelf.processTerminated) return;
+                if (!weakSelf.stdoutEOF || !weakSelf.stderrEOF) {
+                    if (!weakSelf.cancellationRequested && !weakSelf.workerProtocolError.length)
+                        weakSelf.workerProtocolError = @"Worker pipes did not close after exit.";
+                    [[NSNotificationCenter defaultCenter] removeObserver:weakSelf
+                        name:NSFileHandleReadCompletionNotification object:stdoutHandle];
+                    [[NSNotificationCenter defaultCenter] removeObserver:weakSelf
+                        name:NSFileHandleReadCompletionNotification object:stderrHandle];
+                    [stdoutHandle closeFile];
+                    [stderrHandle closeFile];
+                    weakSelf.stdoutEOF = YES;
+                    weakSelf.stderrEOF = YES;
+                    [weakSelf finalizeTaskIfReady];
+                }
+            });
         });
     };
 
@@ -1960,7 +2016,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.batchResultStatuses = nil;
         self.unprocessedRequestPaths = nil;
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != weakSelf.workerLaunchGeneration) return;
             [weakSelf setBusy:NO];
+            [weakSelf updateStatusForCount];
             [weakSelf alertWithTitle:@"LUFSpot \u2014 error"
                              message:launchError.localizedDescription ?: @"Failed to launch backend"];
             [weakSelf drainDeferredImports];
@@ -1994,7 +2052,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (self.activeTask != task || generation != self.workerLaunchGeneration ||
         self.terminationPending || !task.running) return;
     self.workerProtocolError = message;
-    if (task.running) [task terminate];
+    if (task.running) [self terminateWorker:task];
 }
 
 - (void)taskReadAvailableData:(NSNotification *)notification {
@@ -2002,6 +2060,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self taskReadAvailableData:notification]; });
         return;
     }
+    if (!self.activeTask || notification.object != [self.activeTask.standardOutput fileHandleForReading]) return;
     NSData *data = notification.userInfo[NSFileHandleNotificationDataItem];
     if (data.length == 0) {
         self.stdoutEOF = YES;
@@ -2010,7 +2069,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
     if (self.taskOutputBuffer.length + data.length > LUFSpotMaxEventBytes) {
         self.workerProtocolError = @"Worker protocol output exceeded the event size limit.";
-        [self.activeTask terminate];
+        [self terminateWorker:self.activeTask];
         [notification.object readInBackgroundAndNotify];
         return;
     }
@@ -2024,6 +2083,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self taskReadErrorData:notification]; });
         return;
     }
+    if (!self.activeTask || notification.object != [self.activeTask.standardError fileHandleForReading]) return;
     NSData *data = notification.userInfo[NSFileHandleNotificationDataItem];
     if (data.length == 0) {
         self.stderrEOF = YES;
@@ -2046,8 +2106,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (void)processBufferedOutput {
-    // Scan only newly appended bytes for complete lines, avoiding an O(n^2)
-    // full-buffer re-decode on every read notification.
+    // Decode complete lines only. The bounded buffer retains a partial line
+    // until the next read notification.
     while (YES) {
         NSRange nl = [self.taskOutputBuffer rangeOfData:
                       [@"\n" dataUsingEncoding:NSUTF8StringEncoding]
@@ -2057,7 +2117,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
         if (nl.location > LUFSpotMaxEventBytes) {
             self.workerProtocolError = @"Worker emitted an oversized protocol event.";
-            [self.activeTask terminate];
+            [self terminateWorker:self.activeTask];
             return;
         }
 
@@ -2070,7 +2130,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                                                encoding:NSUTF8StringEncoding];
         if (!line) {
             self.workerProtocolError = @"Worker emitted invalid UTF-8.";
-            [self.activeTask terminate];
+            [self terminateWorker:self.activeTask];
             return;
         }
         if (line.length == 0) continue;
@@ -2078,14 +2138,14 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:&err];
         if (err || ![obj isKindOfClass:[NSDictionary class]]) {
             self.workerProtocolError = @"Worker emitted malformed JSON.";
-            [self.activeTask terminate];
+            [self terminateWorker:self.activeTask];
             return;
         }
 
         if (![obj[@"protocol_version"] isEqual:@(LUFSpotWorkerProtocolVersion)] ||
             ![obj[@"operation"] isEqual:self.activeOperation]) {
             self.workerProtocolError = @"Worker protocol version or operation did not match the request.";
-            [self.activeTask terminate];
+            [self terminateWorker:self.activeTask];
             return;
         }
 
@@ -2106,13 +2166,13 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             else if (![self.activeRequestPathSet containsObject:inputPath] ||
                      [self.completedRequestPaths containsObject:inputPath])
                 self.workerProtocolError = @"Worker emitted an unexpected or duplicate file result.";
-            else if (!LUFSpotValidResultRow(row, self.activeOperation))
+            else if (!LUFSpotValidCounts(obj) || !LUFSpotValidResultRow(row, self.activeOperation))
                 self.workerProtocolError = @"Worker emitted invalid file result fields.";
             else [self handleFileDone:obj];
         } else if ([type isEqualToString:@"result"]) {
             if (self.terminalEventReceived) {
                 self.workerProtocolError = @"Worker emitted more than one terminal event.";
-                [self.activeTask terminate];
+                [self terminateWorker:self.activeTask];
                 return;
             }
             // Collection may exclude files inside the effective output root or
@@ -2147,7 +2207,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             self.workerProtocolError = @"Worker emitted an unexpected event type.";
         }
         if (self.workerProtocolError.length && [self.activeTask isRunning]) {
-            [self.activeTask terminate];
+            [self terminateWorker:self.activeTask];
             return;
         }
     }
@@ -2156,8 +2216,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 - (void)handleProgressLine:(NSDictionary *)dict {
     NSNumber *current = dict[@"current"];
     NSNumber *total = dict[@"total"];
-    NSString *fileName = dict[@"file"];
-    NSString *status = dict[@"status"];
+    NSString *fileName = dict[@"file"] ?: [dict[@"path"] lastPathComponent] ?: @"";
 
     if (!current || !total) return;
 
@@ -2170,7 +2229,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         NSNumber *rowNum = filePath ? self.pathIndex[filePath] : nil;
         if (rowNum) {
             NSUInteger i = rowNum.unsignedIntegerValue;
-            self.fileList[i].status = status;
+            self.fileList[i].status = @"processing";
             NSNumber *filteredIndex = self.filteredPathIndex[self.fileList[i].path];
             if (filteredIndex) {
                 NSUInteger fi = filteredIndex.unsignedIntegerValue;
@@ -2285,7 +2344,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.activeTask = nil;
     BOOL quitting = self.terminationPending;
     BOOL cancelled = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal &&
-                      t.terminationStatus == SIGTERM && !self.workerProtocolError.length);
+                      (t.terminationStatus == SIGTERM ||
+                       (self.cancellationRequested && t.terminationStatus == SIGKILL)) &&
+                      !self.workerProtocolError.length);
     BOOL crashed = (t.terminationReason == NSTaskTerminationReasonUncaughtSignal && !cancelled);
     if (self.taskOutputBuffer.length && !self.workerProtocolError.length)
         self.workerProtocolError = @"Worker ended with an incomplete protocol event.";
@@ -2363,7 +2424,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
     // An interrupted worker may have no terminal output root. Use only directories
     // containing outputs it actually returned, including nested album folders.
-    if (!self.activeTaskIsDryRun && !self.outputRoot.length) {
+    if (!self.outputRoot.length) {
         NSString *commonDirectory = nil;
         for (FileEntry *entry in self.fileList) {
             if (![entry.publishedOutputPath isAbsolutePath]) continue;
@@ -2373,6 +2434,14 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                    ![directory hasPrefix:[commonDirectory stringByAppendingString:@"/"]] &&
                    ![commonDirectory isEqualToString:@"/"]) {
                 commonDirectory = commonDirectory.stringByDeletingLastPathComponent;
+            }
+        }
+        if ([commonDirectory isEqualToString:@"/"]) {
+            for (FileEntry *entry in self.fileList) {
+                if (entry.publishedOutputPath.isAbsolutePath) {
+                    commonDirectory = entry.publishedOutputPath.stringByDeletingLastPathComponent;
+                    break;
+                }
             }
         }
         self.outputRoot = commonDirectory;

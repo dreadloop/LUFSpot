@@ -5,6 +5,7 @@ not automatic pixel-based acceptance tests.
 """
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,11 +15,17 @@ import lufspot_worker as W
 import pytest
 
 
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.skipif(shutil.which("clang") is None or shutil.which("xcrun") is None, reason="native tests require Xcode Command Line Tools")
 @pytest.mark.skipif(sys.platform != "darwin", reason="native AppKit requires macOS")
 def test_native_app_requests_review_and_large_table(tmp_path):
+    sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True)
+    if sdk.returncode != 0:
+        pytest.skip("native tests require an installed macOS SDK")
     root = Path(__file__).resolve().parents[1]
     binary = tmp_path / "lufspot-native-regressions"
-    command = ["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-O2"]
+    command = ["clang", "-mmacosx-version-min=11.0", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-O2"]
     for framework in ("AppKit", "Foundation", "UniformTypeIdentifiers", "UserNotifications", "QuartzCore"):
         command += ["-framework", framework]
     compiled = subprocess.run(command + [str(root / "tests/native_app_tests.m"), "-o", str(binary)], capture_output=True, text=True)
@@ -27,7 +34,7 @@ def test_native_app_requests_review_and_large_table(tmp_path):
     library.mkdir(parents=True)
     (library / "track.mp3").write_bytes(b"fixture")
     (tmp_path / "published.mp3").write_bytes(b"published fixture")
-    result = subprocess.run([str(binary), str(tmp_path)], capture_output=True, text=True, timeout=30)
+    result = subprocess.run([str(binary), str(tmp_path)], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     metrics = json.loads(result.stdout)
     assert metrics["target_policy"] == {

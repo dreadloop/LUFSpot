@@ -15,6 +15,10 @@
 #   make check         # Run lint + typecheck + test-fast
 #   make install-dev   # Install dev dependencies
 #   make clean         # Clean test artifacts
+#   make publish-check # Full local publication checks (no upload)
+#   make build-release # Build the self-contained app and source companion
+#   make verify-release # Verify the relocated release app
+#   make help          # Show available commands
 
 .PHONY: help test test-fast test-integration test-properties test-all cov lint fmt typecheck mutate check publish-check build-release verify-release install-dev clean
 
@@ -28,7 +32,7 @@ help:
 	@echo "  make test-integration  - Run integration tests (needs ffmpeg/mp3rgain)"
 	@echo "  make test-properties   - Run Hypothesis property tests (slow)"
 	@echo "  make test-all          - Run everything including slow tests"
-	@echo "  make cov               - Run tests with coverage report"
+	@echo "  make cov               - Run coverage (needs ffmpeg/mp3rgain)"
 	@echo ""
 	@echo "Code Quality:"
 	@echo "  make lint              - Run ruff linter"
@@ -54,11 +58,12 @@ help:
 PYTHON ?= python3
 
 test-fast:
-	$(PYTHON) -m pytest tests/ -m "unit and not slow" -x -q --tb=short
+	$(PYTHON) -m pytest tests/ -m "unit and not slow" -x --tb=short
 
 # Integration tests: require ffmpeg/mp3rgain
 test-integration:
-	$(PYTHON) -m pytest tests/ -m "integration" -x -q --tb=short
+	$(PYTHON) -c 'from backend.lufspot_core import find_tools; find_tools()'
+	$(PYTHON) -m pytest tests/ -m "integration" -x --tb=short
 
 # Property-based tests (slow)
 test-properties:
@@ -66,6 +71,7 @@ test-properties:
 
 # All tests including slow
 test-all:
+	$(PYTHON) -c 'from backend.lufspot_core import find_tools; find_tools()'
 	$(PYTHON) -m pytest tests/ -x --tb=short
 
 # Default test: fast unit + integration (including integration stress tests)
@@ -81,15 +87,15 @@ cov:
 
 # Lint with ruff
 lint:
-	$(PYTHON) -m ruff check backend/ tests/ app/build_release.py tools/verify_release.py
+	$(PYTHON) -m ruff check backend/ tests/ app/build_release.py tools/
 
 # Format with ruff
 fmt:
-	$(PYTHON) -m ruff format backend/ tests/ app/build_release.py tools/verify_release.py
+	$(PYTHON) -m ruff format backend/ tests/ app/build_release.py tools/
 
 # Type check with mypy
 typecheck:
-	$(PYTHON) -m mypy backend/
+	$(PYTHON) -m mypy backend/ app/build_release.py tools/
 
 # Mutation testing (slow - runs tests many times)
 mutate:
@@ -111,7 +117,7 @@ build-release:
 	$(PYTHON) app/build_release.py
 
 verify-release:
-	$(PYTHON) tools/verify_release.py dist/LUFSpot.app
+	$(PYTHON) tools/verify_release.py dist/LUFSpot.app --sources dist/LUFSpot-sources.tar.gz
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -126,6 +132,6 @@ install-dev:
 
 clean:
 	rm -rf .pytest_cache .hypothesis .mypy_cache .ruff_cache htmlcov mutants
-	find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-	find . -type f -name "*.pyc" -delete 2>/dev/null || true
+	find backend tests app tools -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+	find backend tests app tools -type f -name "*.pyc" -delete 2>/dev/null || true
 	rm -f .coverage coverage.xml

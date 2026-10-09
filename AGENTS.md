@@ -37,7 +37,9 @@ python3 -m pip install -e '.[dev]'   # install with dev extras
 make check                           # ruff + mypy + fast tool-free tests
 make test-integration                # needs ffmpeg + mp3rgain
 make test-all                        # everything, including slow tests
+make publish-check                   # complete local publication gate, no upload
 clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror app/main.m
+clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -DLUFSPOT_BUNDLED_RUNTIME=1 app/main.m
 bash app/build_app.sh
 make build-release                   # self-contained arm64 app and source companion
 make verify-release                  # relocated release runtime and safety smoke
@@ -46,10 +48,10 @@ git diff --check
 
 `make check`, `make test-fast`, lint, typecheck, the `clang` line, and
 `git diff --check` need no external audio tools. `.github/workflows/ci.yml`
-runs on pushes to `main` and on pull requests, with a fast Python-matrix job
+runs on pushes to `main`, pull requests, and manual dispatch, with a fast Python-matrix job
 and an integration job that runs the full suite and builds `LUFSpot.app`; CI
 also runs `git show --format= --check --diff-merges=first-parent HEAD` on the
-committed HEAD.
+committed HEAD and compiles both development and bundled-runtime launchers.
 
 The self-contained release is separate from the development app. Its compiled
 launcher uses only bundled Python, and release workers use only bundled audio
@@ -90,5 +92,5 @@ tracked artifacts. Do not commit, tag, notarize, or publish unless explicitly
 requested.
 
 One-off audit and cross-agent review reports are local handoff artifacts. They
-are git-ignored and must never be committed or added to the documentation index.
-Lasting rules belong in this guide, the architecture docs, and tests.
+are git-ignored and must never be committed or linked as repository documentation.
+Lasting rules belong in this guide, the README, relevant docs, and tests.

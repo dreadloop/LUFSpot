@@ -9,6 +9,7 @@ __pycache__/
 .hypothesis/
 htmlcov/
 .coverage
+coverage.xml
 .DS_Store
 build/
 dist/
@@ -47,5 +48,4 @@ LUFSpot_report_*.csv
 mutants/
 
 # Local cross-agent audit reports (not repository docs)
-*AUDIT*.md
-*audit*.md
+*[Aa][Uu][Dd][Ii][Tt]*.md

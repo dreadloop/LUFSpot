@@ -19,7 +19,8 @@ the self-contained build bundles its Python runtime and audio tools. Neither
 build is Developer ID signed or notarized.
 
 Build requirements are Python 3.10 or newer with pip, Homebrew, and Xcode Command
-Line Tools. The app has a macOS 11 deployment target; the selected Python and
+Line Tools. The self-contained release targets Apple Silicon and macOS 14 or newer.
+The development app has a macOS 11 deployment target; the selected Python and
 Homebrew packages must also support your macOS version. Older macOS versions
 and Intel Macs have not been validated for distribution.
 Setup installs ffmpeg, mp3rgain, and librsvg (used to build the application icon).
@@ -220,7 +221,12 @@ than a top-level module exported by the install.
 
 The worker protocol is an internal implementation detail; LUFSpot does not
 provide or support a command-line interface.
-See `AGENTS.md` for invariants and safe agentic-development guidance.
+See [AGENTS.md](AGENTS.md) for invariants and safe agentic-development guidance.
+[Performance notes](docs/PERFORMANCE.md) describe the synthetic benchmark.
+[sample_report.csv](sample_report.csv) shows a report with fictitious paths and
+measurements. Real `LUFSpot_report_*.csv` files are local artifacts ignored by Git.
+The development Mutagen dependency allows compatible updates; app builds pin the
+version in `requirements-runtime.txt` and `app/release-dependencies.json`.
 
 ## Limitations
 

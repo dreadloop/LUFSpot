@@ -137,6 +137,10 @@ static void Check(BOOL condition, NSString *message) {
 
 static NSData *EventData(NSDictionary *fields) {
     NSMutableDictionary *event = [@{@"protocol_version": @4, @"operation": @"normalize"} mutableCopy];
+    if ([fields[@"type"] isEqual:@"file_done"]) {
+        event[@"current"] = @1;
+        event[@"total"] = @1;
+    }
     [event addEntriesFromDictionary:fields];
     NSMutableData *data = [[NSJSONSerialization dataWithJSONObject:event options:0 error:nil] mutableCopy];
     [data appendData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
@@ -155,9 +159,14 @@ static StreamDelegate *StreamApp(void) {
 }
 
 static void WaitForWorker(StreamDelegate *app) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8];
     while (app.operationInProgress && deadline.timeIntervalSinceNow > 0) {
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    if (app.operationInProgress || app.activeTask) {
+        fprintf(stderr, "Worker state: busy=%d running=%d terminated=%d stdoutEOF=%d stderrEOF=%d error=%s\n",
+            app.operationInProgress, app.activeTask.running, app.processTerminated, app.stdoutEOF, app.stderrEOF,
+            app.workerProtocolError.UTF8String ?: "none");
     }
     Check(!app.operationInProgress && !app.activeTask, @"stream worker finalized before deadline");
     Check(app.processTerminated && app.stdoutEOF && app.stderrEOF, @"finalization waits for process and both pipe EOFs");
@@ -258,6 +267,20 @@ static void TestStreams(NSString *root) {
         [bad.taskOutputBuffer appendData:EventData(progress)];
         [bad processBufferedOutput];
         Check(bad.workerProtocolError.length, @"malformed progress cannot crash or misreport completion");
+    }
+    for (NSDictionary *invalid in @[@{@"current": NSNull.null}, @{@"total": NSNull.null},
+                                   @{@"current": @YES}, @{@"total": @0}, @{@"current": @2},
+                                   @{@"current": @1.5}, @{@"total": @"1"}, @{@"total": @1e100}]) {
+        StreamDelegate *bad = StreamApp();
+        bad.activeRequestPathSet = [NSSet setWithObject:inside];
+        bad.completedRequestPaths = [NSMutableSet set];
+        NSMutableDictionary *event = [@{@"type": @"file_done", @"current": @1, @"total": @1,
+            @"row": @{@"input_path": inside, @"status": @"FAILED"}} mutableCopy];
+        [event addEntriesFromDictionary:invalid];
+        [bad.taskOutputBuffer appendData:EventData(event)];
+        [bad processBufferedOutput];
+        Check(bad.workerProtocolError.length && !bad.completedRequestPaths.count,
+            @"invalid completion counters fail before changing UI state");
     }
     for (NSString *operation in @[@"analyze", @"normalize"]) {
         for (NSString *type in @[@"progress", @"file_done"]) {
@@ -453,6 +476,32 @@ static void TestStreams(NSString *root) {
             [partial.outputRoot isEqual:root] && !partial.openOutputBtn.hidden,
             @"analysis fatal errors and crashes keep completed previews and outputs while invalidating unfinished inputs");
     }
+    StreamDelegate *incoming = StreamApp();
+    incoming.defaultOutputDirectory = root;
+    [incoming setBusy:YES];
+    NSString *importPath = [root stringByAppendingPathComponent:@"Library/Artist/Album/track.mp3"];
+    [incoming addFiles:@[importPath]];
+    Check(incoming.pendingFiles.count == 1 && !incoming.fileList.count,
+        @"app-icon imports are retained during an operation");
+    [incoming setBusy:NO];
+    [incoming drainDeferredImports];
+    NSDate *importDeadline = [NSDate dateWithTimeIntervalSinceNow:2];
+    while (!incoming.fileList.count && importDeadline.timeIntervalSinceNow > 0)
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    Check(incoming.fileList.count == 1 && !incoming.pendingFiles.count,
+        @"queued app-icon imports are processed after the operation");
+
+    StreamDelegate *folders = StreamApp();
+    for (NSString *path in @[@"/volume-one/output/one.mp3", @"/volume-two/output/two.mp3"]) {
+        FileEntry *entry = [FileEntry withPath:path];
+        entry.publishedOutputPath = path;
+        [folders.fileList addObject:entry];
+    }
+    folders.activeTaskIsDryRun = YES;
+    [folders restorePublishedOutputAccess];
+    Check(!folders.openOutputBtn.hidden && [folders.outputRoot isEqual:@"/volume-one/output"],
+        @"published output access survives Analyze and never falls back to filesystem root");
+
     StreamDelegate *preview = StreamApp();
     preview.outputRoot = @"/previous/published";
     [preview handleDryRunResult];
@@ -487,6 +536,35 @@ static void TestStreams(NSString *root) {
     WaitForWorker(cancel);
     Check(cancel.didCancel && !cancel.presentedResult && !cancel.presentedError && !task.running,
         @"running worker cancellation is finalized without success or error");
+
+    NSString *readyPath = [root stringByAppendingPathComponent:@"ignoring-term-ready"];
+    [[NSString stringWithFormat:@"trap '' TERM\ncat >/dev/null\nprintf ready > '%@'\nwhile :; do sleep 0.1; done\n", readyPath]
+        writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    StreamDelegate *stubborn = StreamApp();
+    stubborn.script = script;
+    [stubborn setBusy:YES];
+    [stubborn launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+    NSDate *readyDeadline = [NSDate dateWithTimeIntervalSinceNow:2];
+    while (![[NSFileManager defaultManager] fileExistsAtPath:readyPath] && readyDeadline.timeIntervalSinceNow > 0)
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    Check([[NSFileManager defaultManager] fileExistsAtPath:readyPath], @"stubborn worker installed its signal handler");
+    NSTask *stubbornTask = stubborn.activeTask;
+    [stubborn cancelTask:nil];
+    WaitForWorker(stubborn);
+    Check(stubborn.didCancel && !stubborn.presentedError && !stubbornTask.running &&
+        stubbornTask.terminationStatus == SIGKILL, @"Cancel escalates an unresponsive worker without reporting a crash");
+
+    NSString *orphanPID = [root stringByAppendingPathComponent:@"orphan.pid"];
+    [[NSString stringWithFormat:@"cat >/dev/null\nsleep 30 &\nprintf '%%s' $! > '%@'\nprintf '%%s' '%@'\nexit 0\n", orphanPID, event]
+        writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    StreamDelegate *orphan = StreamApp();
+    orphan.script = script;
+    [orphan setBusy:YES];
+    [orphan launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+    WaitForWorker(orphan);
+    Check([orphan.presentedError containsString:@"pipes did not close"], @"inherited pipes cannot hang finalization");
+    NSString *pidText = [NSString stringWithContentsOfFile:orphanPID encoding:NSUTF8StringEncoding error:nil];
+    if (pidText.intValue > 0) kill(pidText.intValue, SIGKILL);
 
     // A worker that has not started reading must not block the main thread on
     // a request larger than the pipe buffer. Cancellation must still run.
@@ -1289,7 +1367,21 @@ int main(int argc, const char *argv[]) {
         }
         Check(!delayed.operationInProgress && delayed.resolvedLaunches == 0,
               @"cancelled discovery cannot launch a late worker");
+        DelayedLaunchDelegate *quitting = [DelayedLaunchDelegate new];
+        quitting.lookupStarted = dispatch_semaphore_create(0);
+        quitting.releaseLookup = dispatch_semaphore_create(0);
+        [quitting launchWorkerWithRequest:LUFSpotDependencyRequest() isDryRun:YES];
+        Check(dispatch_semaphore_wait(quitting.lookupStarted, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0,
+              @"quit test reaches Python discovery");
+        Check([quitting applicationShouldTerminate:NSApp] == NSTerminateNow,
+              @"quit does not wait for interpreter discovery");
+        dispatch_semaphore_signal(quitting.releaseLookup);
+        NSDate *quitDeadline = [NSDate dateWithTimeIntervalSinceNow:0.3];
+        while (quitDeadline.timeIntervalSinceNow > 0)
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        Check(quitting.resolvedLaunches == 0, @"quit invalidates interpreter discovery before a late launch");
         NSString *root = [NSString stringWithUTF8String:argv[1]];
+        Check([delayed respondsToSelector:@selector(showHelp:)], @"the Help menu has an implemented action");
         TestStreams(root);
         TestOmittedRequests(root);
         TestTargets(root);
