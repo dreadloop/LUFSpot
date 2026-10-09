@@ -23,7 +23,8 @@ Line Tools. The self-contained release targets Apple Silicon and macOS 14 or new
 The development app has a macOS 11 deployment target; the selected Python and
 Homebrew packages must also support your macOS version. Older macOS versions
 and Intel Macs have not been validated for distribution.
-Setup installs ffmpeg, mp3rgain, and librsvg (used to build the application icon).
+Setup installs ffmpeg, mp3rgain from its upstream `M-Igashi/tap` Homebrew tap,
+and librsvg (used to build the application icon).
 
 ```sh
 ./setup.sh

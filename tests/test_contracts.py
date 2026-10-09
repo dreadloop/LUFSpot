@@ -215,20 +215,34 @@ def test_decode_nonzero_exit_preserves_bounded_diagnostic(tmp_path):
 
 
 def test_decode_timeout_terminates_child(tmp_path):
-    pid_path = tmp_path / "pid"
-    decoder = _fake_decoder(
-        tmp_path,
-        "import os, time\n"
-        "open(os.environ['FAKE_PID_PATH'], 'w').write(str(os.getpid()))\n"
-        "time.sleep(30)\n",
-    )
-    tools = {"ffmpeg": decoder, "env": {"FAKE_PID_PATH": str(pid_path)}}
-    with patch.object(C, "_duration_timeout", return_value=1):
-        with pytest.raises(C.ToolError, match="timed out after 1 seconds"):
-            list(C._decode_raw_stream("ignored.mp3", tools))
-    pid = int(pid_path.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    decoder = _fake_decoder(tmp_path, "import time\ntime.sleep(30)\n")
+    tools = {"ffmpeg": decoder, "env": {}}
+    processes = []
+    start_process = C._start_process
+
+    def capture_process(*args, **kwargs):
+        # The timeout can expire before the child's Python code starts.
+        # Capture the real process in the parent instead of waiting for a PID file.
+        proc = start_process(*args, **kwargs)
+        processes.append(proc)
+        return proc
+
+    try:
+        with (
+            patch.object(C, "_start_process", side_effect=capture_process),
+            patch.object(C, "_duration_timeout", return_value=1),
+        ):
+            with pytest.raises(C.ToolError, match="timed out after 1 seconds"):
+                list(C._decode_raw_stream("ignored.mp3", tools))
+        assert len(processes) == 1
+        proc = processes[0]
+        assert proc.returncode is not None
+        assert proc not in C._active_processes
+        with pytest.raises(ProcessLookupError):
+            os.kill(proc.pid, 0)
+    finally:
+        for proc in processes:
+            C._stop_process(proc)
 
 
 def test_closing_decode_generator_terminates_child(tmp_path):

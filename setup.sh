@@ -36,8 +36,8 @@ fi
 echo "    Homebrew: $(brew --prefix)"
 
 # 2. Install any missing dependencies.
-for pkg in ffmpeg mp3rgain librsvg; do
-  binary="$pkg"
+for pkg in ffmpeg M-Igashi/tap/mp3rgain librsvg; do
+  binary="${pkg##*/}"
   if [ "$pkg" = "librsvg" ]; then binary="rsvg-convert"; fi
   if command -v "$binary" >/dev/null 2>&1; then
     echo "    $pkg: already installed ($(command -v "$binary"))"

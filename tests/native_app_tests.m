@@ -15,6 +15,33 @@ static void Check(BOOL condition, NSString *message) {
     }
 }
 
+static NSRect LayoutRect(NSView *view) {
+    // Auto Layout aligns content rectangles. Native control frames can include
+    // shadows and other ornamentation whose insets differ between macOS versions.
+    return [view alignmentRectForFrame:view.frame];
+}
+
+@interface PaddedLayoutView : NSView
+@end
+@implementation PaddedLayoutView
+- (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsMake(3, 6, 4, 6); }
+@end
+
+static void TestAlignmentGeometry(void) {
+    PaddedLayoutView *selected = [PaddedLayoutView new];
+    PaddedLayoutView *all = [PaddedLayoutView new];
+    NSRect selectedContent = NSMakeRect(20, 60, 100, 28);
+    NSRect allContent = NSMakeRect(20, 30, 100, 28);
+    selected.frame = [selected frameForAlignmentRect:selectedContent];
+    all.frame = [all frameForAlignmentRect:allContent];
+    Check(NSIntersectsRect(selected.frame, all.frame),
+        @"layout fixture includes overlapping decorative frames");
+    Check(NSEqualRects(LayoutRect(selected), selectedContent) &&
+        NSEqualRects(LayoutRect(all), allContent) &&
+        NSMinY(LayoutRect(selected)) - NSMaxY(LayoutRect(all)) == 2,
+        @"layout checks preserve the content gap despite decorative frame overlap");
+}
+
 // Model the interval after cancellation but before NSTask observes child exit.
 @interface UnreapedTask : NSTask
 @property (nonatomic, assign) BOOL terminateCalled;
@@ -1244,23 +1271,31 @@ static NSDictionary *TestSelected(NSString *root) {
         NSSize minimum = app.window.minSize;
         [app.window setFrame:NSMakeRect(100, 100, minimum.width, minimum.height) display:YES];
         SaveWindowImage(app, [root stringByAppendingPathComponent:dark.boolValue ? @"selected-minimum-dark.png" : @"selected-minimum.png"]);
+        NSRect selected = LayoutRect(app.applySelectedBtn), all = LayoutRect(app.applyBtn);
+        NSRect analyzeSelected = LayoutRect(app.dryRunSelectedBtn), analyzeAll = LayoutRect(app.dryRunBtn);
+        NSRect add = LayoutRect(app.addMoreBtn), remove = LayoutRect(app.removeBtn);
+        NSRect output = LayoutRect(app.openOutputBtn), filter = LayoutRect(app.filterControl);
+        NSRect selection = LayoutRect(app.selectionLabel);
         Check(NSContainsRect(app.reviewModeView.bounds, app.applySelectedBtn.frame) &&
             NSContainsRect(app.reviewModeView.bounds, app.applyBtn.frame) &&
-            fabs(NSMidY(app.addMoreBtn.frame) - NSMidY(app.removeBtn.frame)) < 1 &&
-            fabs(NSHeight(app.addMoreBtn.frame) - NSHeight(app.removeBtn.frame)) < 1 &&
-            fabs(NSMinX(app.applySelectedBtn.frame) - NSMinX(app.applyBtn.frame)) < 1 &&
-            fabs(NSMaxX(app.applySelectedBtn.frame) - NSMaxX(app.applyBtn.frame)) < 1 &&
-            NSMaxY(app.applyBtn.frame) < NSMinY(app.applySelectedBtn.frame) &&
-            NSMinY(app.applySelectedBtn.frame) - NSMaxY(app.applyBtn.frame) <= 4 &&
-            NSMinY(app.filterControl.frame) - NSMaxY(app.removeBtn.frame) <= 6 &&
-            fabs(NSMinX(app.dryRunSelectedBtn.frame) - NSMinX(app.dryRunBtn.frame)) < 1 &&
-            fabs(NSMaxX(app.dryRunSelectedBtn.frame) - NSMaxX(app.dryRunBtn.frame)) < 1 &&
-            NSMaxY(app.dryRunBtn.frame) < NSMinY(app.dryRunSelectedBtn.frame) &&
-            NSMaxX(app.addMoreBtn.frame) < NSMinX(app.dryRunSelectedBtn.frame) &&
-            NSMaxX(app.openOutputBtn.frame) < NSMinX(app.dryRunBtn.frame) &&
-            NSMaxX(app.filterControl.frame) < NSMinX(app.selectionLabel.frame),
-            @"Selected actions retain the upper row with All directly below and no overlap");
-        Check(NSMaxX(app.openOutputBtn.frame) <= NSWidth(app.reviewModeView.bounds) - 19,
+            fabs(NSMidY(add) - NSMidY(remove)) < 1 &&
+            fabs(NSHeight(add) - NSHeight(remove)) < 1 &&
+            fabs(NSMinX(selected) - NSMinX(all)) < 1 &&
+            fabs(NSMaxX(selected) - NSMaxX(all)) < 1 &&
+            fabs(NSMinY(selected) - NSMaxY(all) - 2) < 1 &&
+            fabs(NSMinY(filter) - NSMaxY(remove) - 4) < 1 &&
+            fabs(NSMinX(analyzeSelected) - NSMinX(analyzeAll)) < 1 &&
+            fabs(NSMaxX(analyzeSelected) - NSMaxX(analyzeAll)) < 1 &&
+            fabs(NSMinY(analyzeSelected) - NSMaxY(analyzeAll) - 2) < 1 &&
+            NSMaxX(add) < NSMinX(analyzeSelected) &&
+            NSMaxX(output) < NSMinX(analyzeAll) &&
+            NSMaxX(filter) < NSMinX(selection),
+            [NSString stringWithFormat:@"Selected actions retain the upper row with All directly below and no overlap. "
+                "Normalize=%@/%@, Analyze=%@/%@, Add=%@, Remove=%@, Output=%@, Filter=%@, Selection=%@",
+                NSStringFromRect(selected), NSStringFromRect(all), NSStringFromRect(analyzeSelected),
+                NSStringFromRect(analyzeAll), NSStringFromRect(add), NSStringFromRect(remove),
+                NSStringFromRect(output), NSStringFromRect(filter), NSStringFromRect(selection)]);
+        Check(NSMaxX(output) <= NSWidth(app.reviewModeView.bounds) - 19,
             @"utility row fits with output button visible");
     }
     BOOL sawAnalyzeSelected = NO, sawSelected = NO, sawAnalyzeAll = NO, sawAllAfterSelected = NO;
@@ -1382,6 +1417,7 @@ int main(int argc, const char *argv[]) {
         Check(quitting.resolvedLaunches == 0, @"quit invalidates interpreter discovery before a late launch");
         NSString *root = [NSString stringWithUTF8String:argv[1]];
         Check([delayed respondsToSelector:@selector(showHelp:)], @"the Help menu has an implemented action");
+        TestAlignmentGeometry();
         TestStreams(root);
         TestOmittedRequests(root);
         TestTargets(root);

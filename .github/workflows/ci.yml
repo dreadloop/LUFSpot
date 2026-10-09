@@ -50,7 +50,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: brew install ffmpeg mp3rgain librsvg
+      - run: brew install ffmpeg M-Igashi/tap/mp3rgain librsvg
       - run: python3 -m pip install -e '.[dev]'
       - name: Check installed imports outside the checkout
         working-directory: ${{ runner.temp }}
