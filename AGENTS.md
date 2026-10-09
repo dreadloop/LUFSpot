@@ -43,6 +43,7 @@ clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -DLUFSPOT_BUNDLED_RUNTIME=1
 bash app/build_app.sh
 make build-release                   # self-contained arm64 app and source companion
 make verify-release                  # relocated release runtime and safety smoke
+make package-release                 # rebuild and verify versioned local downloads
 git diff --check
 ```
 

@@ -66,6 +66,26 @@ The developer's ffmpeg generates test fixtures; the app's bundled tools perform
 all analysis, normalization, and output verification. This command does not
 upload, notarize, or enroll an Apple account.
 
+To rebuild and prepare the local download files, run:
+
+```sh
+make package-release
+```
+
+This creates `dist/release-<version>/` with `LUFSpot-<version>-macos-arm64.zip`,
+the matching `LUFSpot-<version>-sources.tar.gz`, and `SHA256SUMS`. The version
+comes from the app and must match `pyproject.toml`. Packaging checks that every
+project file in the source companion matches the current build source. It then
+extracts the ZIP with macOS tools, checks file contents, permissions and symlinks,
+and runs the release verification on the extracted app and source companion.
+Archive metadata uses fixed timestamps and contains no builder identity or
+extended attributes. Packaging leaves the previous download directory intact
+if verification fails. Generated downloads stay out of Git, and the command
+does not upload them. Commit the reviewed source before sharing a release.
+
+To repeat packaging of an existing build without rebuilding, use
+`python3 -m app.package_release`. This refuses stale source companions.
+
 ## Use
 
 1. Open `LUFSpot.app`.
