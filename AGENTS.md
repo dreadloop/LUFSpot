@@ -39,6 +39,8 @@ make test-integration                # needs ffmpeg + mp3rgain
 make test-all                        # everything, including slow tests
 clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror app/main.m
 bash app/build_app.sh
+make build-release                   # self-contained arm64 app and source companion
+make verify-release                  # relocated release runtime and safety smoke
 git diff --check
 ```
 
@@ -48,6 +50,13 @@ runs on pushes to `master` and on pull requests, with a fast Python-matrix job
 and an integration job that runs the full suite and builds `LUFSpot.app`; CI
 also runs `git show --format= --check --diff-merges=first-parent HEAD` on the
 committed HEAD.
+
+The self-contained release is separate from the development app. Its compiled
+launcher uses only bundled Python, and release workers use only bundled audio
+tools. Missing components must fail rather than search the host. Keep the
+dependency URLs and SHA-256 pins in `app/release-dependencies.json`. Share the
+matching source companion and preserve third-party licenses. Local ad-hoc
+signing is not Developer ID signing or notarization. Build commands never upload.
 
 ## Testing
 

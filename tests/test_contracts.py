@@ -633,7 +633,8 @@ def test_build_and_ci_enable_warning_hygiene_and_bundle_project_version():
     root = Path(__file__).parents[1]
     build = (root / "app" / "build_app.sh").read_text()
     ci = (root / ".github" / "workflows" / "ci.yml").read_text()
-    assert "-Wall -Wextra -O2" in build
+    for flag in ("-Wall", "-Wextra", "-Werror", "-O2"):
+        assert flag in build
     assert "-Wall -Wextra -Werror app/main.m" in ci
     assert "lufspot_worker.py" in build
     assert "lufspot_cli.py" not in build

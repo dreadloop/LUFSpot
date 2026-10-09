@@ -16,7 +16,7 @@
 #   make install-dev   # Install dev dependencies
 #   make clean         # Clean test artifacts
 
-.PHONY: help test test-fast test-integration test-properties test-all cov lint fmt typecheck mutate check publish-check install-dev clean
+.PHONY: help test test-fast test-integration test-properties test-all cov lint fmt typecheck mutate check publish-check build-release verify-release install-dev clean
 
 # Default target
 help:
@@ -39,6 +39,8 @@ help:
 	@echo "Combined:"
 	@echo "  make check             - lint + typecheck + test-fast"
 	@echo "  make publish-check     - full tests, native compile, local app build, whitespace"
+	@echo "  make build-release     - build and verify the self-contained Apple Silicon app locally"
+	@echo "  make verify-release    - test dist/LUFSpot.app after relocation"
 	@echo ""
 	@echo "Setup:"
 	@echo "  make install-dev       - Install dev dependencies"
@@ -79,11 +81,11 @@ cov:
 
 # Lint with ruff
 lint:
-	$(PYTHON) -m ruff check backend/ tests/
+	$(PYTHON) -m ruff check backend/ tests/ app/build_release.py tools/verify_release.py
 
 # Format with ruff
 fmt:
-	$(PYTHON) -m ruff format backend/ tests/
+	$(PYTHON) -m ruff format backend/ tests/ app/build_release.py tools/verify_release.py
 
 # Type check with mypy
 typecheck:
@@ -104,6 +106,12 @@ publish-check: lint typecheck test-all
 	bash app/build_app.sh
 	git diff --check
 	@echo "Local checks passed. Review history, licenses, and packaging before publishing."
+
+build-release:
+	$(PYTHON) app/build_release.py
+
+verify-release:
+	$(PYTHON) tools/verify_release.py dist/LUFSpot.app
 
 # ---------------------------------------------------------------------------
 # Setup

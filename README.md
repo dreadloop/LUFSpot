@@ -14,8 +14,9 @@ It also works with MP3s used in other players.
 
 ## Install
 
-LUFSpot v1 is a locally built utility. It is not notarized or distributed with
-a bundled Python runtime.
+LUFSpot is currently built locally. The development build uses installed tools;
+the self-contained build bundles its Python runtime and audio tools. Neither
+build is Developer ID signed or notarized.
 
 Build requirements are Python 3.10 or newer with pip, Homebrew, and Xcode Command
 Line Tools. The app has a macOS 11 deployment target; the selected Python and
@@ -31,6 +32,38 @@ The setup script installs ffmpeg/mp3rgain when missing, bundles the pinned
 Mutagen metadata verifier, builds the native app, and ad-hoc signs it. This is a
 development build. Ad-hoc signing does not provide Developer ID verification or
 notarization for downloaded apps.
+
+### Self-contained local build
+
+On an Apple Silicon Mac with Python 3.10 or newer, Xcode tools, ffmpeg, and
+librsvg installed, run:
+
+```sh
+make build-release
+```
+
+This downloads checksum-pinned dependencies, builds a small FFmpeg configuration,
+collects license notices and corresponding source, ad-hoc signs the app, and
+tests a relocated copy with generated MP3s. Downloads stay in the ignored
+`build/release-downloads/` cache. A bad checksum or failed verification stops the
+build without replacing the previous successful app.
+
+The outputs are `dist/LUFSpot.app` and `dist/LUFSpot-sources.tar.gz`.
+Make the matching source available when sharing the app. The generated archive
+can be a separate download; recipients do not have to download it. Keep it out
+of Git. LUFSpot's original source retains its MIT license; the combined
+LUFSpot/Mutagen program uses GPLv3 terms.
+The app includes dependency license texts in `Contents/Resources/Licenses/`.
+
+The release app uses only bundled Python and audio tools. It requires no
+Homebrew or Python installation on the recipient's Mac. It targets Apple
+Silicon and macOS 14 or later; compatibility on macOS 14 still needs a clean-Mac
+test before public distribution. Intel builds are not provided.
+
+Run `make verify-release` to repeat the relocation and safety smoke checks.
+The developer's ffmpeg generates test fixtures; the app's bundled tools perform
+all analysis, normalization, and output verification. This command does not
+upload, notarize, or enroll an Apple account.
 
 ## Use
 

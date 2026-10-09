@@ -11,6 +11,9 @@
 //  The UI uses AppKit; the Python worker owns audio processing.
 //
 #import <Cocoa/Cocoa.h>
+#ifndef LUFSPOT_BUNDLED_RUNTIME
+#define LUFSPOT_BUNDLED_RUNTIME 0
+#endif
 #import <signal.h>
 #import <unistd.h>
 #import <fcntl.h>
@@ -756,12 +759,19 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 // ---------------------------------------------------------------------------
 
 - (NSString *)findPython {
+#if LUFSPOT_BUNDLED_RUNTIME
+    NSString *contents = NSBundle.mainBundle.bundlePath;
+    contents = [contents stringByAppendingPathComponent:@"Contents"];
+    NSMutableArray<NSString *> *cands = [NSMutableArray arrayWithObject:
+        [contents stringByAppendingPathComponent:@"Frameworks/Python.framework/Versions/3.13/bin/python3.13"]];
+#else
     NSMutableArray<NSString *> *cands = [NSMutableArray arrayWithArray:
         @[@"/opt/homebrew/bin/python3", @"/usr/local/bin/python3", @"/usr/bin/python3"]];
     for (NSString *dir in [[[[NSProcessInfo processInfo] environment] objectForKey:@"PATH"]
                                componentsSeparatedByString:@":"]) {
         if (dir.length) [cands addObject:[dir stringByAppendingPathComponent:@"python3"]];
     }
+#endif
 
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 10.0;
@@ -774,7 +784,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
         NSTask *probe = [[NSTask alloc] init];
         probe.executableURL = [NSURL fileURLWithPath:path];
-        probe.arguments = @[@"-c", @"import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"];
+        probe.arguments = @[@"-I", @"-B", @"-c", @"import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"];
+        probe.environment = [self workerEnvironment];
         NSData *output = LUFSpotRunProbe(probe, nil, 2.0, LUFSpotMaxDiagnosticBytes);
         if (LUFSpotProbeSucceeded(probe, output)) return path;
     }
@@ -786,21 +797,43 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             stringByAppendingPathComponent:@"lufspot/lufspot_worker.py"];
 }
 
+- (NSArray<NSString *> *)workerArguments {
+#if LUFSPOT_BUNDLED_RUNTIME
+    return @[@"-I", @"-B", [self workerScript]];
+#else
+    return @[[self workerScript]];
+#endif
+}
+
+- (NSDictionary<NSString *, NSString *> *)workerEnvironment {
+    NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+#if LUFSPOT_BUNDLED_RUNTIME
+    for (NSString *key in environment.allKeys) {
+        if ([key hasPrefix:@"PYTHON"] || [key hasPrefix:@"DYLD_"]) {
+            [environment removeObjectForKey:key];
+        }
+    }
+    environment[@"PATH"] = @"/usr/bin:/bin";
+    environment[@"LUFSPOT_BUNDLED_RUNTIME"] = @"1";
+#else
+    [environment removeObjectForKey:@"LUFSPOT_BUNDLED_RUNTIME"];
+#endif
+    environment[@"PYTHONDONTWRITEBYTECODE"] = @"1";
+    return environment;
+}
+
 - (void)checkDependenciesOnLaunch {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *py = [weakSelf findPython];
-        NSString *worker = [weakSelf workerScript];
         NSString *failure = nil;
         if (!py.length) {
             failure = @"Python 3.10 or newer was not found or did not respond.";
         } else {
             NSTask *task = [NSTask new];
             task.executableURL = [NSURL fileURLWithPath:py];
-            task.arguments = @[worker];
-            NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
-            environment[@"PYTHONDONTWRITEBYTECODE"] = @"1";
-            task.environment = environment;
+            task.arguments = [weakSelf workerArguments];
+            task.environment = [weakSelf workerEnvironment];
             NSData *request = [NSJSONSerialization dataWithJSONObject:LUFSpotDependencyRequest() options:0 error:nil];
             NSData *output = LUFSpotRunProbe(task, request, 15.0, LUFSpotMaxDiagnosticBytes);
             failure = LUFSpotDependencyFailure(task, output);
@@ -814,8 +847,14 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 - (void)showSetupAlertWithError:(NSString *)error {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"LUFSpot \u2014 setup needed";
+#if LUFSPOT_BUNDLED_RUNTIME
+    alert.messageText = @"LUFSpot could not start";
+    alert.informativeText = [NSString stringWithFormat:
+        @"%@\n\nLUFSpot's bundled components are missing or damaged. Replace the app with a fresh copy.", error];
+#else
     alert.informativeText = [NSString stringWithFormat:
         @"%@\n\nIn the downloaded LUFSpot folder, run ./setup.sh in Terminal, then reopen the app.", error];
+#endif
     alert.alertStyle = NSAlertStyleWarning;
     [alert addButtonWithTitle:@"OK"];
     [alert runModal];
@@ -1833,7 +1872,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (void)launchWorkerWithRequest:(NSDictionary *)request isDryRun:(BOOL)isDryRun python:(NSString *)py {
-    NSString *worker = [self workerScript];
     NSError *serializationError = nil;
     NSData *requestData = [NSJSONSerialization dataWithJSONObject:request options:0 error:&serializationError];
     if (!requestData) {
@@ -1863,11 +1901,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:py];
-    task.arguments = @[worker];
-    NSMutableDictionary *taskEnvironment = [NSMutableDictionary dictionaryWithDictionary:
-        [[NSProcessInfo processInfo] environment]];
-    taskEnvironment[@"PYTHONDONTWRITEBYTECODE"] = @"1";
-    task.environment = taskEnvironment;
+    task.arguments = [self workerArguments];
+    task.environment = [self workerEnvironment];
     NSPipe *inputPipe = [NSPipe pipe];
     // Convert a worker's early exit into a write exception rather than SIGPIPE.
     if (fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == -1) {
@@ -3049,6 +3084,30 @@ int main(int argc, const char *argv[]) {
     (void)argc;
     (void)argv;
     @autoreleasepool {
+#if LUFSPOT_BUNDLED_RUNTIME
+        // Private build verifier. Use the same discovery and startup probe as the UI.
+        if (argc == 2 && strcmp(argv[1], "--lufspot-verify-bundle") == 0) {
+            AppDelegate *delegate = [AppDelegate new];
+            NSString *python = [delegate findPython];
+            if (!python.length) {
+                fprintf(stderr, "Bundled Python is missing or did not respond.\n");
+                return 1;
+            }
+            NSTask *task = [NSTask new];
+            task.executableURL = [NSURL fileURLWithPath:python];
+            task.arguments = [delegate workerArguments];
+            task.environment = [delegate workerEnvironment];
+            NSData *request = [NSJSONSerialization dataWithJSONObject:LUFSpotDependencyRequest() options:0 error:nil];
+            NSData *output = LUFSpotRunProbe(task, request, 15.0, LUFSpotMaxDiagnosticBytes);
+            NSString *failure = LUFSpotDependencyFailure(task, output);
+            if (failure) {
+                fprintf(stderr, "%s\n", failure.UTF8String);
+                return 1;
+            }
+            puts("Bundled runtime verified.");
+            return 0;
+        }
+#endif
         NSApplication *app = [NSApplication sharedApplication];
         AppDelegate *del = [[AppDelegate alloc] init];
         app.delegate = del;

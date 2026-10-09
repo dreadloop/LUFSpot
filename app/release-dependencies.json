@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "architecture": "arm64",
+  "minimum_macos": "14.0",
+  "python": {
+    "version": "3.13.16",
+    "build": "20261003",
+    "runtime": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261003/cpython-3.13.16%2B20261003-aarch64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "9e01f63bbb08576cd9c8bc2d0564d098cb30c8453a0cd4bcf6aef458f6d2a147"
+    },
+    "metadata": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261003/cpython-3.13.16%2B20261003-aarch64-apple-darwin-pgo%2Blto-full.tar.zst",
+      "sha256": "ca3eb5bf8110eaed1c3e516be4bd4d52bcf636f8e888359353f274288406bae7"
+    }
+  },
+  "mutagen": {
+    "version": "1.47.0",
+    "wheel": {
+      "url": "https://files.pythonhosted.org/packages/b0/7a/620f945b96be1f6ee357d211d5bf74ab1b7fe72a9f1525aafbfe3aee6875/mutagen-1.47.0-py3-none-any.whl",
+      "sha256": "edd96f50c5907a9539d8e5bba7245f62c9f520aef333d13392a79a4f70aca719"
+    },
+    "source": {
+      "url": "https://files.pythonhosted.org/packages/81/e6/64bc71b74eef4b68e61eb921dcf72dabd9e4ec4af1e11891bbd312ccbb77/mutagen-1.47.0.tar.gz",
+      "sha256": "719fadef0a978c31b4cf3c956261b3c58b6948b32023078a2117b1de09f0fc99"
+    }
+  },
+  "ffmpeg": {
+    "version": "9.0.2",
+    "source": {
+      "url": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz",
+      "sha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
+    }
+  },
+  "mp3rgain": {
+    "version": "3.9.2",
+    "binary": {
+      "url": "https://github.com/M-Igashi/mp3rgain/releases/download/v3.9.2/mp3rgain-v3.9.2-macos-universal.tar.gz",
+      "sha256": "88376344fcdbefb5382910e62077186fb5f2684dc9f2a7ffe9286fc439a37ba9"
+    },
+    "source": {
+      "url": "https://github.com/M-Igashi/mp3rgain/archive/refs/tags/v3.9.2.tar.gz",
+      "sha256": "882c2c7dda84d04189233764f74586721db46426f6724c67551e1987b7b4f81d"
+    }
+  }
+}

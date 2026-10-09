@@ -10,6 +10,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP="$ROOT/LUFSpot.app"
+RELEASE=0
+MACOS_MIN=11.0
+COMPILE_FLAGS=()
+if [ "$#" -gt 0 ]; then
+  if [ "$#" -ne 2 ] || [ "$1" != "--release-stage" ] || \
+      [[ "$2" != /*/LUFSpot.app ]] || [ "$2" = "$APP" ]; then
+    echo "Usage: bash app/build_app.sh [--release-stage /absolute/staging/LUFSpot.app]" >&2
+    exit 1
+  fi
+  APP="$2"
+  RELEASE=1
+  MACOS_MIN=14.0
+  COMPILE_FLAGS=(-DLUFSPOT_BUNDLED_RUNTIME=1)
+fi
 CONTENTS="$APP/Contents"
 MACOS="$CONTENTS/MacOS"
 RES="$CONTENTS/Resources/lufspot"
@@ -27,14 +41,16 @@ test -n "$VERSION"
 
 # Bundle the small Python runtime dependency so metadata verification never
 # silently degrades based on whichever Python happens to launch the app.
-python3 -m pip install --disable-pip-version-check --no-compile \
-  --requirement "$ROOT/requirements-runtime.txt" --target "$VENDOR"
-rm -rf "$VENDOR/bin" "$VENDOR/share"
-find "$VENDOR" -type d -name __pycache__ -prune -exec rm -rf {} +
-test -d "$VENDOR/mutagen"
-test ! -d "$VENDOR/bin"
-test ! -d "$VENDOR/share"
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$VENDOR" python3 -c 'import mutagen'
+if [ "$RELEASE" -eq 0 ]; then
+  python3 -m pip install --disable-pip-version-check --no-compile \
+    --requirement "$ROOT/requirements-runtime.txt" --target "$VENDOR"
+  rm -rf "$VENDOR/bin" "$VENDOR/share"
+  find "$VENDOR" -type d -name __pycache__ -prune -exec rm -rf {} +
+  test -d "$VENDOR/mutagen"
+  test ! -d "$VENDOR/bin"
+  test ! -d "$VENDOR/share"
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$VENDOR" python3 -c 'import mutagen'
+fi
 
 # Build a complete .icns from the vector source.
 ICONSET="$CONTENTS/Resources/appicon.iconset"
@@ -77,7 +93,7 @@ JSON
 JSON
 
   if ! xcrun actool --compile "$ASSET_TMP/out" \
-      --platform macosx --minimum-deployment-target 11.0 \
+      --platform macosx --minimum-deployment-target "$MACOS_MIN" \
       --app-icon AppIcon --output-partial-info-plist "$ASSET_TMP/partial.plist" \
       "$ASSET_CATALOG" >/dev/null 2>"$ASSET_TMP/actool.log"; then
     cat "$ASSET_TMP/actool.log" >&2
@@ -93,7 +109,8 @@ rm -rf "$ICONSET"
 # Compile the native drop-target executable.
 echo "==> Compiling native app executable"
 clang -framework AppKit -framework Foundation -framework UniformTypeIdentifiers -framework UserNotifications -framework QuartzCore \
-      -mmacosx-version-min=11.0 -fobjc-arc -Wall -Wextra -O2 -o "$MACOS/LUFSpot" "$SCRIPT_DIR/main.m"
+      -mmacosx-version-min="$MACOS_MIN" ${COMPILE_FLAGS[@]+"${COMPILE_FLAGS[@]}"} \
+      -fobjc-arc -Wall -Wextra -Werror -O2 -o "$MACOS/LUFSpot" "$SCRIPT_DIR/main.m"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -154,20 +171,26 @@ PLIST
 
 plutil -replace CFBundleVersion -string "$VERSION" "$CONTENTS/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$CONTENTS/Info.plist"
+plutil -replace LSMinimumSystemVersion -string "$MACOS_MIN" "$CONTENTS/Info.plist"
+if [ "$RELEASE" -eq 1 ]; then
+  plutil -insert LUFSpotSelfContained -bool YES "$CONTENTS/Info.plist"
+fi
 test -f "$CONTENTS/Resources/appicon.icns"
-test -d "$VENDOR/mutagen"
+if [ "$RELEASE" -eq 0 ]; then
+  test -d "$VENDOR/mutagen"
 
-# Ad-hoc sign and verify the local development bundle. This does not provide
-# Developer ID verification, notarization, or remove download quarantine.
-if command -v codesign >/dev/null 2>&1; then
-  echo "==> Ad-hoc signing"
-  find "$APP" -type d -name __pycache__ -prune -exec rm -rf {} +
-  find "$APP" -type f -name '*.pyc' -delete
-  codesign --force --deep --sign - "$APP"
-  codesign --verify --deep --strict "$APP"
-else
-  echo "ERROR: codesign is required to build LUFSpot.app on macOS." >&2
-  exit 1
+  # Ad-hoc sign and verify the local development bundle. This does not provide
+  # Developer ID verification, notarization, or remove download quarantine.
+  if command -v codesign >/dev/null 2>&1; then
+    echo "==> Ad-hoc signing"
+    find "$APP" -type d -name __pycache__ -prune -exec rm -rf {} +
+    find "$APP" -type f -name '*.pyc' -delete
+    codesign --force --deep --sign - "$APP"
+    codesign --verify --deep --strict "$APP"
+  else
+    echo "ERROR: codesign is required to build LUFSpot.app on macOS." >&2
+    exit 1
+  fi
 fi
 
 echo "Built $APP"

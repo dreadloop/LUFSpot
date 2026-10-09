@@ -218,7 +218,8 @@ def _filesystem_tool_error(action, exc):
 def find_tools() -> dict[str, str | dict[str, str]]:
     """Locate ffmpeg / ffprobe / mp3rgain.
 
-    Platform-agnostic: the system ``PATH`` is searched first (so a tool
+    Release workers require the bundle's tools and never fall back to the host.
+    Development workers search the system ``PATH`` first (so a tool
     installed by any package manager is found), with the common Homebrew
     directories kept as a macOS convenience fallback. Raises ToolError if a
     tool is missing.
@@ -229,6 +230,16 @@ def find_tools() -> dict[str, str | dict[str, str]]:
             "Run ./setup.sh to rebuild LUFSpot with its metadata verifier."
         )
     env = dict(os.environ)
+    if env.get("LUFSPOT_BUNDLED_RUNTIME") == "1":
+        tool_dir = os.path.abspath(os.path.join(_MODULE_DIR, "..", "..", "MacOS", "tools"))
+        env["PATH"] = os.pathsep.join([tool_dir, "/usr/bin", "/bin"])
+        bundled: dict[str, str | dict[str, str]] = {"env": env}
+        for name in ("ffmpeg", "ffprobe", "mp3rgain"):
+            bundled_path = os.path.join(tool_dir, name)
+            if not os.path.isfile(bundled_path) or not os.access(bundled_path, os.X_OK):
+                raise ToolError(f"Bundled component is missing or damaged: {name}")
+            bundled[name] = bundled_path
+        return bundled
     search_path = os.pathsep.join([env.get("PATH", "")] + HOMEBREW_PATHS)
     env["PATH"] = search_path
     tools: dict[str, str | dict[str, str]] = {}
