@@ -46,7 +46,7 @@ git diff --check
 
 `make check`, `make test-fast`, lint, typecheck, the `clang` line, and
 `git diff --check` need no external audio tools. `.github/workflows/ci.yml`
-runs on pushes to `master` and on pull requests, with a fast Python-matrix job
+runs on pushes to `main` and on pull requests, with a fast Python-matrix job
 and an integration job that runs the full suite and builds `LUFSpot.app`; CI
 also runs `git show --format= --check --diff-merges=first-parent HEAD` on the
 committed HEAD.
