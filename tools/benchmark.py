@@ -68,7 +68,7 @@ def main():
         )
         for rows, _ in (cached_result, uncached_result):
             if len(rows) != len(sources) or any(row["status"] not in {"NORMALIZED", "CAP_NORMALIZED"} for row in rows):
-                raise RuntimeError(f"benchmark normalization failed: {rows}")
+                raise RuntimeError(f"Benchmark normalization failed: {rows}")
         print(json.dumps({
             "tracks": len(sources),
             "duration_seconds_each": duration_seconds,

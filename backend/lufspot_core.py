@@ -75,7 +75,7 @@ PEAK_CEILING_DBTP = -1.0     # maximum allowed true peak when boosting
 STEP_DB = 1.5                # display/target quantization (approximately 1.5 dB)
 EXACT_STEP_DB = 20 * math.log10(2) / 4  # MP3 global gain multiplies by 2^(1/4)
 MAX_STEPS = 30               # safety cap (~ +45 dB / -45 dB)
-OUTPUT_FOLDER_NAME = "Normalized Audio"
+OUTPUT_FOLDER_NAME = "LUFSpot Normalized Audio"
 ANALYSIS_CACHE_VERSION = 1
 # A file whose measured loudness is within this distance of the selected LUFS
 # target is treated as "already optimal" (do nothing). The natural
@@ -195,18 +195,25 @@ class ToolError(Exception):
     """Raised when a required external tool is missing or misbehaves."""
 
 
-def _filesystem_tool_error(action, exc):
+def _filesystem_tool_error(action, exc, *, access="unknown"):
     """Translate common filesystem failures without exposing opaque errno text."""
     if exc.errno == errno.ENOSPC:
-        message = "Disk full — free space or choose another output folder"
+        message = "Disk full. Free space or choose another output folder."
     elif exc.errno == errno.ENAMETOOLONG:
-        message = "Filename too long — shorten the file or folder names"
+        message = "File path too long. Shorten the file or folder names."
     elif exc.errno in (errno.EACCES, errno.EPERM):
-        message = "Permission denied — choose a writable output folder"
+        if access == "input":
+            message = "Cannot read the input file. Check its permissions."
+        elif access == "output":
+            message = "Cannot write to the output folder. Choose a writable folder."
+        else:
+            message = "Permission denied. Check the file and folder permissions."
     elif exc.errno == errno.EROFS:
-        message = "Output volume is read-only — choose another output folder"
+        message = "Output drive is read-only. Choose another output folder."
     else:
         message = f"{action}: {exc}"
+    if exc.errno in (errno.ENOSPC, errno.ENAMETOOLONG, errno.EACCES, errno.EPERM, errno.EROFS):
+        message = f"{action}: {message}"
     return ToolError(message)
 
 
@@ -223,12 +230,13 @@ def find_tools() -> dict[str, str | dict[str, str]]:
     directories kept as a macOS convenience fallback. Raises ToolError if a
     tool is missing.
     """
-    if not MUTAGEN_AVAILABLE:
-        raise ToolError(
-            "Required Python dependency not found: mutagen. "
-            "Run ./setup.sh to rebuild LUFSpot with its metadata verifier."
-        )
     env = dict(os.environ)
+    if not MUTAGEN_AVAILABLE:
+        remedy = ("Reinstall LUFSpot." if env.get("LUFSPOT_BUNDLED_RUNTIME") == "1"
+                  else "Run ./setup.sh to rebuild the development app.")
+        raise ToolError(
+            "Metadata verification is unavailable. " + remedy
+        )
     if env.get("LUFSPOT_BUNDLED_RUNTIME") == "1":
         tool_dir = os.path.abspath(os.path.join(_MODULE_DIR, "..", "..", "MacOS", "tools"))
         env["PATH"] = os.pathsep.join([tool_dir, "/usr/bin", "/bin"])
@@ -236,7 +244,7 @@ def find_tools() -> dict[str, str | dict[str, str]]:
         for name in ("ffmpeg", "ffprobe", "mp3rgain"):
             bundled_path = os.path.join(tool_dir, name)
             if not os.path.isfile(bundled_path) or not os.access(bundled_path, os.X_OK):
-                raise ToolError(f"Bundled component is missing or damaged: {name}")
+                raise ToolError(f"A required component is missing or cannot run: {name}. Reinstall LUFSpot.")
             bundled[name] = bundled_path
         return bundled
     search_path = os.pathsep.join([env.get("PATH", "")] + HOMEBREW_PATHS)
@@ -246,10 +254,8 @@ def find_tools() -> dict[str, str | dict[str, str]]:
         path = shutil.which(name, path=search_path)
         if not path:
             raise ToolError(
-                "Required tool not found: %s.\n"
-                "Install ffmpeg and mp3rgain (e.g. Homebrew on macOS, your "
-                "distribution's package manager on Linux) and ensure they "
-                "are on PATH, then retry." % name
+                "Required tool not found: %s. Install ffmpeg and mp3rgain, "
+                "make sure they are on PATH, then retry." % name
             )
         tools[name] = path
     tools["env"] = env
@@ -356,7 +362,7 @@ def _run(tools, cmd, timeout=SHORT_TOOL_TIMEOUT_SECONDS, operation="tool", **kw)
 def _require_success(proc, operation):
     if proc.returncode != 0:
         snippet = proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
-        raise ToolError(f"{operation} failed (rc={proc.returncode}): {snippet}")
+        raise ToolError(f"{operation} failed (exit code {proc.returncode}): {snippet}")
 
 
 # ---------------------------------------------------------------------------
@@ -389,10 +395,10 @@ def _probe_all(path, tools):
         "-show_format",
         "-of", "json", path,
     ]
-    proc = _run(tools, cmd)
-    _require_success(proc, "audio probe")
+    proc = _run(tools, cmd, operation="Audio probe")
+    _require_success(proc, "Audio probe")
     if proc.stderr.strip():
-        raise ToolError("audio probe reported errors: " + proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN])
+        raise ToolError("Audio probe reported errors: " + proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN])
     try:
         data = json.loads(proc.stdout.decode("utf-8", "replace"))
     except json.JSONDecodeError as exc:
@@ -439,23 +445,23 @@ def measure_integrated_lufs(path, tools, duration=None):
     ]
     proc = _run(
         tools, cmd, timeout=_duration_timeout(duration),
-        operation="integrated loudness analysis",
+        operation="Loudness analysis",
     )
     if proc.returncode != 0:
         snippet = proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
         raise ToolError(
-            "ffmpeg loudnorm failed (rc=%d): %s" % (proc.returncode, snippet)
+            "Loudness analysis failed (exit code %d): %s" % (proc.returncode, snippet)
         )
     text = proc.stderr.decode("utf-8", "replace")
     m = re.search(r'"input_i"\s*:\s*"([-\d.eE+inf]+)"', text, re.IGNORECASE)
     if not m:
-        raise ToolError("loudnorm returned no integrated loudness")
+        raise ToolError("Loudness analysis returned no measurement.")
     value = m.group(1).lower()
     if value in ("inf", "-inf", "nan"):
-        raise ToolError("integrated loudness is undefined (silence?)")
+        raise ToolError("Loudness could not be measured. The file may be silent.")
     measured = float(value)
     if not math.isfinite(measured):
-        raise ToolError("integrated loudness is not finite")
+        raise ToolError("Loudness analysis returned an invalid measurement.")
     return measured
 
 
@@ -478,11 +484,11 @@ def measure_true_peak(path, tools, mult=4, sr=None, duration=None):
             "-show_entries", "stream=sample_rate",
             "-select_streams", "a:0", "-of", "csv=p=0", path,
         ]
-        proc = _run(tools, cmd)
-        _require_success(proc, "sample-rate probe")
+        proc = _run(tools, cmd, operation="Sample-rate probe")
+        _require_success(proc, "Sample-rate probe")
         out = proc.stdout.decode().strip()
         if not out:
-            raise ToolError("could not read sample rate")
+            raise ToolError("Could not read the sample rate.")
         sr = int(out.splitlines()[0])
     osr = sr * mult
     cmd = [
@@ -491,20 +497,20 @@ def measure_true_peak(path, tools, mult=4, sr=None, duration=None):
     ]
     proc = _run(
         tools, cmd, timeout=_duration_timeout(duration),
-        operation="true-peak analysis",
+        operation="True-peak analysis",
     )
-    _require_success(proc, "true-peak analysis")
+    _require_success(proc, "True-peak analysis")
     text = proc.stderr.decode("utf-8", "replace")
 
     peaks = re.findall(r"Peak level dB:\s*([-\d.eE+inf]+)", text)
     if not peaks:
-        raise ToolError("astats returned no peak level")
+        raise ToolError("True-peak analysis returned no measurement.")
 
     # astats reports cumulative per-channel and overall peaks at end of stream.
     value = max(float(p) for p in peaks)
     if math.isinf(value) or math.isnan(value):
         # No finite measurement means the verification cannot be trusted.
-        raise ToolError("true peak is undefined or not finite")
+        raise ToolError("True peak could not be measured.")
     return value
 
 
@@ -517,7 +523,7 @@ def analyze(path, tools, _probed_info=None):
     try:
         info = _probed_info or _probe_all(path, tools)
         if info.get("codec") != "mp3":
-            raise ToolError("input audio codec is not MP3")
+            raise ToolError("The file does not contain MP3 audio.")
         sr = info["sample_rate"]
         duration = info.get("duration")
         lufs = measure_integrated_lufs(path, tools, duration=duration)
@@ -530,11 +536,14 @@ def analyze(path, tools, _probed_info=None):
             "probe_info": info,
         }
     except Exception as exc:  # noqa: BLE001 - want any analysis failure captured
+        error = (_filesystem_tool_error("Could not analyze the file", exc,
+                 access="input" if exc.filename == path else "unknown")
+                 if isinstance(exc, OSError) else exc)
         return {
             "ok": False,
             "integrated_lufs": None,
             "true_peak_dbtp": None,
-            "error": str(exc),
+            "error": str(error),
             "probe_info": None,
         }
 
@@ -557,7 +566,7 @@ def input_fingerprint(path):
     if (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
         after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
     ) or os.path.realpath(path) != canonical:
-        raise ToolError("input changed while fingerprinting")
+        raise ToolError("The input file changed while it was being checked. Analyze it again.")
     return {
         "canonical_path": canonical,
         "size": stat.st_size,
@@ -673,7 +682,7 @@ def validate_target_lufs(target_lufs):
             or not math.isfinite(target_lufs)
             or not math.isclose(target_lufs * scale, round(target_lufs * scale), abs_tol=1e-9,
                                 rel_tol=0)):
-        raise ValueError("target LUFS must be a number from -30 to -5 with at most one decimal place")
+        raise ValueError("Enter a target from -30 to -5 LUFS with at most one decimal place.")
     return float(target_lufs)
 
 
@@ -707,22 +716,22 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
     """
     target_lufs = validate_target_lufs(target_lufs)
     if not isinstance(integrated_lufs, (int, float)) or isinstance(integrated_lufs, bool):
-        raise ValueError("integrated loudness must be a finite number")
+        raise ValueError("The loudness measurement is invalid.")
     if not math.isfinite(integrated_lufs):
-        raise ValueError("integrated loudness must be a finite number")
+        raise ValueError("The loudness measurement is invalid.")
     if not isinstance(true_peak_dbtp, (int, float)) or isinstance(true_peak_dbtp, bool):
-        raise ValueError("true peak must be finite or -inf")
+        raise ValueError("The true-peak measurement is invalid.")
     if math.isnan(true_peak_dbtp) or true_peak_dbtp == float("inf"):
-        raise ValueError("true peak must be finite or -inf")
+        raise ValueError("The true-peak measurement is invalid.")
 
-    # Silent/degenerate file: true peak is -inf, cannot measure peak safely.
+    # An unavailable peak cannot establish whether a boost is safe.
     # Reject any positive gain (boosting) to avoid massive unsafe amplification.
     # Attenuation still obeys the same per-pass MAX_STEPS cap as measured audio.
     if true_peak_dbtp == float("-inf") or math.isinf(true_peak_dbtp):
         ideal = target_lufs - integrated_lufs
         warnings = []
         if ideal > 0:
-            warnings.append("silent or degenerate audio; cannot measure true peak, boost rejected")
+            warnings.append("True peak could not be measured. No boost will be applied.")
         steps = 0 if ideal >= 0 else _target_gain_steps(ideal)
         return GainPlan(
             ideal_gain_db=ideal,
@@ -730,7 +739,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
             steps=steps,
             internal_status=("PEAK_LIMITED" if ideal > 0 else
                              "ALREADY_OPTIMAL" if steps == 0 else "NORMALIZED"),
-            reason="silent or degenerate audio; cannot measure true peak",
+            reason="True peak could not be measured.",
             warnings=warnings,
         )
 
@@ -755,12 +764,12 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
     # into clamping/wrapping surprises.
     desired = ideal
     if desired > MAX_STEPS * STEP_DB:
-        warnings.append("ideal boost %.1f dB exceeds cap %.1f dB"
+        warnings.append("Required boost: %.1f dB. Per-run limit: %.1f dB."
                         % (desired, MAX_STEPS * STEP_DB))
         desired = MAX_STEPS * STEP_DB
     elif desired < -MAX_STEPS * STEP_DB:
-        warnings.append("ideal attenuation %.1f dB exceeds cap"
-                        % desired)
+        warnings.append("Required reduction: %.1f dB. Per-run limit: %.1f dB."
+                        % (abs(desired), MAX_STEPS * STEP_DB))
         desired = -MAX_STEPS * STEP_DB
 
     if desired <= 0:
@@ -784,9 +793,8 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
             peak_limited_max_db=peak_limited_max,
             steps=steps,
             internal_status="NORMALIZED",
-            reason=("attenuate %s%.1f dB to approach %g LUFS"
-                    % ("+" if steps * STEP_DB > 0 else "",
-                       steps * STEP_DB, target_lufs)),
+            reason=("Reduce by %.1f dB toward %g LUFS."
+                    % (abs(steps * STEP_DB), target_lufs)),
             warnings=warnings,
         )
 
@@ -794,11 +802,11 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
     if peak_limited_max < EXACT_STEP_DB:
         # Even a single +1.5 dB step would push past the -1 dBTP ceiling.
         if peak_limited_max <= 0:
-            reason = ("true peak %.1f dBTP already at/above ceiling; "
-                      "cannot boost safely" % true_peak_dbtp)
+            reason = ("True peak: %.1f dBTP. At or above the -1 dBTP ceiling, "
+                      "so no boost will be applied." % true_peak_dbtp)
         else:
-            reason = ("max safe boost %.2f dB < 1.5 dB step; "
-                      "cannot boost safely" % peak_limited_max)
+            reason = ("Safe boost limit: %.2f dB. "
+                      "No gain step fits within the -1 dBTP ceiling." % peak_limited_max)
         return GainPlan(
             ideal_gain_db=ideal,
             peak_limited_max_db=peak_limited_max,
@@ -827,8 +835,8 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
             peak_limited_max_db=peak_limited_max,
             steps=steps,
             internal_status="PEAK_LIMITED",
-            reason=("boost limited to %+.1f dB by true-peak ceiling "
-                    "(ideal %+.1f dB)" % (steps * STEP_DB, desired)),
+            reason=("Boost limited to %+.1f dB by the -1 dBTP ceiling "
+                    "(requested %+.1f dB)." % (steps * STEP_DB, desired)),
             warnings=warnings,
         )
     return GainPlan(
@@ -836,7 +844,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
         peak_limited_max_db=peak_limited_max,
         steps=steps,
         internal_status="NORMALIZED",
-        reason=("boost %+.1f dB to approach %g LUFS" % (steps * STEP_DB, target_lufs)),
+        reason=("Boost by %+.1f dB toward %g LUFS." % (steps * STEP_DB, target_lufs)),
         warnings=warnings,
     )
 
@@ -928,22 +936,25 @@ def apply_lossless_gain(src, dst, steps, tools):
     try:
         os.makedirs(dst_dir, exist_ok=True)
     except OSError as exc:
-        raise _filesystem_tool_error("Failed to create output directory", exc) from exc
+        raise _filesystem_tool_error("Could not create the output folder", exc, access="output") from exc
 
     try:
         fd, tmp = tempfile.mkstemp(suffix=".lufspot_tmp", dir=dst_dir)
         os.close(fd)
     except OSError as exc:
-        raise _filesystem_tool_error("Failed to create temporary file", exc) from exc
+        raise _filesystem_tool_error("Could not create a temporary file", exc, access="output") from exc
 
     _register_tmp(tmp)
     try:
         try:
             _copy_input(src, tmp)
         except OSError as exc:
-            raise _filesystem_tool_error("Failed to copy input", exc) from exc
+            raise _filesystem_tool_error(
+                "Could not copy the input file", exc,
+                access="input" if exc.filename == src else "output" if exc.filename == tmp else "unknown",
+            ) from exc
         cmd = [tools["mp3rgain"], "-g", str(int(steps)), "-p", tmp]
-        proc = _run(tools, cmd)
+        proc = _run(tools, cmd, operation="Gain adjustment")
         if proc.returncode != 0:
             raise ToolError(
                 "mp3rgain failed: "
@@ -1066,11 +1077,11 @@ def _get_sample_rate(path, tools):
         "-show_entries", "stream=sample_rate",
         "-select_streams", "a:0", "-of", "csv=p=0", path,
     ]
-    proc = _run(tools, cmd)
-    _require_success(proc, "sample-rate probe")
+    proc = _run(tools, cmd, operation="Sample-rate probe")
+    _require_success(proc, "Sample-rate probe")
     out = proc.stdout.decode().strip()
     if not out:
-        raise ToolError("could not read sample rate")
+        raise ToolError("Could not read the sample rate.")
     return int(out.splitlines()[0])
 
 
@@ -1129,11 +1140,11 @@ def _get_frame_count(path, tools):
         "-show_entries", "packet=size",
         "-select_streams", "a:0", "-of", "csv=p=0", path,
     ]
-    proc = _run(tools, cmd)
-    _require_success(proc, "frame-count probe")
+    proc = _run(tools, cmd, operation="Frame-count probe")
+    _require_success(proc, "Frame-count probe")
     lines = [line.rstrip(",") for line in proc.stdout.decode().strip().splitlines()]
     if not lines or any(not line.isdigit() or int(line) <= 0 for line in lines):
-        raise ToolError("frame-count probe returned invalid packet sizes")
+        raise ToolError("Could not verify the MP3 frame count: invalid packet sizes.")
     return len(lines)
 
 
@@ -1223,7 +1234,7 @@ def _compare_id3_frames(original, result):
             try:
                 payloads_match = orig_frame._writeData() == result_frame._writeData()
             except Exception as exc:  # noqa: BLE001
-                raise ToolError(f"could not verify ID3 frame {frame_id}: {exc}") from exc
+                raise ToolError(f"Could not verify ID3 frame {frame_id}: {exc}") from exc
             if not payloads_match:
                 changed.append(frame_id)
 
@@ -1368,11 +1379,11 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None, target_lufs=TARGET_
     row = _blank_row(src, dst, target_lufs)
     if not src.lower().endswith(".mp3"):
         row["status"] = "SKIPPED_NOT_MP3"
-        row["warnings"] = "not an MP3 file"
+        row["warnings"] = "The filename does not end in .mp3."
         return row, None, None, None
     if not os.path.isfile(src):
         row["status"] = "SKIPPED_NOT_FOUND"
-        row["warnings"] = "input file not found"
+        row["warnings"] = "The input file is missing or is not a regular file."
         return row, None, None, None
 
     try:
@@ -1380,11 +1391,13 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None, target_lufs=TARGET_
         cached = cached_analysis_for(src, analysis_cache, current_fingerprint=before)
         a = dict(cached if cached else analyze(src, tools))
         if input_fingerprint(src) != before:
-            raise ToolError("input changed during analysis")
+            raise ToolError("The input file changed during analysis. Analyze it again.")
         a["_fingerprint"] = before
     except (OSError, ToolError) as exc:
         row["status"] = "FAILED"
-        row["warnings"] = str(exc)
+        error = (_filesystem_tool_error("Could not analyze the input file", exc, access="input")
+                 if isinstance(exc, OSError) else exc)
+        row["warnings"] = str(error)
         return row, None, None, None
     if not a["ok"]:
         row["status"] = "FAILED"
@@ -1398,7 +1411,7 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None, target_lufs=TARGET_
         plan = choose_gain(a["integrated_lufs"], a["true_peak_dbtp"], target_lufs)
     except (TypeError, ValueError) as exc:
         row["status"] = "FAILED"
-        row["warnings"] = "invalid audio analysis: " + str(exc)
+        row["warnings"] = "Invalid audio measurement: " + str(exc)
         return row, None, None, None
     row["ideal_gain_db"] = "%+.2f" % plan.ideal_gain_db
     row["peak_limited_max_gain_db"] = "%+.2f" % plan.peak_limited_max_db
@@ -1429,8 +1442,14 @@ def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     candidate = None
     try:
         _check_cancelled()
-        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-        fd, candidate = tempfile.mkstemp(suffix=".lufspot_verify_tmp", dir=os.path.dirname(dst) or ".")
+        try:
+            os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        except OSError as exc:
+            raise _filesystem_tool_error("Could not create the output folder", exc, access="output") from exc
+        try:
+            fd, candidate = tempfile.mkstemp(suffix=".lufspot_verify_tmp", dir=os.path.dirname(dst) or ".")
+        except OSError as exc:
+            raise _filesystem_tool_error("Could not create a temporary file", exc, access="output") from exc
         os.close(fd)
         _register_tmp(candidate)
         apply_lossless_gain(src, candidate, plan.steps, tools)
@@ -1441,13 +1460,22 @@ def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
         )
         if not ok:
             failed = [key for key, value in checks.items() if value is False]
-            raise ToolError("verification failed: " + ", ".join(failed))
+            readable_names = {
+                "codec_mp3": "audio format", "sample_rate_same": "sample rate",
+                "bitrate_same": "bitrate", "frame_count_same": "frame count",
+                "reanalyze_ok": "loudness measurement", "gain_matches": "gain change",
+                "true_peak_safe": "true peak", "metadata_ok": "metadata",
+                "no_reencode": "decoded audio",
+            }
+            raise ToolError("Output verification failed: "
+                            + ", ".join(readable_names.get(key, key) for key in failed)
+                            + ". No copy was saved.")
         if input_fingerprint(src) != a["_fingerprint"]:
-            raise ToolError("input changed during normalization")
+            raise ToolError("The input file changed during normalization. No copy was saved. Analyze it again.")
         try:
             published = _publish_candidate(candidate, dst)
         except OSError as exc:
-            raise _filesystem_tool_error("failed to publish verified output", exc) from exc
+            raise _filesystem_tool_error("Could not save the verified output", exc, access="output") from exc
         row["output_path"] = published
         row["actual_mp3_gain_db"] = "%+.2f" % (plan.steps * STEP_DB)
         for key in ("resulting_lufs", "resulting_tp"):
@@ -1456,7 +1484,9 @@ def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
         row["reason"] = plan.reason
     except Exception as exc:  # A single failed file must not abort its batch.
         row["status"] = "FAILED"
-        error = _filesystem_tool_error("file operation failed", exc) if isinstance(exc, OSError) else exc
+        error = (_filesystem_tool_error(
+            "Could not process the file", exc, access="input" if exc.filename == src else "unknown"
+        ) if isinstance(exc, OSError) else exc)
         warn.append(str(error))
     finally:
         if candidate is not None:
@@ -1465,7 +1495,7 @@ def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
             except FileNotFoundError:
                 _unregister_tmp(candidate)
             except OSError as exc:
-                warn.append("could not remove temporary candidate: " + str(exc))
+                warn.append("Could not remove a temporary output file: " + str(exc))
             else:
                 _unregister_tmp(candidate)
     row["warnings"] = "; ".join(warn)
@@ -1573,7 +1603,11 @@ def _collect_items(paths, output_root_override=None):
     else:
         output_root = os.path.join(base, OUTPUT_FOLDER_NAME)
 
-    output_real = os.path.realpath(output_root)
+    # Existing output trees remain excluded after the output-folder rename.
+    output_reals = {
+        os.path.realpath(output_root),
+        os.path.realpath(os.path.join(os.path.dirname(output_root), "Normalized Audio")),
+    }
 
     def identity(path):
         try:
@@ -1582,18 +1616,18 @@ def _collect_items(paths, output_root_override=None):
         except OSError:
             return None
 
-    output_identity = identity(output_real)
+    output_identities = {value for path in output_reals if (value := identity(path)) is not None}
 
     def inside_output(path):
         _check_cancelled()
         canonical = os.path.realpath(path)
-        if canonical == output_real or canonical.startswith(output_real + os.sep):
+        if any(canonical == path or canonical.startswith(path + os.sep) for path in output_reals):
             return True
-        if output_identity is None:
+        if not output_identities:
             return False
         current = canonical
         while True:
-            if identity(current) == output_identity:
+            if identity(current) in output_identities:
                 return True
             parent = os.path.dirname(current)
             if parent == current:
@@ -1674,7 +1708,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
         try:
             row = worker_fn(fp, dst, tools, analysis_cache=analysis_cache, target_lufs=target_lufs)
         except Exception as exc:  # noqa: BLE001
-            row = _failed_row(fp, "worker error: " + str(exc), target_lufs)
+            row = _failed_row(fp, "Could not process the file: " + str(exc), target_lufs)
         if on_progress or on_result:
             with _lock:
                 _done[0] += 1
@@ -1713,7 +1747,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
                     rows[idx] = future.result()
                 except Exception as exc:
                     fp, dst = destinations[idx]
-                    rows[idx] = _failed_row(fp, "worker error: " + str(exc), target_lufs)
+                    rows[idx] = _failed_row(fp, "Could not process the file: " + str(exc), target_lufs)
 
     return rows
 
@@ -1734,14 +1768,14 @@ def _build_destinations(paths, output_root=None, content_roots=None):
         _check_cancelled()
         if content_roots is not None:
             if fp not in content_roots:
-                raise ToolError("content_roots must include every selected file")
+                raise ToolError("The request is missing a content root for a selected file.")
             cr = content_roots[fp]
             if os.path.commonpath([os.path.realpath(fp), os.path.realpath(cr)]) != os.path.realpath(cr):
-                raise ToolError("input is outside its content root")
+                raise ToolError("A selected file is outside its source folder.")
         rel = os.path.relpath(os.path.realpath(fp), os.path.realpath(cr)) if content_roots is not None else os.path.relpath(fp, cr)
         dst = os.path.join(output_root, rel)
         if os.path.commonpath([os.path.realpath(dst), os.path.realpath(output_root)]) != os.path.realpath(output_root):
-            raise ToolError("destination is outside its output root")
+            raise ToolError("The destination is outside the output folder.")
         dst = _unique_path(dst, used)
         destinations.append((fp, dst))
     return destinations, output_root
@@ -1779,10 +1813,10 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
 
     Output layout:
       * A single dropped *folder* "Library" is mirrored under a sibling
-        `Normalized Audio/` directory, i.e. Library/Artist/Album/Track.mp3
-        -> Normalized Audio/Artist/Album/Track.mp3
+        `LUFSpot Normalized Audio/` directory, i.e. Library/Artist/Album/Track.mp3
+        -> LUFSpot Normalized Audio/Artist/Album/Track.mp3
       * Dropped files (or multiple items) are mirrored under
-        <common parent>/Normalized Audio/, preserving relative layout.
+        <common parent>/LUFSpot Normalized Audio/, preserving relative layout.
 
     *analysis_cache* maps canonical input paths to fingerprinted entries
     from a prior preview. Matching stat and SHA-256 checks are required
@@ -1830,7 +1864,7 @@ def write_csv(report_path, rows):
     except FileExistsError as exc:
         raise ToolError("Report already exists; choose a different report path") from exc
     except OSError as exc:
-        raise _filesystem_tool_error("Failed to write report", exc) from exc
+        raise _filesystem_tool_error("Could not save the report", exc, access="output") from exc
     finally:
         if temporary is not None:
             try:
@@ -1867,29 +1901,28 @@ def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:
     warning_statuses = (
         "READY", "CAP_READY", "CAP_NORMAL", "NORMAL",
         "NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "ALREADY_NORMAL",
-        "FAILED"
     )
     warnings = sum(1 for r in rows if r["warnings"] and r["status"] in warning_statuses)
     counts["warnings"] = warnings
 
     # Build human-readable parts based on which phase statuses are present
-    parts = ["%d files scanned" % total]
+    parts = ["%d %s scanned" % (total, "file" if total == 1 else "files")]
     if ready:
         parts.append("%d ready" % ready)
     if capped_ready:
-        parts.append("%d capped" % capped_ready)
+        parts.append("%d unable to boost" % capped_ready)
     if already_normal:
-        parts.append("%d already normal" % already_normal)
+        parts.append("%d unchanged (near target)" % already_normal)
     if normalized:
         parts.append("%d normalized" % normalized)
     if already_cap_normal:
-        parts.append("%d already capped" % already_cap_normal)
+        parts.append("%d unable to boost" % already_cap_normal)
     if already_normal_applied:
-        parts.append("%d already normal" % already_normal_applied)
+        parts.append("%d unchanged (near target)" % already_normal_applied)
     if skipped:
         parts.append("%d skipped" % skipped)
     if warnings:
-        parts.append("%d warnings" % warnings)
+        parts.append("%d %s with warnings" % (warnings, "file" if warnings == 1 else "files"))
     if failed:
         parts.append("%d failed" % failed)
 

@@ -25,7 +25,7 @@
 
 # Default target
 help:
-	@echo "LUFSpot Development Commands"
+	@echo "LUFSpot development commands"
 	@echo ""
 	@echo "Testing:"
 	@echo "  make test              - Run fast unit + integration tests (excludes slow unit tests)"
@@ -33,9 +33,9 @@ help:
 	@echo "  make test-integration  - Run integration tests (needs ffmpeg/mp3rgain)"
 	@echo "  make test-properties   - Run Hypothesis property tests (slow)"
 	@echo "  make test-all          - Run everything including slow tests"
-	@echo "  make cov               - Run coverage (needs ffmpeg/mp3rgain)"
+	@echo "  make cov               - Run tests and generate a coverage report (needs ffmpeg/mp3rgain)"
 	@echo ""
-	@echo "Code Quality:"
+	@echo "Code quality:"
 	@echo "  make lint              - Run ruff linter"
 	@echo "  make fmt               - Auto-format code with ruff"
 	@echo "  make typecheck         - Run mypy type checker"

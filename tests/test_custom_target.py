@@ -43,14 +43,14 @@ INVALID_TARGETS = [None, True, False, "-14", float("nan"), float("inf"),
 @pytest.mark.parametrize("target", INVALID_TARGETS)
 def test_invalid_targets_fail_before_audio_work(tmp_path, target):
     with patch.object(C, "analyze") as analyze, patch.object(C, "_build_destinations") as collect:
-        with pytest.raises(ValueError, match="target LUFS"):
+        with pytest.raises(ValueError, match="Enter a target"):
             C.preview_file(str(tmp_path / "a.mp3"), None, {}, target_lufs=target)
-        with pytest.raises(ValueError, match="target LUFS"):
+        with pytest.raises(ValueError, match="Enter a target"):
             C.process_paths([str(tmp_path)], {}, target_lufs=target)
         analyze.assert_not_called()
         collect.assert_not_called()
     with patch.object(W.C, "find_tools") as tools:
-        with pytest.raises(W.RequestError, match="target LUFS"):
+        with pytest.raises(W.RequestError, match="Enter a target"):
             W.run({"protocol_version": 4, "operation": "analyze",
                    "paths": [str(tmp_path)], "target_lufs": target})
         tools.assert_not_called()
@@ -58,10 +58,10 @@ def test_invalid_targets_fail_before_audio_work(tmp_path, target):
 
 @pytest.mark.parametrize("target", INVALID_TARGETS)
 def test_private_row_and_batch_validate_before_error_reporting(target):
-    with pytest.raises(ValueError, match="target LUFS"):
+    with pytest.raises(ValueError, match="Enter a target"):
         C._blank_row("in.mp3", "out.mp3", target)
     with patch.object(C, "process_file") as worker:
-        with pytest.raises(ValueError, match="target LUFS"):
+        with pytest.raises(ValueError, match="Enter a target"):
             C._run_batch([("in.mp3", "out.mp3")], {}, worker, 1, None, target_lufs=target)
         worker.assert_not_called()
 
@@ -71,7 +71,7 @@ def test_batch_worker_failure_retains_custom_target_and_original_error():
         rows = C._run_batch([("in.mp3", "out.mp3")], {}, worker, 1, None, target_lufs=-16.5)
     assert rows[0]["status"] == "FAILED"
     assert rows[0]["target_lufs"] == "-16.5"
-    assert rows[0]["warnings"] == "worker error: original worker error"
+    assert rows[0]["warnings"] == "Could not process the file: original worker error"
 
 
 def test_csv_contains_the_target_value_for_each_row(tmp_path):

@@ -31,13 +31,13 @@ def test_worker_request_accepts_absolute_unicode_and_flag_like_paths(tmp_path):
 
 
 @pytest.mark.parametrize("worker_request, message", [
-    ({}, "unsupported protocol"),
-    ({"protocol_version": 1, "operation": "analyze", "paths": ["/a"]}, "unsupported protocol"),
-    ({"protocol_version": 4, "operation": "other"}, "unknown operation"),
+    ({}, "incompatible protocol versions"),
+    ({"protocol_version": 1, "operation": "analyze", "paths": ["/a"]}, "incompatible protocol versions"),
+    ({"protocol_version": 4, "operation": "other"}, "Unknown worker operation"),
     ({"protocol_version": 4, "operation": "analyze", "paths": []}, "requires at least one"),
     ({"protocol_version": 4, "operation": "analyze", "paths": ["relative.mp3"]}, "absolute"),
-    ({"protocol_version": 4, "operation": "check_dependencies", "paths": ["/a"]}, "does not accept"),
-    ({"protocol_version": 4, "operation": "check_dependencies", "extra": True}, "unknown request field"),
+    ({"protocol_version": 4, "operation": "check_dependencies", "paths": ["/a"]}, "must not include file paths"),
+    ({"protocol_version": 4, "operation": "check_dependencies", "extra": True}, "Unknown worker request field"),
     ({"protocol_version": 4, "operation": "check_dependencies", "target_lufs": -14}, "only for audio"),
 ])
 def test_worker_rejects_invalid_requests(worker_request, message):
@@ -109,7 +109,7 @@ def test_invalid_analysis_becomes_failed_row(tmp_path):
     ):
         row = C.preview_file(str(source), str(tmp_path / "out.mp3"), {})
     assert row["status"] == "FAILED"
-    assert "invalid audio analysis" in row["warnings"]
+    assert "Invalid audio measurement" in row["warnings"]
 
 
 def test_cache_schema_validation():
@@ -340,7 +340,7 @@ def test_publish_failure_preserves_existing_output_and_removes_candidate(tmp_pat
         row = C.process_file(str(source), str(destination), {})
 
     assert row["status"] == "FAILED"
-    assert "failed to publish verified output" in row["warnings"]
+    assert "Could not save the verified output" in row["warnings"]
     assert destination.read_bytes() == b"published"
     assert source.read_bytes() == b"source"
     assert not list(destination.parent.glob("*.lufspot_verify_tmp"))
@@ -398,8 +398,8 @@ def test_reporting_helpers_preserve_schema_escaping_and_counts(tmp_path):
     counts, summary = C.summarize(rows)
     assert counts["NORMALIZED"] == 1
     assert counts["FAILED"] == 1
-    assert counts["warnings"] == 1
-    assert summary == "2 files scanned — 1 normalized — 1 warnings — 1 failed"
+    assert counts["warnings"] == 0
+    assert summary == "2 files scanned — 1 normalized — 1 failed"
 
 
 def test_sigterm_during_gain_removes_inflight_temp_and_preserves_published_output(tmp_path):
@@ -574,7 +574,7 @@ def test_worker_report_failure_is_a_structured_result(tmp_path, capsys):
     assert event["type"] == "result"
     assert event["report_path"] is None
     assert event["report_error"] == "Disk full"
-    assert "report not written" in event["summary"]
+    assert "Could not save the report" in event["summary"]
 
 
 def test_core_import_does_not_replace_signal_handlers():

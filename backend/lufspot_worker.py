@@ -42,9 +42,9 @@ def _read_request(stream: TextIO) -> dict[str, Any]:
     try:
         request = json.load(stream)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RequestError(f"invalid JSON request: {exc}") from exc
+        raise RequestError(f"Invalid worker request: {exc}") from exc
     if not isinstance(request, dict):
-        raise RequestError("request must be a JSON object")
+        raise RequestError("Invalid worker request: expected a JSON object.")
     return request
 
 
@@ -52,12 +52,12 @@ def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
     allowed = {"protocol_version", "operation", "paths", "output_dir", "analysis_cache", "content_roots", "target_lufs"}
     unknown = set(request) - allowed
     if unknown:
-        raise RequestError(f"unknown request field: {sorted(unknown)[0]}")
+        raise RequestError(f"Unknown worker request field: {sorted(unknown)[0]}")
     if request.get("protocol_version") != PROTOCOL_VERSION:
-        raise RequestError("unsupported protocol version")
+        raise RequestError("The app and worker use incompatible protocol versions. Rebuild or reinstall LUFSpot.")
     operation = request.get("operation")
     if operation not in OPERATIONS:
-        raise RequestError("unknown operation")
+        raise RequestError("Unknown worker operation.")
 
     if "target_lufs" in request and operation == "check_dependencies":
         raise RequestError("target_lufs is accepted only for audio operations")
@@ -70,11 +70,11 @@ def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
     paths = request.get("paths", [])
     if operation == "check_dependencies":
         if paths:
-            raise RequestError("dependency check does not accept paths")
+            raise RequestError("The dependency-check request must not include file paths.")
     elif not isinstance(paths, list) or not paths:
-        raise RequestError(f"{operation} requires at least one path")
+        raise RequestError(f"The {operation} request requires at least one file or folder.")
     if not isinstance(paths, list) or any(not isinstance(path, str) or not os.path.isabs(path) for path in paths):
-        raise RequestError("paths must be absolute strings")
+        raise RequestError("Worker file paths must be absolute path strings.")
 
     output_dir = request.get("output_dir")
     if output_dir is not None and (not isinstance(output_dir, str) or not os.path.isabs(output_dir)):
@@ -85,7 +85,7 @@ def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
         if operation not in {"analyze", "normalize"}:
             raise RequestError("analysis_cache is accepted only for audio operations")
         if not C.validate_analysis_cache_document(cache):
-            raise RequestError("analysis_cache has invalid structure")
+            raise RequestError("The worker analysis_cache field has an invalid structure.")
     roots = request.get("content_roots")
     if roots is not None:
         if not isinstance(roots, dict) or set(roots) != set(paths):
@@ -95,10 +95,10 @@ def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
                     or os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) != os.path.realpath(root)
                     or os.path.realpath(root) == os.path.realpath(path)
                     or os.path.isdir(path)):
-                raise RequestError("invalid content root for selected file")
+                raise RequestError("A selected file has an invalid source-folder mapping.")
     normalized_paths = [os.path.abspath(path) for path in paths]
     if roots is not None and len(set(normalized_paths)) != len(set(paths)):
-        raise RequestError("selected paths must be unique after normalization")
+        raise RequestError("The worker request contains duplicate file paths.")
     return {**request, "paths": normalized_paths,
             **({"content_roots": {os.path.abspath(path): root for path, root in roots.items()}}
                if roots is not None else {})}
@@ -177,7 +177,7 @@ def run(request: dict[str, Any]) -> int:
     try:
         os.makedirs(output_root, exist_ok=True)
     except OSError as exc:
-        raise C._filesystem_tool_error("Failed to create report directory", exc) from exc
+        raise C._filesystem_tool_error("Could not create the report folder", exc, access="output") from exc
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     report_candidate = os.path.join(
         output_root, f"LUFSpot_report_{stamp}_{uuid.uuid4().hex[:8]}.csv"
@@ -190,7 +190,7 @@ def run(request: dict[str, Any]) -> int:
     except C.ToolError as exc:
         report_path = None
         report_error = str(exc)
-        summary += "; report not written: " + report_error
+        summary += ". Could not save the report: " + report_error
     _emit(
         operation,
         "result",

@@ -31,12 +31,12 @@ VENDOR="$RES/vendor"
 
 for tool in clang rsvg-convert iconutil xcrun; do
   if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "error: required build tool is missing: $tool. See README.md." >&2
+    echo "Error: Required build tool is missing: $tool. See README.md." >&2
     exit 1
   fi
 done
 if ! xcrun --show-sdk-path >/dev/null 2>&1; then
-  echo "error: Xcode Command Line Tools are required. Run xcode-select --install." >&2
+  echo "Error: Xcode Command Line Tools are required. Run xcode-select --install." >&2
   exit 1
 fi
 ICONSET=""
@@ -116,7 +116,7 @@ JSON
       "$ASSET_CATALOG" >/dev/null 2>"$ASSET_TMP/actool.log"; then
     cat "$ASSET_TMP/actool.log" >&2
     rm -rf "$ASSET_TMP"
-    echo "error: both iconutil and actool failed to compile the app icon" >&2
+    echo "Error: iconutil and actool could not compile the app icon." >&2
     exit 1
   fi
   cp "$ASSET_TMP/out/AppIcon.icns" "$CONTENTS/Resources/appicon.icns"
@@ -159,7 +159,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <array>
         <dict>
             <key>CFBundleTypeName</key>
-            <string>Audio File</string>
+            <string>MP3 audio</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
             <key>LSHandlerRank</key>
@@ -206,7 +206,7 @@ if [ "$RELEASE" -eq 0 ]; then
     codesign --force --deep --sign - "$APP"
     codesign --verify --deep --strict "$APP"
   else
-    echo "ERROR: codesign is required to build LUFSpot.app on macOS." >&2
+    echo "Error: codesign is required to build LUFSpot.app on macOS." >&2
     exit 1
   fi
 fi

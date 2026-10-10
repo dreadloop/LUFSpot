@@ -1,4 +1,4 @@
-# Performance
+# Performance measurements
 
 Run `python3 tools/benchmark.py` to generate four temporary 30-second 192 kbps
 MP3 fixtures and compare normalization with and without cached analysis. The
@@ -12,9 +12,9 @@ from the operating system's warmed file cache. These short synthetic fixtures do
 for a music library. Cached normalization still decodes and verifies the full
 output; the cache saves source loudness and true-peak measurements.
 
-The default batch policy uses half the logical CPUs, rounded up and capped at
-four workers. Each worker can launch ffmpeg decodes, so more workers can increase
-CPU and disk contention.
+The default batch uses half the logical CPUs, rounded up, with a maximum of four workers
+and no more workers than tracks. Each worker can run ffmpeg decodes, so additional
+workers can increase CPU and disk contention.
 
 Full-file ffmpeg analysis and decoded verification use a deadline of twice the
 probed media duration, with a five-minute minimum. Short probes and gain commands

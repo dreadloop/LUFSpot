@@ -139,7 +139,7 @@ def run(
 def python_minor(lock: dict) -> str:
     version = lock["python"]["version"]
     if not isinstance(version, str) or not re.fullmatch(r"3\.\d+\.\d+", version):
-        raise ValueError("Release Python version must be a major.minor.patch string")
+        raise ValueError("Release Python version must use the format 3.minor.patch, such as 3.13.7")
     return version.rsplit(".", 1)[0]
 
 
@@ -348,7 +348,7 @@ def publish_local(app: pathlib.Path, archive: pathlib.Path, dist: pathlib.Path) 
 
 def build(jobs: int) -> None:
     if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise RuntimeError("The local release build currently requires an Apple Silicon Mac")
+        raise RuntimeError("The release build requires an Apple Silicon Mac")
     for tool in ("clang", "make", "rsvg-convert", "ffmpeg", "codesign", "lipo"):
         if not shutil.which(tool):
             raise RuntimeError(f"Build tool missing: {tool}. See README.md build requirements.")
@@ -376,11 +376,15 @@ def build(jobs: int) -> None:
             "arm64",
             "14.0",
         ):
-            raise RuntimeError("Unsupported release target or dependency manifest")
+            raise RuntimeError(
+                "Release dependencies must use schema 1, arm64, and a macOS 14.0 minimum"
+            )
         if (
             snapshot / "requirements-runtime.txt"
         ).read_text().strip() != f"mutagen=={lock['mutagen']['version']}":
-            raise RuntimeError("Release and development Mutagen pins disagree")
+            raise RuntimeError(
+                "Mutagen versions differ in requirements-runtime.txt and app/release-dependencies.json"
+            )
         print("Fetching and verifying pinned dependencies...", flush=True)
         downloaded = {
             name: {
@@ -493,7 +497,7 @@ def build(jobs: int) -> None:
             notice + "\nTo rebuild on Apple Silicon, run make build-release in LUFSpot/.\n"
         )
         shutil.copytree(notices, sources / "Licenses")
-        print("Signing locally and testing the relocated bundle...", flush=True)
+        print("Ad-hoc signing and verifying the relocated app...", flush=True)
         sign(app)
         archive = work / "LUFSpot-sources.tar.gz"
         source_archive(sources, archive)
@@ -514,7 +518,12 @@ def build(jobs: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 4))
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=min(os.cpu_count() or 1, 4),
+        help="Number of parallel build jobs (1 to 32; default: %(default)s)",
+    )
     args = parser.parse_args()
     if not 1 <= args.jobs <= 32:
         parser.error("--jobs must be between 1 and 32")
@@ -527,7 +536,9 @@ def main() -> None:
             try:
                 fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise RuntimeError("Another release build is running") from exc
+                raise RuntimeError(
+                    "Another release build or packaging operation is running"
+                ) from exc
             build(args.jobs)
     except (
         OSError,

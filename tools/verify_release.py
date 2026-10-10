@@ -213,7 +213,7 @@ def inspect_sources(app: pathlib.Path, archive: pathlib.Path) -> None:
 def verify(original: pathlib.Path, sources: pathlib.Path | None = None) -> None:
     generator = shutil.which("ffmpeg")
     if generator is None:
-        raise RuntimeError("A developer ffmpeg is required to generate smoke-test fixtures")
+        raise RuntimeError("Installed ffmpeg is required to generate verification fixtures")
     with tempfile.TemporaryDirectory(
         prefix="lufspot-release-check-", dir="/private/tmp"
     ) as temporary:
@@ -253,7 +253,7 @@ def verify(original: pathlib.Path, sources: pathlib.Path | None = None) -> None:
         check(
             versions
             == {"python": lock["python"]["version"], "mutagen": lock["mutagen"]["version"]},
-            f"Bundled Python dependency versions do not match the lock: {versions}",
+            f"Bundled Python or Mutagen version differs from release-dependencies.json: {versions}",
         )
         for name, component, flag in (
             ("ffmpeg", "ffmpeg", "-version"),
@@ -266,7 +266,7 @@ def verify(original: pathlib.Path, sources: pathlib.Path | None = None) -> None:
             check(
                 re.search(r"\bversion " + re.escape(lock[component]["version"]) + r"\b", version)
                 is not None,
-                f"Bundled {name} version does not match the lock",
+                f"Bundled {name} version differs from release-dependencies.json",
             )
         native = subprocess.run(
             [str(executable), "--lufspot-verify-bundle"],
@@ -434,16 +434,19 @@ for ext, mime in (("png", "image/png"), ("jpg", "image/jpeg")):
         )
         inspect_bundle(app)
         print(
-            "Release smoke passed: relocated native startup, isolated runtime, missing-component failures, "
-            "five verified MP3s, unchanged inputs, no duplicate copies, damaged-file rejection."
+            "Release verification passed: relocated startup, bundled-runtime isolation, "
+            "missing-component rejection, five verified MP3 outputs, unchanged inputs, "
+            "no duplicate copies, and damaged-file rejection."
         )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("app", type=pathlib.Path)
     parser.add_argument(
-        "--sources", type=pathlib.Path, help="matching source companion to validate"
+        "app", type=pathlib.Path, help="Path to the self-contained LUFSpot.app to verify"
+    )
+    parser.add_argument(
+        "--sources", type=pathlib.Path, help="Matching source archive to verify"
     )
     args = parser.parse_args()
     try:

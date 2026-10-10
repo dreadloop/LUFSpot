@@ -43,7 +43,7 @@ def test_fingerprint_rejects_replacement_during_hash(tmp_path):
         os.replace(replacement, source)
         return digest
 
-    with patch.object(C, "_sha256", side_effect=changed), pytest.raises(C.ToolError, match="changed while fingerprinting"):
+    with patch.object(C, "_sha256", side_effect=changed), pytest.raises(C.ToolError, match="changed while it was being checked"):
         C.input_fingerprint(source)
 
 
@@ -116,7 +116,7 @@ def test_output_subdirectory_symlink_cannot_escape(tmp_path):
     source = library / "album" / "track.mp3"
     source.write_bytes(b"audio")
     (output / C.OUTPUT_FOLDER_NAME / "album").symlink_to(elsewhere, target_is_directory=True)
-    with pytest.raises(C.ToolError, match="outside its output root"):
+    with pytest.raises(C.ToolError, match="outside the output folder"):
         C._build_destinations([str(source)], str(output), {str(source): str(library)})
     assert not list(elsewhere.iterdir())
 
@@ -178,7 +178,7 @@ def test_real_gain_checks_ape_and_id3v1(tools, tmp_path, artwork):
     if row["status"] == "FAILED":
         # Some mp3rgain versions rewrite APE binary items as text. Such an
         # output must be rejected, even when the artwork payload survives.
-        assert artwork and "metadata_ok" in row["warnings"], row
+        assert artwork and "metadata" in row["warnings"], row
         assert not result.exists()
         assert not list(tmp_path.glob("*.lufspot_verify_tmp"))
     else:

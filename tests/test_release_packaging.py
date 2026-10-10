@@ -53,7 +53,10 @@ def test_broken_release_never_falls_back_to_installed_tools(bundled_tools, name,
         path.unlink()
     else:
         path.chmod(0o644)
-    with pytest.raises(C.ToolError, match=f"Bundled component is missing or damaged: {name}"):
+    with pytest.raises(
+        C.ToolError,
+        match=rf"^A required component is missing or cannot run: {name}\. Reinstall LUFSpot\.$",
+    ):
         C.find_tools()
 
 
@@ -202,7 +205,7 @@ def test_runtime_pruning_preserves_versioned_interpreter_and_stable_link(tmp_pat
 
 @pytest.mark.parametrize("version", ["../3.13", "3.13", None, 3.13])
 def test_python_runtime_version_rejects_unsafe_or_incomplete_values(version):
-    with pytest.raises(ValueError, match="major.minor.patch"):
+    with pytest.raises(ValueError, match=r"3\.minor\.patch"):
         B.python_minor({"python": {"version": version}})
 
 

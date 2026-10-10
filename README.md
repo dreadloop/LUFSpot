@@ -1,16 +1,14 @@
 # LUFSpot
 
-LUFSpot is a native macOS utility that adjusts MP3 loudness without re-encoding.
-Drop MP3 files or folders, review the planned lossless gain changes, and create
-verified copies. Originals are never modified.
+LUFSpot adjusts MP3 loudness on macOS without re-encoding. Drop files or folders, review
+the planned gain changes, and create verified copies. Originals stay unchanged.
 
-LUFSpot defaults to approximately **-14 LUFS**. The main-window **Target Volume**
-control accepts **-30 to -5 LUFS**, with up to one decimal place, and remembers
-the last valid target across launches. LUFSpot allows boosts only when the
-measured result remains at or below **-1 dBTP**. The default target and peak
-ceiling approximate [Spotify's Normal setting](https://support.spotify.com/us/artists/article/loudness-normalization/).
-LUFSpot processes each file independently and does not control Spotify playback.
-It also works with MP3s used in other players.
+LUFSpot defaults to approximately **-14 LUFS**. **Target loudness** accepts **-30 to -5
+LUFS** with up to one decimal place and remembers the last valid value. Boosted output
+must measure at or below **-1 dBTP**. These defaults approximate [Spotify's Normal
+setting](https://support.spotify.com/us/artists/article/loudness-normalization/).
+LUFSpot adjusts each MP3 independently and does not control Spotify playback. The
+resulting files also work in other players.
 
 ## Install
 
@@ -18,22 +16,19 @@ LUFSpot is currently built locally. The development build uses installed tools;
 the self-contained build bundles its Python runtime and audio tools. Neither
 build is Developer ID signed or notarized.
 
-Build requirements are Python 3.10 or newer with pip, Homebrew, and Xcode Command
-Line Tools. The self-contained release targets Apple Silicon and macOS 14 or newer.
-The development app has a macOS 11 deployment target; the selected Python and
-Homebrew packages must also support your macOS version. Older macOS versions
-and Intel Macs have not been validated for distribution.
-Setup installs ffmpeg, mp3rgain from its upstream `M-Igashi/tap` Homebrew tap,
-and librsvg (used to build the application icon).
+The development build needs Python 3.10 or newer with pip, Homebrew, and Xcode Command
+Line Tools. Setup installs ffmpeg, mp3rgain from `M-Igashi/tap`, and librsvg for the app
+icon. The app targets macOS 11, but your Python and Homebrew packages must also support
+your macOS version. The self-contained build targets Apple Silicon and macOS 14 or
+newer. Older macOS versions and Intel Macs have not been validated for distribution.
 
 ```sh
 ./setup.sh
 ```
 
-The setup script installs ffmpeg/mp3rgain when missing, bundles the pinned
-Mutagen metadata verifier, builds the native app, and ad-hoc signs it. This is a
-development build. Ad-hoc signing does not provide Developer ID verification or
-notarization for downloaded apps.
+Setup installs missing tools, bundles the pinned Mutagen metadata verifier, builds
+`LUFSpot.app`, and ad-hoc signs it. This development build is not Developer ID signed or
+notarized.
 
 ### Self-contained local build
 
@@ -44,11 +39,10 @@ librsvg installed, run:
 make build-release
 ```
 
-This downloads checksum-pinned dependencies, builds a small FFmpeg configuration,
-collects license notices and corresponding source, ad-hoc signs the app, and
-tests a relocated copy with generated MP3s. Downloads stay in the ignored
-`build/release-downloads/` cache. A bad checksum or failed verification stops the
-build without replacing the previous successful app.
+This downloads dependencies with pinned checksums, builds the MP3 analysis tools,
+collects licenses and source, ad-hoc signs the app, and verifies a relocated copy with
+generated MP3s. Downloads stay in the ignored `build/release-downloads/` cache. A
+checksum or verification failure leaves the previous successful app intact.
 
 The outputs are `dist/LUFSpot.app` and `dist/LUFSpot-sources.tar.gz`.
 Make the matching source available when sharing the app. The generated archive
@@ -62,10 +56,9 @@ Homebrew or Python installation on the recipient's Mac. It targets Apple
 Silicon and macOS 14 or later; compatibility on macOS 14 still needs a clean-Mac
 test before public distribution. Intel builds are not provided.
 
-Run `make verify-release` to repeat the relocation and safety smoke checks.
-The developer's ffmpeg generates test fixtures; the app's bundled tools perform
-all analysis, normalization, and output verification. This command does not
-upload, notarize, or enroll an Apple account.
+Run `make verify-release` to repeat the relocation and safety checks. Your installed
+ffmpeg generates test fixtures; the app's bundled tools analyze, normalize, and verify
+them. The command runs locally and does not upload or notarize the app.
 
 To rebuild and prepare the local download files, run:
 
@@ -73,16 +66,14 @@ To rebuild and prepare the local download files, run:
 make package-release
 ```
 
-This creates `dist/release-<version>/` with `LUFSpot-<version>-macos-arm64.zip`,
-the matching `LUFSpot-<version>-sources.tar.gz`, and `SHA256SUMS`. The version
-comes from the app and must match `pyproject.toml`. Packaging checks that every
-project file in the source companion matches the current build source. It then
-extracts the ZIP with macOS tools, checks file contents, permissions and symlinks,
-and runs the release verification on the extracted app and source companion.
-Archive metadata uses fixed timestamps and contains no builder identity or
-extended attributes. Packaging leaves the previous download directory intact
-if verification fails. Generated downloads stay out of Git, and the command
-does not upload them. Commit the reviewed source before sharing a release.
+`make package-release` creates `dist/release-<version>/` with
+`LUFSpot-<version>-macos-arm64.zip`, `LUFSpot-<version>-sources.tar.gz`, and
+`SHA256SUMS`. The app version must match `pyproject.toml`. Packaging checks the source
+companion against the current source, extracts the ZIP, compares contents, permissions,
+and symlinks, and verifies the extracted app. Archive headers use fixed timestamps, omit
+builder identity, and store no extended attributes. A verification failure preserves the
+previous download directory. Generated downloads stay out of Git. The command does not
+upload them. Commit the reviewed source before sharing a release.
 
 To repeat packaging of an existing build without rebuilding, use
 `python3 -m app.package_release`. This refuses stale source companions.
@@ -91,86 +82,70 @@ To repeat packaging of an existing build without rebuilding, use
 
 1. Open `LUFSpot.app`.
 2. Drop MP3 files or folders into the window, or choose **Add More...**.
-3. Set **Target Volume** if desired; enter the magnitude or paste a signed value.
+3. Set **Target loudness** if needed. Enter `14` or `-14` for a target of -14 LUFS.
 4. Select rows and choose **Analyze Selected** to review their measured loudness,
    true peak, and planned gain, or choose **Analyze All** to measure the whole list.
-5. Choose **Normalize All** to create verified copies of all ready tracks, or
-   select rows and choose **Normalize Selected** to process just their ready tracks.
+5. Choose **Normalize All** to create verified copies of every ready track, or
+   **Normalize Selected** to copy only the ready tracks in your selection.
 
-Changing the target clears the old gain preview and requires analysis again
-before either normalization action. Analyze Selected refreshes only the selected
-tracks at the new target; other tracks remain unavailable until analyzed.
-Invalid target entries show a validation message; Escape restores the last
-committed target. Targets are approximate because MP3 gain
-uses roughly 1.5 dB steps, and peak safety can cap boosts below the target.
-CSV reports include the selected target as the third column, `target_lufs`.
-Read columns by name rather than fixed positions when consuming reports.
+Changing the target clears planned gains. Analyze tracks again before normalizing.
+**Analyze Selected** refreshes only the selected tracks; other tracks need analysis at
+the new target too. Invalid entries show a validation message. Escape restores the last
+saved target. MP3 gain uses roughly 1.5 dB steps, and the peak ceiling can prevent a
+track from reaching the target. CSV reports record the target in `target_lufs`. Read
+columns by name rather than position.
 
-Analyze Selected accepts every selected track, including failed and previously
-normalized tracks. Analyze All includes the whole list regardless of the filter.
-Each Selected button sits above its All button. An empty selection disables both
-Selected actions. Command-R runs Analyze All; Return runs Normalize All.
+**Analyze Selected** analyzes all selected tracks, including failed and previously
+normalized tracks. **Analyze All** analyzes the whole list, including tracks hidden by
+the filter. Selected actions require a selection. Command-R runs **Analyze All**; Return
+runs **Normalize All**.
 
-Choose either analysis action again to refresh its tracks or retry failures.
-Unchanged files reuse fingerprint-validated analysis; changed files are measured again.
-The selection count shows how many selected tracks are ready. During a run it
-shows only the live selected count. Both normalization
-buttons accept only **Ready** and **Ready (peak-capped)** tracks. Normalize All
-includes ready tracks hidden by the current filter. A mixed selection leaves
-failed and no-copy tracks untouched.
+Analyze tracks again to refresh their plans or retry failures. Unchanged files reuse
+verified cached measurements; changed files are measured again. The selection count
+includes the number of ready tracks, except during a run. **Normalize All** and
+**Normalize Selected** process only **Ready** and **Ready (peak-limited)** tracks.
+**Normalize All** includes ready tracks hidden by the filter. Failed tracks and tracks
+that need no copy stay unchanged.
 
-After a batch finishes, remaining ready tracks can run without another Analyze.
-Completed tracks stay out of later batches until analysis refreshes them.
-Analysis also refreshes failed or interrupted tracks for another attempt.
-At an unchanged target, selected analysis leaves other tracks and their current
-previews unchanged.
-Every batch reports only the tracks it processes and keeps the selected target.
-Collection excludes inputs inside that run's output folder and duplicate file
-identities. Such inputs remain unprocessed, appear in the completion notice,
-and require Analyze before another normalization attempt. Reports include only
-processed tracks; outputs and the report from a completed run remain accessible.
+After a batch, ready tracks that were not processed can run immediately. Analyze
+completed, failed, or interrupted tracks before processing them again. At the same
+target, **Analyze Selected** preserves other tracks' plans. Each batch reports only the
+tracks it processes. Inputs inside that run's output folder and duplicate files are
+excluded. The completion notice identifies unprocessed inputs; analyze them before
+retrying. Completed outputs and reports remain accessible.
 
-Adding or removing inputs invalidates the current preview and requires analysis
-again before normalization. The selection count shows no ready tracks until
-analysis refreshes the preview.
+Adding or removing inputs clears planned gains. Analyze the list again before
+normalizing.
 
-Right-click a row to reveal its input in Finder, or its last verified output,
-whose menu label shows the target used to produce it. A target change does not
-change or remove that earlier output. New imports are disabled during a run; an import
-already being collected waits until that run finishes.
+Right-click a row to reveal its input or last verified output in Finder. The output menu
+label shows the target used for that copy. Changing the target preserves the earlier
+output. Imports are disabled during a run. Any import already in progress is added when
+the run finishes.
 
-By default, output is written to `~/Desktop/Normalized Audio/` so every run has
-one predictable destination. A custom parent folder or a per-run location
-prompt can be selected in Settings.
-Folder contents retain their relative layout, and collisions receive ` (2)`,
-` (3)`, and so on. Publication never replaces an existing output, including
-case-equivalent names and files created by another run. Existing output folders
-are excluded when scanning inputs.
-Normalizing the same unchanged source again, including at a different target,
-creates a new numbered copy if gain is needed. The earlier copy is preserved;
-the row's output link then points to the newest verified copy.
+Outputs go to `~/Desktop/LUFSpot Normalized Audio/` by default. In Settings, choose
+another parent folder or ask for a location before each run. LUFSpot preserves imported
+folder layouts and adds ` (2)`, ` (3)`, and so on to conflicting names. It never
+replaces an existing output, including a name that differs only by letter case. Input
+scans exclude the configured output folder. Processing the same source again creates
+another numbered copy if gain is needed, even at a different target. The row links to
+the newest verified copy.
 
-Tracks already within 0.8 dB of the target, or unable to accept one safe MP3
-gain step, are not copied. The table labels these as **Already normal - no copy**
-or **Already safe - no copy**. Originals are never modified.
-The 0.8 dB boundary is inclusive. For large adjustments, LUFSpot corrects
-approximate step rounding if the exact MP3 multiplier would otherwise leave
-the result outside that band. A source that needs more than the 30-step safety
-cap can still need another pass; a peak-capped result cannot accept another
-safe boost.
+Tracks within 0.8 dB of the target are not copied. Tracks that need a boost but cannot
+accept one safe MP3 gain step are not copied either. The table distinguishes tracks near
+the target from tracks blocked by the peak ceiling. Originals stay unchanged. The 0.8 dB
+threshold includes its boundary. Large gain changes use the exact MP3 multiplier to
+correct step rounding. The 30-step limit can leave a track short of the target; the peak
+ceiling can also prevent a further boost.
 
 Notifications are off on fresh installs. Enabling them in Settings triggers the
 standard macOS permission request.
 
-Cancelling interrupts outstanding work and removes temporary candidates.
-Completed analysis previews and outputs that passed verification remain valid;
-the table shows which files completed. Unfinished tracks from that run require
-analysis before retrying. LUFSpot retains cached source measurements and verifies
-their fingerprints on the next analysis, so unchanged inputs do not need another
-ffmpeg measurement. It clears unfinished gain plans and result fields while
-preserving links to earlier published outputs. Untouched ready tracks can still
-run immediately. Completed outputs remain accessible through **Open Output Folder**
-and the row menu.
+Cancelling stops unfinished work and attempts to remove temporary output files.
+Completed analysis and verified outputs remain available. Analyze unfinished tracks
+before retrying. Unchanged inputs can reuse cached measurements after validation. Ready
+tracks outside the cancelled run can still normalize immediately. Earlier outputs remain
+available through Open Output Folder and the row menu. A failed deletion or forced
+termination can leave temporary files behind.
 
 ## Audio policy and safety
 
@@ -199,17 +174,14 @@ and the row menu.
   while the worker retains ownership. Startup never deletes files by filename
   suffix; a forced termination can leave temporary files for manual review.
 
-Every completed normalization attempts to write a collision-resistant CSV report.
-Reports contain full input and output paths. Redact those paths before sharing
-a report or a screenshot of file details.
-Reports are published atomically after writing completes; a failed write leaves
-no partial final report, and an existing file at the report path is never replaced.
-Only published outputs have an `output_path` and post-processing measurements;
-failed, skipped, and no-copy rows leave those fields empty. Failed or skipped
-rows also leave `actual_mp3_gain_db` empty. No-copy rows record `+0.00`.
-`actual_mp3_gain_db` retains the report convention of 1.5 dB per applied MP3
-step. Gain selection and safety checks use the exact step of approximately
-1.50515 dB. Columns:
+Each completed normalization attempts to write a CSV report with a unique name. Reports
+contain full input and output paths; redact them before sharing reports or screenshots
+of file details. Reports appear only after writing finishes and never replace an
+existing report. Only published outputs have `output_path` and result measurements.
+Failed, skipped, and unchanged rows leave these fields empty. Failed and skipped rows
+leave `actual_mp3_gain_db` empty; unchanged rows record `+0.00`. That field uses the
+established reporting convention of 1.5 dB per MP3 step. Gain selection and safety
+checks use the exact step of approximately 1.50515 dB. Columns:
 
 `input_path`, `output_path`, `target_lufs`, `original_lufs`, `original_tp`, `ideal_gain_db`,
 `peak_limited_max_gain_db`, `actual_mp3_gain_db`, `resulting_lufs`,
@@ -232,38 +204,35 @@ make test-all          # complete suite, including property/stress tests
 bash app/build_app.sh  # build and validate LUFSpot.app
 ```
 
-The core is in `backend/lufspot_core.py`, the private app-worker bridge is in
-`backend/lufspot_worker.py`, and the native AppKit application is in `app/main.m`.
-Editable and wheel installs expose the modules under the `backend` namespace,
-for example `import backend.lufspot_core`. This is an implicit namespace package;
-an `__init__.py` is not required. The top-level `import lufspot_core` used by tests
-and the bundled worker relies on their explicit local search-path setup, rather
-than a top-level module exported by the install.
+The core is in `backend/lufspot_core.py`, the worker is in `backend/lufspot_worker.py`,
+and the AppKit app is in `app/main.m`. Editable and wheel installs expose
+`backend.lufspot_core` and `backend.lufspot_worker` through an implicit namespace
+package. Tests and the bundled worker configure their own search paths for `import
+lufspot_core`; installed code should use `import backend.lufspot_core`.
 
-The worker protocol is an internal implementation detail; LUFSpot does not
-provide or support a command-line interface.
-See [AGENTS.md](AGENTS.md) for invariants and safe agentic-development guidance.
-[Performance notes](docs/PERFORMANCE.md) describe the synthetic benchmark.
-[sample_report.csv](sample_report.csv) shows a report with fictitious paths and
-measurements. Real `LUFSpot_report_*.csv` files are local artifacts ignored by Git.
-The development Mutagen dependency allows compatible updates; app builds pin the
-version in `requirements-runtime.txt` and `app/release-dependencies.json`.
+LUFSpot supports its macOS app, not a normalization command-line interface. The worker
+protocol is private. [AGENTS.md](AGENTS.md) records project rules. [Performance
+notes](docs/PERFORMANCE.md) describe the synthetic benchmark.
+[sample_report.csv](sample_report.csv) uses fictitious paths and measurements; real
+`LUFSpot_report_*.csv` files stay out of Git. Development installs allow compatible
+Mutagen updates. App builds pin its version in `requirements-runtime.txt` and
+`app/release-dependencies.json`.
 
 ## Limitations
 
-- MP3 only. Other formats are reported as skipped.
-- Lossless MP3 global gain is coarse, so exact -14.00 LUFS results are neither
-  possible nor desirable if they require re-encoding.
+- MP3 only. The app ignores other formats when importing files.
+- MP3 gain changes in roughly 1.5 dB steps, so tracks may finish above or below the
+  selected target. LUFSpot never re-encodes to reach an exact value.
 - LUFSpot normalizes each track independently; it does not preserve album-wide
   loudness relationships.
 - Already-clipped source audio is not repaired.
-- v1 is intended for local building, not public binary redistribution. A public
-  release would additionally require Developer ID signing, notarization, and a
-  supported runtime/installer lifecycle.
+- Public binary distribution is not yet supported. The release process still needs a
+  signing, notarization, and installation plan.
 
-LUFSpot stores settings in macOS user defaults and writes only the outputs and
-reports the user requests. It has no analytics or network service; setup/build
-may access package repositories to install declared dependencies.
+LUFSpot stores settings in macOS user defaults. Its analysis cache stays in memory for
+the current session. Processing writes temporary files and saves requested outputs and
+reports. The app has no analytics or network service. Setup and build commands may
+contact package repositories for declared dependencies.
 
 ## License
 

@@ -153,7 +153,7 @@ def test_real_candidate_with_changed_lyrics_fields_is_rejected(generate_mp3, too
     with patch.object(C, "apply_lossless_gain", side_effect=changed_gain):
         row = C.process_file(str(source), str(destination), tools)
     assert row["status"] == "FAILED", row
-    assert "metadata_ok" in row["warnings"]
+    assert "metadata" in row["warnings"]
     assert row["output_path"] == row["resulting_lufs"] == ""
     assert not destination.exists()
     assert not list(temp_dir.glob("*.lufspot*_tmp"))
@@ -191,7 +191,7 @@ def test_misnamed_wave_is_failed_without_output_or_changed_source(tools, tmp_pat
         for operation in (C.preview_file, C.process_file):
             row = operation(str(source), str(destination), tools, analysis_cache=cache)
             assert row["status"] == "FAILED", row
-        assert "not MP3" in row["warnings"]
+        assert "does not contain MP3 audio" in row["warnings"]
     assert source.read_bytes() == original
     assert not destination.exists()
     assert not list(tmp_path.glob("*.lufspot*_tmp"))
@@ -248,5 +248,5 @@ def test_id3_serialization_failure_has_metadata_diagnostic(tmp_path):
     shutil.copyfile(original, result)
     assert C._compare_id3_frames(str(original), str(result)) == (True, [], [])
     with patch.object(APIC, "_writeData", side_effect=ValueError("malformed payload")):
-        with pytest.raises(C.ToolError, match="could not verify ID3 frame APIC:cover: malformed payload"):
+        with pytest.raises(C.ToolError, match="Could not verify ID3 frame APIC:cover: malformed payload"):
             C._compare_id3_frames(str(original), str(result))

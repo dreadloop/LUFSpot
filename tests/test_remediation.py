@@ -93,7 +93,7 @@ def test_verification_messages_only_name_failed_checks(tmp_path):
               "metadata_changed_frames": [], "resulting_lufs": -14, "resulting_tp": 0}
     with patch.object(C, "analyze", return_value=analysis), patch.object(C, "apply_lossless_gain"), patch.object(C, "verify", return_value=(False, checks)):
         row = C.process_file(str(source), str(tmp_path / "out.mp3"), {})
-    assert row["warnings"] == "verification failed: true_peak_safe"
+    assert row["warnings"] == "Output verification failed: true peak. No copy was saved."
     assert not list(tmp_path.glob("*.lufspot_verify_tmp"))
 
 
@@ -110,7 +110,7 @@ def test_explicit_content_roots_preserve_layout_without_rescanning(tmp_path):
     destinations, output = C._build_destinations(request["paths"], str(tmp_path / "out"), request["content_roots"])
     assert destinations == [(str(selected), str(Path(output) / "Artist/Album/selected.mp3"))]
     request["content_roots"][str(selected)] = str(tmp_path / "unrelated")
-    with pytest.raises(W.RequestError, match="content root"):
+    with pytest.raises(W.RequestError, match="source-folder mapping"):
         W._validate_request(request)
 
 
@@ -381,7 +381,7 @@ def test_selected_paths_normalize_spelling_before_root_lookup(tmp_path):
         request["paths"], str(tmp_path / "out"), request["content_roots"]
     )
     assert destinations == [(str(source), str(Path(output) / "album/track.mp3"))]
-    with pytest.raises(C.ToolError, match="include every selected file"):
+    with pytest.raises(C.ToolError, match="missing a content root for a selected file"):
         C._build_destinations([str(source)], str(tmp_path / "out"), {})
 
 

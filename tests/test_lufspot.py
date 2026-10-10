@@ -96,14 +96,14 @@ class TestGainSelection(unittest.TestCase):
         plan = C.choose_gain(-70.0, -100.0)
         self.assertEqual(plan.steps, C.MAX_STEPS)
         self.assertEqual(plan.steps * C.STEP_DB, C.MAX_STEPS * C.STEP_DB)
-        self.assertTrue(any("ideal boost" in warning and "exceeds cap" in warning
+        self.assertTrue(any("Required boost:" in warning and "Per-run limit:" in warning
                             for warning in plan.warnings))
 
     def test_negative_gain_cap_at_max_steps(self):
         plan = C.choose_gain(32.0, -3.0)
         self.assertEqual(plan.steps, -C.MAX_STEPS)
         self.assertEqual(plan.steps * C.STEP_DB, -C.MAX_STEPS * C.STEP_DB)
-        self.assertTrue(any("ideal attenuation" in warning and "exceeds cap" in warning
+        self.assertTrue(any("Required reduction: 46.0 dB." in warning and "Per-run limit: 45.0 dB." in warning
                             for warning in plan.warnings))
 
 
@@ -408,7 +408,7 @@ class TestPreview(LUFSpotTestCase):
         src = self._gen("batch.mp3", "volume=0.6", br=192)
         rows, output_root = C.preview_paths([src], self.tools)
         self.assertEqual(len(rows), 1)
-        self.assertIn("Normalized Audio", output_root)
+        self.assertIn("LUFSpot Normalized Audio", output_root)
         self.assertNotEqual(rows[0]["status"], "")
         self.assertFalse(os.path.exists(os.path.join(output_root, "batch.mp3")),
                          "preview_paths must not create output files")
@@ -425,7 +425,7 @@ class TestPreview(LUFSpotTestCase):
         skipped = [r for r in rows if r["status"] in ("SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND")]
         self.assertEqual(len(mp3s), 2)
         self.assertEqual(len(skipped), 1)
-        self.assertIn("Normalized Audio", out_root)
+        self.assertIn("LUFSpot Normalized Audio", out_root)
 
     def test_preview_matches_process_result(self):
         src = self._gen("match.mp3", "volume=0.5", br=192)
@@ -829,10 +829,10 @@ class TestEdgeCases(LUFSpotTestCase):
         analyze_call.assert_called_once()
 
     def test_process_paths_output_root_override(self):
-        """output_root parameter should override auto-computed output, with Normalized Audio subdirectory."""
+        """output_root parameter should override auto-computed output, with LUFSpot Normalized Audio subdirectory."""
         src = self._gen("override.mp3", "volume=0.5", br=192)
         custom_out = os.path.join(self.tmp, "CustomOutput")
-        expected_out = os.path.join(custom_out, "Normalized Audio")
+        expected_out = os.path.join(custom_out, "LUFSpot Normalized Audio")
         rows, out_root = C.process_paths([src], self.tools, output_root=custom_out)
         self.assertEqual(out_root, expected_out)
         self.assertTrue(rows[0]["output_path"].startswith(expected_out))

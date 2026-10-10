@@ -177,7 +177,7 @@ def package(root: pathlib.Path) -> pathlib.Path:
         staged = work / target.name
         staged.mkdir()
         app_zip = staged / f"LUFSpot-{version}-macos-arm64.zip"
-        print("Creating versioned downloads with anonymous archive metadata...", flush=True)
+        print("Creating versioned release archives...", flush=True)
         write_zip(app, app_zip, entries)
         source_copy = staged / f"LUFSpot-{version}-sources.tar.gz"
         shutil.copyfile(sources, source_copy)

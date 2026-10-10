@@ -16,20 +16,20 @@ echo "==> LUFSpot setup"
 # with an actionable message instead of an import traceback on first launch.
 if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
   detected="$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null || echo "not found")"
-  echo "ERROR: LUFSpot requires Python 3.10 or newer (found: $detected)." >&2
+  echo "Error: LUFSpot requires Python 3.10 or newer (found: $detected)." >&2
   echo "Install a current Python 3 with Homebrew, then re-run this script." >&2
   exit 1
 fi
 
 # Fail before dependency installation when the native build tools are absent.
 if ! xcrun --find clang >/dev/null 2>&1 || ! xcrun --show-sdk-path >/dev/null 2>&1; then
-  echo "ERROR: Xcode Command Line Tools are required. Run xcode-select --install, then re-run setup." >&2
+  echo "Error: Xcode Command Line Tools are required. Run xcode-select --install, then re-run setup." >&2
   exit 1
 fi
 
 # 1. Homebrew must be present.
 if ! command -v brew >/dev/null 2>&1; then
-  echo "ERROR: Homebrew is not installed." >&2
+  echo "Error: Homebrew is not installed." >&2
   echo "Install it from https://brew.sh and re-run this script." >&2
   exit 1
 fi
@@ -49,16 +49,16 @@ done
 
 # 3. Verify each tool works.
 echo "==> Verifying tools"
-ffmpeg -hide_banner -version >/dev/null 2>&1 || { echo "ERROR: ffmpeg failed to run" >&2; exit 1; }
-ffprobe -hide_banner -version >/dev/null 2>&1 || { echo "ERROR: ffprobe failed to run" >&2; exit 1; }
-mp3rgain --version >/dev/null 2>&1 || { echo "ERROR: mp3rgain failed to run" >&2; exit 1; }
-rsvg-convert --version >/dev/null 2>&1 || { echo "ERROR: rsvg-convert failed to run" >&2; exit 1; }
+ffmpeg -hide_banner -version >/dev/null 2>&1 || { echo "Error: ffmpeg failed to run" >&2; exit 1; }
+ffprobe -hide_banner -version >/dev/null 2>&1 || { echo "Error: ffprobe failed to run" >&2; exit 1; }
+mp3rgain --version >/dev/null 2>&1 || { echo "Error: mp3rgain failed to run" >&2; exit 1; }
+rsvg-convert --version >/dev/null 2>&1 || { echo "Error: rsvg-convert failed to run" >&2; exit 1; }
 
 echo "    ffmpeg  : $(ffmpeg -version 2>&1 | sed -n '1p')"
 echo "    mp3rgain: $(mp3rgain --version 2>&1 | sed -n '1p')"
 echo "    librsvg : $(rsvg-convert --version 2>&1 | sed -n '1p')"
 python3 -m pip --version >/dev/null 2>&1 || {
-  echo "ERROR: Python 3 with pip is required to bundle the metadata verifier." >&2
+  echo "Error: Python 3 with pip is required to bundle the metadata verifier." >&2
   exit 1
 }
 
@@ -70,4 +70,4 @@ if [ -f "$SCRIPT_DIR/app/build_app.sh" ]; then
 fi
 
 echo
-echo "Setup complete. Drag MP3 files or folders onto LUFSpot.app."
+echo "Setup complete. Open LUFSpot.app and add MP3 files or folders."
