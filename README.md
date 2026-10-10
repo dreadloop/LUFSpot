@@ -229,10 +229,12 @@ Mutagen updates. App builds pin its version in `requirements-runtime.txt` and
 - Public binary distribution is not yet supported. The release process still needs a
   signing, notarization, and installation plan.
 
-LUFSpot stores settings in macOS user defaults. Its analysis cache stays in memory for
-the current session. Processing writes temporary files and saves requested outputs and
-reports. The app has no analytics or network service. Setup and build commands may
-contact package repositories for declared dependencies.
+LUFSpot remembers the main window's size and position between launches and keeps it
+visible if the display arrangement changes. It stores settings in macOS user defaults.
+Its analysis cache stays in memory for the current session. Processing writes temporary
+files and saves requested outputs and reports. The app has no analytics or network
+service. Setup and build commands may contact package repositories for declared
+dependencies.
 
 ## License
 

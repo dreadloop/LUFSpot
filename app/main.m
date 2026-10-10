@@ -34,6 +34,37 @@ static const NSInteger LUFSpotTargetDecimalPlaces = 1;
 static const NSUInteger LUFSpotMaxEventBytes = 64 * 1024 * 1024;
 static const NSUInteger LUFSpotMaxDiagnosticBytes = 64 * 1024;
 
+static NSRect LUFSpotConstrainWindowFrame(NSRect frame, NSSize minimum,
+                                        NSArray<NSValue *> *visibleFrames) {
+    if (!isfinite(frame.origin.x) || !isfinite(frame.origin.y) ||
+        !isfinite(frame.size.width) || !isfinite(frame.size.height) ||
+        frame.size.width <= 0 || frame.size.height <= 0) return NSZeroRect;
+    frame.size.width = MAX(minimum.width, frame.size.width);
+    frame.size.height = MAX(minimum.height, frame.size.height);
+    NSRect screen = NSZeroRect;
+    CGFloat bestArea = -1;
+    CGFloat coveredArea = 0;
+    for (NSValue *value in visibleFrames) {
+        NSRect candidate = value.rectValue;
+        if (NSIsEmptyRect(candidate)) continue;
+        NSRect overlap = NSIntersectionRect(frame, candidate);
+        CGFloat area = NSWidth(overlap) * NSHeight(overlap);
+        if (NSContainsRect(candidate, frame)) return frame;
+        coveredArea += area;
+        if (area > bestArea) { screen = candidate; bestArea = area; }
+    }
+    if (NSIsEmptyRect(screen)) return frame;
+    // AppKit display rectangles do not overlap. Preserve a window that fits
+    // across adjacent displays instead of moving it onto just one of them.
+    if (coveredArea >= NSWidth(frame) * NSHeight(frame)) return frame;
+    frame.size.width = MAX(minimum.width, MIN(frame.size.width, NSWidth(screen)));
+    frame.size.height = MAX(minimum.height, MIN(frame.size.height, NSHeight(screen)));
+    frame.origin.x = MAX(NSMinX(screen), MIN(frame.origin.x, NSMaxX(screen) - NSWidth(frame)));
+    // On a display smaller than the minimum window, keep the title bar reachable.
+    frame.origin.y = MIN(NSMaxY(screen) - NSHeight(frame), MAX(frame.origin.y, NSMinY(screen)));
+    return frame;
+}
+
 // Keep the sign outside editable text, inside the native field bezel and focus ring.
 @interface TargetLUFSCell : NSTextFieldCell
 @end
@@ -1110,6 +1141,40 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 // ---------------------------------------------------------------------------
 
+- (NSString *)mainWindowFrameAutosaveName {
+    return @"LUFSpotMainWindow";
+}
+
+- (void)restoreMainWindowFrame {
+    NSRect defaultFrame = self.window.frame;
+    NSString *name = [self mainWindowFrameAutosaveName];
+    BOOL restored = NO;
+    @try {
+        restored = name.length && [self.window setFrameUsingName:name];
+    } @catch (NSException *exception) {
+        // AppKit can throw on a corrupt frame record (for example, NaN coordinates).
+        (void)exception;
+        [NSWindow removeFrameUsingName:name];
+        [self.window setFrame:defaultFrame display:NO];
+    }
+    if (name.length) [self.window setFrameAutosaveName:name];
+    if (restored) {
+        NSMutableArray<NSValue *> *screens = [NSMutableArray array];
+        // Prefer the main display when the saved display has disappeared.
+        if (NSScreen.mainScreen) [screens addObject:[NSValue valueWithRect:NSScreen.mainScreen.visibleFrame]];
+        for (NSScreen *screen in NSScreen.screens) {
+            if (screen != NSScreen.mainScreen) [screens addObject:[NSValue valueWithRect:screen.visibleFrame]];
+        }
+        NSRect frame = LUFSpotConstrainWindowFrame(self.window.frame, self.window.minSize, screens);
+        if (!NSIsEmptyRect(frame)) {
+            [self.window setFrame:frame display:NO];
+            return;
+        }
+    }
+    [self.window setFrame:defaultFrame display:NO];
+    [self.window center];
+}
+
 - (void)buildWindow {
     NSRect r = NSMakeRect(0, 0, 580, 480);
     NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
@@ -1411,7 +1476,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     [self updateOverlayVisibility];
 
     [self updateTargetValidation];
-    [self.window center];
+    [self restoreMainWindowFrame];
     [self.window makeKeyAndOrderFront:nil];
     if (@available(macOS 14.0, *)) {
         [NSApp activate];

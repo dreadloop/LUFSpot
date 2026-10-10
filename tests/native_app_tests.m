@@ -64,6 +64,7 @@ static void TestAlignmentGeometry(void) {
 @property (nonatomic, assign) NSUInteger importCompletions;
 @end
 @implementation TestDelegate
+- (NSString *)mainWindowFrameAutosaveName { return nil; }
 - (NSString *)findPython { return @"/usr/bin/python3"; }
 - (NSString *)workerScript { return [NSString stringWithUTF8String:__FILE__]; }
 - (void)launchWorkerWithRequest:(NSDictionary *)request isDryRun:(BOOL)isDryRun {
@@ -84,6 +85,13 @@ static void TestAlignmentGeometry(void) {
     self.widthMeasurements++;
     return [super statusWidthForText:text];
 }
+@end
+
+@interface FrameDelegate : TestDelegate
+@property (nonatomic, copy) NSString *frameName;
+@end
+@implementation FrameDelegate
+- (NSString *)mainWindowFrameAutosaveName { return self.frameName; }
 @end
 
 @interface ChoiceDelegate : TestDelegate
@@ -1449,8 +1457,83 @@ static void TestCopyPresentation(NSString *root) {
     [app.window close];
 }
 
+static void TestWindowFrameGeometry(void) {
+    NSRect primary = NSMakeRect(0, 30, 1440, 870);
+    NSRect secondary = NSMakeRect(-1920, 0, 1920, 1080);
+    NSArray *screens = @[[NSValue valueWithRect:primary], [NSValue valueWithRect:secondary]];
+    NSSize minimum = NSMakeSize(560, 380);
+    NSRect ordinary = NSMakeRect(120, 180, 820, 620);
+    Check(NSEqualRects(LUFSpotConstrainWindowFrame(ordinary, minimum, screens), ordinary),
+        @"a valid saved frame retains its exact size and position");
+    NSRect onSecondary = NSMakeRect(-1800, 100, 820, 620);
+    Check(NSEqualRects(LUFSpotConstrainWindowFrame(onSecondary, minimum, screens), onSecondary),
+        @"a connected display with negative coordinates retains the saved frame");
+    NSRect spanning = NSMakeRect(-200, 100, 820, 620);
+    Check(NSEqualRects(LUFSpotConstrainWindowFrame(spanning, minimum, screens), spanning),
+        @"a saved frame spanning adjacent displays retains its exact size and position");
+    NSRect recovered = LUFSpotConstrainWindowFrame(onSecondary, minimum, @[screens[0]]);
+    Check(NSContainsRect(primary, recovered) && NSEqualSizes(recovered.size, onSecondary.size),
+        @"a disconnected display moves the frame onto the main display without resizing");
+    recovered = LUFSpotConstrainWindowFrame(NSMakeRect(90000, -90000, 6000, 5000), minimum, screens);
+    Check(NSContainsRect(primary, recovered), @"an oversized offscreen frame fits the main visible display");
+    recovered = LUFSpotConstrainWindowFrame(NSMakeRect(100, 100, 10, 10), minimum, screens);
+    Check(NSEqualSizes(recovered.size, minimum), @"an undersized saved frame respects the window minimum");
+    NSRect tiny = NSMakeRect(0, 0, 400, 300);
+    recovered = LUFSpotConstrainWindowFrame(ordinary, minimum, @[[NSValue valueWithRect:tiny]]);
+    Check(NSMaxY(recovered) == NSMaxY(tiny) && NSMinX(recovered) == NSMinX(tiny),
+        @"a display smaller than the minimum still exposes the title bar");
+    Check(NSIsEmptyRect(LUFSpotConstrainWindowFrame(NSMakeRect(NAN, 0, 820, 620), minimum, screens)),
+        @"nonfinite frames are rejected");
+    Check(NSEqualRects(LUFSpotConstrainWindowFrame(ordinary, minimum, @[]), ordinary),
+        @"missing display information does not invent a screen rectangle");
+}
+
+static int WindowFrameProcess(NSString *phase, NSString *name, NSString *root) {
+    if ([phase isEqual:@"clean"]) {
+        [NSWindow removeFrameUsingName:name];
+        [NSUserDefaults.standardUserDefaults synchronize];
+        return 0;
+    }
+    NSString *key = [@"NSWindow Frame " stringByAppendingString:name];
+    if ([phase isEqual:@"first"]) [NSWindow removeFrameUsingName:name];
+    if ([phase isEqual:@"corrupt"])
+        [NSUserDefaults.standardUserDefaults setObject:@"nan nan nan nan nan nan nan nan" forKey:key];
+    if ([phase isEqual:@"offscreen"])
+        [NSUserDefaults.standardUserDefaults setObject:@"90000 90000 6000 5000 0 0 1920 1080 " forKey:key];
+    FrameDelegate *app = [FrameDelegate new];
+    app.frameName = name;
+    [app buildWindow];
+    NSRect visible = app.window.screen.visibleFrame;
+    BOOL hasDisplay = !NSIsEmptyRect(visible);
+    if ([phase isEqual:@"save"]) {
+        NSRect desired = NSMakeRect(NSMinX(visible) + 70, NSMinY(visible) + 90, 820, 620);
+        desired = LUFSpotConstrainWindowFrame(desired, app.window.minSize,
+            hasDisplay ? @[[NSValue valueWithRect:visible]] : @[]);
+        [app.window setFrame:desired display:YES];
+    }
+    [app.window.contentView layoutSubtreeIfNeeded];
+    NSRect frame = app.window.frame;
+    if (hasDisplay) Check(NSContainsRect(visible, frame), @"restored window fits a connected visible display");
+    Check(NSWidth(frame) >= app.window.minSize.width && NSHeight(frame) >= app.window.minSize.height,
+        @"restored native window respects its minimum size after layout");
+    SaveWindowImage(app, [root stringByAppendingPathComponent:[phase stringByAppendingString:@"-window.png"]]);
+    [app.window close];
+    Check([NSUserDefaults.standardUserDefaults stringForKey:key].length > 0, @"AppKit automatically persists the frame");
+    [app.window setFrameAutosaveName:@""];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"x": @(NSMinX(frame)), @"y": @(NSMinY(frame)),
+        @"width": @(NSWidth(frame)), @"height": @(NSHeight(frame)), @"display": @(hasDisplay)} options:0 error:nil];
+    fwrite(data.bytes, 1, data.length, stdout);
+    return 0;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 5 && strcmp(argv[1], "--window-frame") == 0) {
+            [NSApplication sharedApplication];
+            return WindowFrameProcess([NSString stringWithUTF8String:argv[2]],
+                [NSString stringWithUTF8String:argv[3]], [NSString stringWithUTF8String:argv[4]]);
+        }
         if (argc != 2) return 2;
         [NSApplication sharedApplication];
         // Exercise actual subprocess pipe pressure, deadlines and output bounds.
@@ -1547,6 +1630,7 @@ int main(int argc, const char *argv[]) {
         NSString *root = [NSString stringWithUTF8String:argv[1]];
         Check([delayed respondsToSelector:@selector(showHelp:)], @"the Help menu has an implemented action");
         TestAlignmentGeometry();
+        TestWindowFrameGeometry();
         TestStreams(root);
         TestOmittedRequests(root);
         TestTargets(root);

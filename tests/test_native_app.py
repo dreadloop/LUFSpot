@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import lufspot_core as C
@@ -37,6 +38,36 @@ def test_native_app_requests_review_and_large_table(tmp_path):
     result = subprocess.run([str(binary), str(tmp_path)], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     metrics = json.loads(result.stdout)
+    frame_name = f"LUFSpotWindowTests.{uuid.uuid4()}"
+
+    def window_process(phase):
+        run = subprocess.run(
+            [str(binary), "--window-frame", phase, frame_name, str(tmp_path)],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert run.returncode == 0, run.stderr
+        return json.loads(run.stdout) if run.stdout else None
+
+    try:
+        first = window_process("first")
+        saved = window_process("save")
+        restored = window_process("restore")
+        for phase in ("corrupt", "offscreen"):
+            recovered = window_process(phase)
+            assert recovered["width"] >= 560 and recovered["height"] >= 380
+            if first["display"]:
+                if phase == "corrupt":
+                    assert recovered == first
+                assert window_process("restore") == recovered
+        if first["display"]:
+            assert restored == saved
+            assert first["width"] == 580
+            assert saved != first
+            print("Native window: separate-process persistence passed with a display")
+        else:
+            print("Native window: display recovery and exact frame persistence need desktop access")
+    finally:
+        window_process("clean")
     assert metrics["target_policy"] == {
         "default": C.TARGET_LUFS,
         "minimum": C.MIN_TARGET_LUFS,
