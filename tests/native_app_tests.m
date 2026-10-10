@@ -1457,6 +1457,36 @@ static void TestCopyPresentation(NSString *root) {
     [app.window close];
 }
 
+static void TestWindowFrameRecords(void) {
+    NSString *valid = @"-1800 100 820 620 -1920 0 1920 1080 ";
+    Check(LUFSpotValidWindowFrameRecord(valid), @"valid records allow negative display coordinates");
+    Check(LUFSpotValidWindowFrameRecord(@" 120\t180 820 620 0 30 1440 870\n"),
+        @"valid records allow surrounding whitespace");
+    for (id invalid in @[@42, @[], @{}, @"", @"120 180 820 620", @"120 180 820 620 0 30 1440 870 junk",
+            @"120-180 820 620 0 30 1440 870", @"120 180 820px 620 0 30 1440 870",
+            @"2147483647 180 820 620 0 30 1440 870"]) {
+        Check(!LUFSpotValidWindowFrameRecord(invalid), @"malformed or out-of-range records are rejected");
+    }
+    Check(!LUFSpotValidWindowFrameRecord(nil), @"missing records are rejected");
+    NSArray<NSString *> *base = @[@"120", @"180", @"820", @"620", @"0", @"30", @"1440", @"870"];
+    for (NSUInteger index = 0; index < base.count; index++) {
+        for (NSString *invalid in @[@"nan", @"inf", @"-inf", @"1e999", @"1e300", @"-1e300"]) {
+            NSMutableArray<NSString *> *fields = [base mutableCopy];
+            fields[index] = invalid;
+            Check(!LUFSpotValidWindowFrameRecord([fields componentsJoinedByString:@" "]),
+                @"nonfinite and out-of-range values in every field are rejected");
+        }
+        if (index % 4 >= 2) {
+            for (NSString *invalid in @[@"0", @"-1"]) {
+                NSMutableArray<NSString *> *fields = [base mutableCopy];
+                fields[index] = invalid;
+                Check(!LUFSpotValidWindowFrameRecord([fields componentsJoinedByString:@" "]),
+                    @"window and display dimensions must be positive");
+            }
+        }
+    }
+}
+
 static void TestWindowFrameGeometry(void) {
     NSRect primary = NSMakeRect(0, 30, 1440, 870);
     NSRect secondary = NSMakeRect(-1920, 0, 1920, 1080);
@@ -1498,6 +1528,14 @@ static int WindowFrameProcess(NSString *phase, NSString *name, NSString *root) {
     if ([phase isEqual:@"first"]) [NSWindow removeFrameUsingName:name];
     if ([phase isEqual:@"corrupt"])
         [NSUserDefaults.standardUserDefaults setObject:@"nan nan nan nan nan nan nan nan" forKey:key];
+    if ([phase isEqual:@"wrong-type"])
+        [NSUserDefaults.standardUserDefaults setObject:@42 forKey:key];
+    if ([phase isEqual:@"truncated"])
+        [NSUserDefaults.standardUserDefaults setObject:@"120 180 820 620" forKey:key];
+    if ([phase isEqual:@"nonfinite-screen"])
+        [NSUserDefaults.standardUserDefaults setObject:@"120 180 820 620 nan 0 1440 900" forKey:key];
+    if ([phase isEqual:@"overflow"])
+        [NSUserDefaults.standardUserDefaults setObject:@"1e300 180 820 620 0 0 1440 900" forKey:key];
     if ([phase isEqual:@"offscreen"])
         [NSUserDefaults.standardUserDefaults setObject:@"90000 90000 6000 5000 0 0 1920 1080 " forKey:key];
     FrameDelegate *app = [FrameDelegate new];
@@ -1519,6 +1557,8 @@ static int WindowFrameProcess(NSString *phase, NSString *name, NSString *root) {
     SaveWindowImage(app, [root stringByAppendingPathComponent:[phase stringByAppendingString:@"-window.png"]]);
     [app.window close];
     Check([NSUserDefaults.standardUserDefaults stringForKey:key].length > 0, @"AppKit automatically persists the frame");
+    if (hasDisplay) Check(LUFSpotValidWindowFrameRecord([NSUserDefaults.standardUserDefaults objectForKey:key]),
+        @"AppKit replaces invalid records with valid saved geometry");
     [app.window setFrameAutosaveName:@""];
     [NSUserDefaults.standardUserDefaults synchronize];
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"x": @(NSMinX(frame)), @"y": @(NSMinY(frame)),
@@ -1630,6 +1670,7 @@ int main(int argc, const char *argv[]) {
         NSString *root = [NSString stringWithUTF8String:argv[1]];
         Check([delayed respondsToSelector:@selector(showHelp:)], @"the Help menu has an implemented action");
         TestAlignmentGeometry();
+        TestWindowFrameRecords();
         TestWindowFrameGeometry();
         TestStreams(root);
         TestOmittedRequests(root);

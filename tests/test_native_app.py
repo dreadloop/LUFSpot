@@ -45,18 +45,18 @@ def test_native_app_requests_review_and_large_table(tmp_path):
             [str(binary), "--window-frame", phase, frame_name, str(tmp_path)],
             capture_output=True, text=True, timeout=15,
         )
-        assert run.returncode == 0, run.stderr
+        assert run.returncode == 0, f"Window frame phase {phase!r} exited {run.returncode}: {run.stderr}"
         return json.loads(run.stdout) if run.stdout else None
 
     try:
         first = window_process("first")
         saved = window_process("save")
         restored = window_process("restore")
-        for phase in ("corrupt", "offscreen"):
+        for phase in ("corrupt", "wrong-type", "truncated", "nonfinite-screen", "overflow", "offscreen"):
             recovered = window_process(phase)
             assert recovered["width"] >= 560 and recovered["height"] >= 380
             if first["display"]:
-                if phase == "corrupt":
+                if phase != "offscreen":
                     assert recovered == first
                 assert window_process("restore") == recovered
         if first["display"]:

@@ -22,6 +22,7 @@
 #import <fcntl.h>
 #import <errno.h>
 #import <math.h>
+#import <limits.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
 #import <QuartzCore/QuartzCore.h>
@@ -33,6 +34,32 @@ static const double LUFSpotMaxTargetLUFS = -5.0;
 static const NSInteger LUFSpotTargetDecimalPlaces = 1;
 static const NSUInteger LUFSpotMaxEventBytes = 64 * 1024 * 1024;
 static const NSUInteger LUFSpotMaxDiagnosticBytes = 64 * 1024;
+
+static BOOL LUFSpotValidWindowFrameRecord(id record) {
+    if (![record isKindOfClass:NSString.class]) return NO;
+    NSMutableArray<NSString *> *fields = [NSMutableArray array];
+    for (NSString *field in [record componentsSeparatedByCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+        if (field.length) [fields addObject:field];
+    }
+    // AppKit saves the window rectangle followed by its display rectangle.
+    if (fields.count != 8) return NO;
+    double values[8];
+    // Bound finite but unreasonable coordinates as well as NaN and infinity.
+    for (NSUInteger index = 0; index < fields.count; index++) {
+        NSScanner *scanner = [NSScanner scannerWithString:fields[index]];
+        scanner.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        if (![scanner scanDouble:&values[index]] || !scanner.isAtEnd ||
+            !isfinite(values[index]) || values[index] < INT_MIN || values[index] > INT_MAX) return NO;
+    }
+    for (NSUInteger index = 0; index < 8; index += 4) {
+        if (values[index + 2] <= 0 || values[index + 3] <= 0) return NO;
+        double maxX = values[index] + values[index + 2];
+        double maxY = values[index + 1] + values[index + 3];
+        if (maxX > INT_MAX || maxY > INT_MAX) return NO;
+    }
+    return YES;
+}
 
 static NSRect LUFSpotConstrainWindowFrame(NSRect frame, NSSize minimum,
                                         NSArray<NSValue *> *visibleFrames) {
@@ -1148,11 +1175,18 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 - (void)restoreMainWindowFrame {
     NSRect defaultFrame = self.window.frame;
     NSString *name = [self mainWindowFrameAutosaveName];
+    if (name.length) {
+        id record = [NSUserDefaults.standardUserDefaults objectForKey:
+            [@"NSWindow Frame " stringByAppendingString:name]];
+        // Invalid geometry can trap inside native code before an exception is
+        // raised. Reject it before restoration and autosave registration.
+        if (record && !LUFSpotValidWindowFrameRecord(record)) [NSWindow removeFrameUsingName:name];
+    }
     BOOL restored = NO;
     @try {
         restored = name.length && [self.window setFrameUsingName:name];
     } @catch (NSException *exception) {
-        // AppKit can throw on a corrupt frame record (for example, NaN coordinates).
+        // Keep the default frame if AppKit rejects an otherwise valid record.
         (void)exception;
         [NSWindow removeFrameUsingName:name];
         [self.window setFrame:defaultFrame display:NO];
