@@ -15,6 +15,11 @@ static void Check(BOOL condition, NSString *message) {
     }
 }
 
+static NSMenuItem *MenuItemWithAction(NSMenu *menu, SEL action) {
+    for (NSMenuItem *item in menu.itemArray) if (item.action == action) return item;
+    return nil;
+}
+
 static NSRect LayoutRect(NSView *view) {
     // Auto Layout aligns content rectangles. Native control frames can include
     // shadows and other ornamentation whose insets differ between macOS versions.
@@ -146,8 +151,9 @@ static void TestAlignmentGeometry(void) {
 @implementation StreamDelegate
 - (NSString *)findPython { return @"/bin/sh"; }
 - (NSString *)workerScript { return self.script; }
-- (void)alertWithTitle:(NSString *)title message:(NSString *)message {
+- (void)alertWithTitle:(NSString *)title message:(NSString *)message style:(NSAlertStyle)style {
     (void)title;
+    (void)style;
     self.presentedError = message;
 }
 - (void)showResult:(NSString *)message {
@@ -898,8 +904,8 @@ static void TestTargets(NSString *root) {
         modifierFlags:0 timestamp:0 windowNumber:app.window.windowNumber context:nil
         eventNumber:0 clickCount:1 pressure:1];
     NSMenu *previousOutput = [app tableView:app.tableView menuForEvent:rowEvent];
-    Check(previousOutput.numberOfItems == 2 &&
-        [previousOutput.itemArray[1].title containsString:@"Last Output (target -16.5 LUFS)"],
+    Check([MenuItemWithAction(previousOutput, @selector(revealOutputInFinder:)).title
+            containsString:@"Last Output (target -16.5 LUFS)"],
         @"retargeted row identifies the older output target");
     SaveWindowImage(app, [root stringByAppendingPathComponent:@"target-populated.png"]);
     [app performDryRun:nil];
@@ -974,8 +980,8 @@ static NSDictionary *TestAnalysisSelected(NSString *root) {
         [app.capturedRequest[@"content_roots"][selected[0]] isEqual:library] &&
         [app.capturedRequest[@"target_lufs"] isEqual:@(-18.5)],
         @"selected analysis includes pending, completed and failed rows in file order with original roots and target");
-    Check(!app.dryRunSelectedBtn.enabled && !app.dryRunBtn.enabled && app.applySelectedBtn.hidden &&
-        !app.applyBtn.enabled && !app.cancelBtn.hidden, @"analysis disables all actions and exposes Cancel");
+    Check(!app.dryRunSelectedBtn.enabled && !app.dryRunBtn.enabled && app.applyBtn.hidden &&
+        !app.applySelectedBtn.enabled && !app.cancelBtn.hidden, @"analysis disables all actions and exposes Cancel");
     Check([app.selectionLabel.stringValue isEqual:@"3 selected"], @"busy label does not claim stale readiness");
     [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:3] byExtendingSelection:NO];
     Check([app.selectionLabel.stringValue isEqual:@"1 selected"], @"busy label tracks selection changes");
@@ -1143,9 +1149,9 @@ static NSDictionary *TestSelected(NSString *root) {
         [subsetRequest[@"content_roots"][first] isEqual:contentRoot] &&
         [subsetRequest[@"analysis_cache"][@"entries"] allKeys].count == 1 &&
         [subsetRequest[@"target_lufs"] isEqual:@(-18.5)], @"selected request has exact mappings, cache and target");
-    Check(app.applySelectedBtn.hidden && !app.applyBtn.enabled && !app.cancelBtn.hidden &&
+    Check(app.applyBtn.hidden && !app.applySelectedBtn.enabled && !app.cancelBtn.hidden &&
         !app.dryRunBtn.enabled && !app.dryRunSelectedBtn.enabled,
-        @"busy state replaces Selected and disables every batch action");
+        @"busy state replaces Normalize All with Cancel and disables every batch action");
     [app handleFileDone:@{@"row": @{@"input_path": first, @"status": @"NORMALIZED",
         @"output_path": [root stringByAppendingPathComponent:@"first-output.mp3"]}}];
     app.outputRoot = root;
@@ -1272,45 +1278,42 @@ static NSDictionary *TestSelected(NSString *root) {
         @"status tooltip ignores invalid rows");
     for (NSNumber *dark in @[@NO, @YES]) {
         app.window.appearance = [NSAppearance appearanceNamed:dark.boolValue ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
-        [app.window setFrame:[app.window frameRectForContentRect:NSMakeRect(100, 100, 580, 480)] display:YES];
+        [app.window setFrame:[app.window frameRectForContentRect:NSMakeRect(100, 100, 720, 500)] display:YES];
         SaveWindowImage(app, [root stringByAppendingPathComponent:dark.boolValue ? @"selected-default-dark.png" : @"selected-default.png"]);
         // AppKit clamps windows to minimum height when the sandbox exposes no display.
         // Full-size geometry is checked when this same test has desktop access.
         Check(NSHeight(app.window.screen.visibleFrame) == 0 ||
-            (fabs(NSHeight(app.window.contentView.bounds) - 480) < 1 &&
-             fabs(NSWidth(app.window.contentView.bounds) - 580) < 1), @"default content size rendered with a display");
+            (fabs(NSHeight(app.window.contentView.bounds) - 500) < 1 &&
+             fabs(NSWidth(app.window.contentView.bounds) - 720) < 1), @"default content size rendered with a display");
     }
     for (NSNumber *dark in @[@NO, @YES]) {
         app.window.appearance = [NSAppearance appearanceNamed:dark.boolValue ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
         NSSize minimum = app.window.minSize;
         [app.window setFrame:NSMakeRect(100, 100, minimum.width, minimum.height) display:YES];
         SaveWindowImage(app, [root stringByAppendingPathComponent:dark.boolValue ? @"selected-minimum-dark.png" : @"selected-minimum.png"]);
-        NSRect selected = LayoutRect(app.applySelectedBtn), all = LayoutRect(app.applyBtn);
-        NSRect analyzeSelected = LayoutRect(app.dryRunSelectedBtn), analyzeAll = LayoutRect(app.dryRunBtn);
-        NSRect add = LayoutRect(app.addMoreBtn), remove = LayoutRect(app.removeBtn);
-        NSRect output = LayoutRect(app.openOutputBtn), filter = LayoutRect(app.filterControl);
-        NSRect selection = LayoutRect(app.selectionLabel);
-        Check(NSContainsRect(app.reviewModeView.bounds, app.applySelectedBtn.frame) &&
-            NSContainsRect(app.reviewModeView.bounds, app.applyBtn.frame) &&
-            fabs(NSMidY(add) - NSMidY(remove)) < 1 &&
-            fabs(NSHeight(add) - NSHeight(remove)) < 1 &&
-            fabs(NSMinX(selected) - NSMinX(all)) < 1 &&
-            fabs(NSMaxX(selected) - NSMaxX(all)) < 1 &&
-            fabs(NSMinY(selected) - NSMaxY(all) - 2) < 1 &&
-            fabs(NSMinY(filter) - NSMaxY(remove) - 4) < 1 &&
-            fabs(NSMinX(analyzeSelected) - NSMinX(analyzeAll)) < 1 &&
-            fabs(NSMaxX(analyzeSelected) - NSMaxX(analyzeAll)) < 1 &&
-            fabs(NSMinY(analyzeSelected) - NSMaxY(analyzeAll) - 2) < 1 &&
-            NSMaxX(add) < NSMinX(analyzeSelected) &&
-            NSMaxX(output) < NSMinX(analyzeAll) &&
-            NSMaxX(filter) < NSMinX(selection),
-            [NSString stringWithFormat:@"Selected actions retain the upper row with All directly below and no overlap. "
-                "Normalize=%@/%@, Analyze=%@/%@, Add=%@, Remove=%@, Output=%@, Filter=%@, Selection=%@",
-                NSStringFromRect(selected), NSStringFromRect(all), NSStringFromRect(analyzeSelected),
-                NSStringFromRect(analyzeAll), NSStringFromRect(add), NSStringFromRect(remove),
-                NSStringFromRect(output), NSStringFromRect(filter), NSStringFromRect(selection)]);
-        Check(NSMaxX(output) <= NSWidth(app.reviewModeView.bounds) - 19,
-            @"utility row fits with output button visible");
+        NSRect analyzeSelected = LayoutRect(app.dryRunSelectedBtn), selected = LayoutRect(app.applySelectedBtn);
+        NSRect analyzeAll = LayoutRect(app.dryRunBtn), all = LayoutRect(app.applyBtn);
+        NSRect add = LayoutRect(app.addMoreBtn), remove = LayoutRect(app.removeBtn), settings = LayoutRect(app.settingsBtn);
+        NSRect status = [app.statusRow convertRect:LayoutRect(app.statusLabel) toView:app.reviewModeView];
+        NSRect output = [app.statusRow convertRect:LayoutRect(app.openOutputBtn) toView:app.reviewModeView];
+        NSRect selection = [app.statusRow convertRect:LayoutRect(app.selectionLabel) toView:app.reviewModeView];
+        NSArray<NSValue *> *row = @[[NSValue valueWithRect:add], [NSValue valueWithRect:remove],
+            [NSValue valueWithRect:settings], [NSValue valueWithRect:analyzeSelected],
+            [NSValue valueWithRect:selected], [NSValue valueWithRect:analyzeAll], [NSValue valueWithRect:all]];
+        BOOL ordered = YES;
+        for (NSUInteger i = 1; i < row.count; i++) {
+            ordered = ordered && NSMaxX(row[i - 1].rectValue) < NSMinX(row[i].rectValue) &&
+                fabs(NSMidY(row[i - 1].rectValue) - NSMidY(row[i].rectValue)) < 1;
+        }
+        Check(ordered && NSMinX(add) >= 19 && NSMaxX(all) <= NSWidth(app.reviewModeView.bounds) - 19 &&
+            NSMaxX(status) < NSMinX(output) && NSMaxX(output) < NSMinX(selection) &&
+            NSMaxX(selection) <= NSWidth(app.reviewModeView.bounds) - 19 &&
+            NSMinY(status) > NSMaxY(all) && NSMaxY(status) < NSMinY(app.scrollView.frame),
+            [NSString stringWithFormat:@"one action row fits without overlap below the status row. "
+                "Add=%@, Remove=%@, Settings=%@, Analyze=%@/%@, Normalize=%@/%@, Status=%@, Output=%@, Selection=%@",
+                NSStringFromRect(add), NSStringFromRect(remove), NSStringFromRect(settings),
+                NSStringFromRect(analyzeSelected), NSStringFromRect(analyzeAll), NSStringFromRect(selected),
+                NSStringFromRect(all), NSStringFromRect(status), NSStringFromRect(output), NSStringFromRect(selection)]);
     }
     BOOL sawAnalyzeSelected = NO, sawSelected = NO, sawAnalyzeAll = NO, sawAllAfterSelected = NO;
     NSView *focusView = app.addMoreBtn.nextKeyView;
@@ -1371,6 +1374,90 @@ static void TestMeasurementColumns(NSString *root) {
         Check(NSWidth(visibleStatus) >= MAX(status.headerCell.cellSize.width, cell.cellSize.width) + 2,
             @"Status heading and Ready fit without scrolling at minimum window size");
     }
+    [app.window close];
+}
+
+static void TestListPresentation(NSString *root) {
+    TestDelegate *app = [TestDelegate new];
+    [app buildWindow];
+    DropOverlayView *overlay = app.reviewModeView.dropOverlay;
+    Check(!overlay.hidden && overlay.emptyState && app.filterControl.hidden && app.statusRow.hidden &&
+        !app.statusLabel.stringValue.length && app.window.initialFirstResponder == app.tableView,
+        @"the empty list is the only instruction and launch focus starts in the list");
+    Check(overlay.addButton.target == app && overlay.addButton.action == @selector(addMoreFiles:) &&
+        [overlay.addButton.title isEqual:@"Add Files…"] && [app.addMoreBtn.accessibilityLabel isEqual:@"Add Files"],
+        @"empty state and toolbar both name Add Files");
+    [app commitImportedPaths:@[[root stringByAppendingPathComponent:@"presentation.mp3"]] contentRoots:@{}];
+    FileEntry *entry = app.fileList.firstObject;
+    entry.status = @"FAILED";
+    entry.lufs = @"-14.00";
+    entry.gain = @"+3.00";
+    entry.reason = @"Audio probe failed.\nSecond line.";
+    [app updateFilteredFileList];
+    Check(overlay.hidden && !overlay.emptyState && !app.filterControl.hidden && !app.statusRow.hidden,
+        @"a populated list shows its controls");
+    NSTableColumn *lufs = [app.tableView tableColumnWithIdentifier:@"lufs"];
+    NSTableColumn *gain = [app.tableView tableColumnWithIdentifier:@"gain"];
+    NSTableColumn *status = [app.tableView tableColumnWithIdentifier:@"status"];
+    Check([[app tableView:app.tableView objectValueForTableColumn:lufs row:0] isEqual:@"−14.00"] &&
+        [[app tableView:app.tableView objectValueForTableColumn:gain row:0] isEqual:@"+3.00"] &&
+        [entry.lufs isEqual:@"-14.00"] && [(NSTextFieldCell *)lufs.dataCell alignment] == NSTextAlignmentRight,
+        @"measurements display a true minus sign, right-aligned, without changing stored values");
+    NSCell *cell = [status.dataCell copy];
+    [app tableView:app.tableView willDisplayCell:cell forTableColumn:status row:0];
+    Check([cell.representedObject isEqual:@[@"FAILED", @"Failed", @"Audio probe failed. Second line."]],
+        @"status cell shows its label and a one-line reason");
+
+    entry.reason = @"Short.";
+    [app updateFilteredFileList];
+    [app.window setFrame:[app.window frameRectForContentRect:NSMakeRect(100, 100, 720, 500)] display:YES];
+    [app.window layoutIfNeeded];
+    CGFloat clip = NSWidth(app.scrollView.contentView.bounds);
+    CGFloat columns = app.tableView.intercellSpacing.width * app.tableView.numberOfColumns;
+    for (NSTableColumn *column in app.tableView.tableColumns) columns += column.width;
+    Check(fabs(columns - clip) < 1, [NSString stringWithFormat:@"Status fills the list: %.1f of %.1f", columns, clip]);
+    Check(NSWidth(app.tableView.frame) <= NSWidth(app.scrollView.contentView.bounds) + 1,
+        @"short status text does not scroll");
+    entry.reason = [@"Long reason " stringByPaddingToLength:400 withString:@"x" startingAtIndex:0];
+    [app updateFilteredFileList];
+    [app.window layoutIfNeeded];
+    CGFloat longWidth = status.width;
+    Check(longWidth >= [app statusWidthForEntry:entry] &&
+        NSWidth(app.tableView.frame) > NSWidth(app.scrollView.contentView.bounds),
+        @"long status text widens Status so the list scrolls horizontally");
+    [app.window setFrame:[app.window frameRectForContentRect:NSMakeRect(100, 100, 680, 500)] display:YES];
+    [app.window layoutIfNeeded];
+    Check(status.width == longWidth, @"a window resize keeps the full status width");
+    entry.reason = @"Short.";
+    [app updateFilteredFileList];
+    [app.window layoutIfNeeded];
+    columns = app.tableView.intercellSpacing.width * app.tableView.numberOfColumns;
+    for (NSTableColumn *column in app.tableView.tableColumns) columns += column.width;
+    Check(fabs(columns - NSWidth(app.scrollView.contentView.bounds)) < 1,
+        @"Status returns to filling the list when its text gets shorter");
+
+    NSMenuItem *normalizeAll = [[NSMenuItem alloc] initWithTitle:@"Normalize All" action:@selector(performApply:)
+        keyEquivalent:@""];
+    NSMenuItem *remove = [[NSMenuItem alloc] initWithTitle:@"Remove" action:@selector(removeSelected:) keyEquivalent:@""];
+    Check(![app validateMenuItem:normalizeAll] && ![app validateMenuItem:remove],
+        @"menu commands follow disabled buttons and an empty selection");
+    entry.status = @"READY";
+    app.dryRunDone = YES;
+    [app updateFilteredFileList];
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    Check([app validateMenuItem:normalizeAll] && [app validateMenuItem:remove] &&
+        [app.selectionLabel.stringValue isEqual:@"1 selected, 1 ready"], @"menu commands follow enabled buttons");
+    [app.tableView deselectAll:nil];
+    Check(!app.selectionLabel.stringValue.length, @"selection count hides without a selection");
+
+    app.defaultOutputDirectory = root;
+    [app showSettings:nil];
+    Check([app.settingsPathControl.URL.path isEqual:root] && app.settingsWindow, @"settings shows the save folder");
+    [app.window endSheet:app.settingsWindow];
+    app.settingsWindow = nil;
+    [app showHelp:nil];
+    Check(app.helpWindow != nil, @"Help opens as a sheet");
+    [app.window endSheet:app.helpWindow];
     [app.window close];
 }
 
@@ -1677,6 +1764,7 @@ int main(int argc, const char *argv[]) {
         TestTargets(root);
         TestMeasurementColumns(root);
         TestCopyPresentation(root);
+        TestListPresentation(root);
         NSDictionary *analysisRequest = TestAnalysisSelected(root);
         NSDictionary *selectedRequest = TestSelected(root);
         TestDelegate *app = [TestDelegate new];
@@ -1712,6 +1800,7 @@ int main(int argc, const char *argv[]) {
         app.openOutputBtn = [NSButton new];
         app.reviewModeView = [[ReviewModeView alloc] initWithFrame:NSZeroRect];
         app.tableView = [[TestTable alloc] initWithFrame:NSMakeRect(0, 0, 800, 400)];
+        app.tableView.dataSource = app;
         NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:@"status"];
         column.title = @"Status";
         [app.tableView addTableColumn:column];
@@ -1789,13 +1878,20 @@ int main(int argc, const char *argv[]) {
         NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSMakePoint(1, 1)
             modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:1];
         NSMenu *menu = [app.tableView menuForEvent:event];
-        Check(menu.numberOfItems == 2, @"real table menu exposes input and published output");
-        Check([menu.itemArray[1].title containsString:@"Last Output (target -14 LUFS)"],
+        NSMenuItem *outputItem = MenuItemWithAction(menu, @selector(revealOutputInFinder:));
+        Check(MenuItemWithAction(menu, @selector(revealInputInFinder:)) && outputItem &&
+            MenuItemWithAction(menu, @selector(performDryRunSelected:)) &&
+            MenuItemWithAction(menu, @selector(performApplySelected:)) &&
+            MenuItemWithAction(menu, @selector(removeSelected:)),
+            @"real table menu exposes selection commands, input and published output");
+        Check(app.tableView.selectedRow == 0, @"context menu selects the clicked row its commands act on");
+        Check([outputItem.title containsString:@"Last Output (target -14 LUFS)"],
             @"output link identifies the target of the last verified copy");
-        Check([menu.itemArray[1].representedObject outputPath] == app.fileList[0].outputPath, @"menu uses actual output mapping");
+        Check([outputItem.representedObject outputPath] == app.fileList[0].outputPath, @"menu uses actual output mapping");
         app.fileList[0].status = @"FAILED";
         app.fileList[0].publishedOutputPath = @"";
-        Check([app.tableView menuForEvent:event].numberOfItems == 1, @"failed output is not offered");
+        Check(!MenuItemWithAction([app.tableView menuForEvent:event], @selector(revealOutputInFinder:)),
+            @"failed output is not offered");
 
         // A whole batch must measure one changed string per event, not every row.
         app.fileList = [NSMutableArray array];
@@ -1820,7 +1916,7 @@ int main(int argc, const char *argv[]) {
             @"target_policy": @{@"default": @(LUFSpotDefaultTargetLUFS),
                 @"minimum": @(LUFSpotMinTargetLUFS), @"maximum": @(LUFSpotMaxTargetLUFS),
                 @"decimal_places": @(LUFSpotTargetDecimalPlaces)},
-            @"analysis_selected_request": analysisRequest, @"selected_request": selectedRequest, @"request": firstRequest, @"dependency_request": LUFSpotDependencyRequest(), @"large_table_seconds": @(elapsed), @"status_measurements": @5000
+            @"analysis_selected_request": analysisRequest, @"selected_request": selectedRequest, @"request": firstRequest, @"dependency_request": LUFSpotDependencyRequest(), @"large_table_seconds": @(elapsed), @"status_measurements": @(app.widthMeasurements)
         } options:0 error:nil];
         fwrite(data.bytes, 1, data.length, stdout);
         fputc('\n', stdout);

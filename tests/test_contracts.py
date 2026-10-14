@@ -214,6 +214,22 @@ def test_decode_nonzero_exit_preserves_bounded_diagnostic(tmp_path):
     assert len(str(error.value)) <= C.ERROR_SNIPPET_LEN + len("decode failed: ")
 
 
+def test_tool_failures_omit_memory_addresses_and_full_paths(tmp_path):
+    source = tmp_path / "Private Folder" / "12 Mislabeled.mp3"
+    stderr = (
+        f"[mp3 @ 0x600001c94000] Failed to find two consecutive MPEG audio frames.\n"
+        f"{source}: Invalid data found when processing input\n"
+        f"{source}: Invalid data found when processing input\n"
+    ).encode()
+    proc = subprocess.CompletedProcess(["/opt/tools/ffprobe", "-i", str(source)], 1, b"", stderr)
+    with pytest.raises(C.ToolError) as error:
+        C._require_success(proc, "Audio probe")
+    assert str(error.value) == (
+        "Audio probe failed (exit code 1): Failed to find two consecutive MPEG audio frames.\n"
+        "12 Mislabeled.mp3: Invalid data found when processing input"
+    )
+
+
 def test_decode_timeout_terminates_child(tmp_path):
     decoder = _fake_decoder(tmp_path, "import time\ntime.sleep(30)\n")
     tools = {"ffmpeg": decoder, "env": {}}

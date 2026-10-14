@@ -359,9 +359,29 @@ def _run(tools, cmd, timeout=SHORT_TOOL_TIMEOUT_SECONDS, operation="tool", **kw)
         _stop_process(proc)
 
 
+# ffmpeg tags messages with a component and memory address, such as
+# "[mp3 @ 0x6000012c8000]", and repeats full paths. Reasons appear in the app and
+# reports, so keep the message and show only file names.
+_TOOL_CONTEXT = re.compile(r"\[[^\[\]]* @ 0x[0-9a-fA-F]+\]\s*")
+
+
+def _tool_diagnostic(stderr, cmd=()):
+    text = bytes(stderr[:ERROR_SNIPPET_LEN * 4]).decode("utf-8", "replace")
+    text = _TOOL_CONTEXT.sub("", text)
+    for arg in cmd:
+        if isinstance(arg, str) and len(arg) > 1 and os.path.isabs(arg):
+            text = text.replace(arg, os.path.basename(arg))
+    lines: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line and (not lines or lines[-1] != line):
+            lines.append(line)
+    return "\n".join(lines)[:ERROR_SNIPPET_LEN]
+
+
 def _require_success(proc, operation):
     if proc.returncode != 0:
-        snippet = proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+        snippet = _tool_diagnostic(proc.stderr, proc.args)
         raise ToolError(f"{operation} failed (exit code {proc.returncode}): {snippet}")
 
 
@@ -398,7 +418,7 @@ def _probe_all(path, tools):
     proc = _run(tools, cmd, operation="Audio probe")
     _require_success(proc, "Audio probe")
     if proc.stderr.strip():
-        raise ToolError("Audio probe reported errors: " + proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN])
+        raise ToolError("Audio probe reported errors: " + _tool_diagnostic(proc.stderr, cmd))
     try:
         data = json.loads(proc.stdout.decode("utf-8", "replace"))
     except json.JSONDecodeError as exc:
@@ -448,7 +468,7 @@ def measure_integrated_lufs(path, tools, duration=None):
         operation="Loudness analysis",
     )
     if proc.returncode != 0:
-        snippet = proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+        snippet = _tool_diagnostic(proc.stderr, cmd)
         raise ToolError(
             "Loudness analysis failed (exit code %d): %s" % (proc.returncode, snippet)
         )
@@ -957,8 +977,7 @@ def apply_lossless_gain(src, dst, steps, tools):
         proc = _run(tools, cmd, operation="Gain adjustment")
         if proc.returncode != 0:
             raise ToolError(
-                "mp3rgain failed: "
-                + proc.stderr.decode("utf-8", "replace")[:ERROR_SNIPPET_LEN]
+                "mp3rgain failed: " + _tool_diagnostic(proc.stderr, cmd)
             )
         if not os.path.exists(tmp):
             raise ToolError("mp3rgain produced no output")
@@ -1055,8 +1074,7 @@ def _decode_raw_stream(path, tools, duration=None):
         proc.wait(timeout=remaining)
         stderr_thread.join(timeout=1)
         if proc.returncode != 0 or stderr_buffer:
-            stderr_text = stderr_buffer.decode("utf-8", "replace")
-            raise ToolError("decode failed: " + stderr_text)
+            raise ToolError("decode failed: " + _tool_diagnostic(stderr_buffer, cmd))
     except subprocess.TimeoutExpired as exc:
         raise ToolError(
             f"decoded-audio verification timed out after {deadline_seconds} seconds"

@@ -5,7 +5,7 @@
 //    * shows a single drop-target window (a file list with a drop overlay),
 //    * accepts file/folder drops both on the app icon (NSApplication openFiles:)
 //      and inside the window (ReviewModeView),
-//    * offers an "Add More\u2026" action for files and folders,
+//    * offers an "Add Files\u2026" action for files and folders,
 //    * lets the user analyze to preview changes, then normalize them.
 //
 //  The UI uses AppKit; the Python worker owns audio processing.
@@ -267,14 +267,23 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
 }
 
 // ---------------------------------------------------------------------------
-#pragma mark - Drop overlay (subtle overlay shown over the file list on hover)
+#pragma mark - File list container and drop overlay
 // ---------------------------------------------------------------------------
 
+static const CGFloat LUFSpotListCornerRadius = 8;
+
+static NSColor *LUFSpotListBorderColor(void) {
+    return [NSColor.labelColor colorWithAlphaComponent:0.14];
+}
+
+// The empty list doubles as the drop target. Over a populated list, a drag
+// tints the rows and shows a compact label instead of hiding them.
 @interface DropOverlayView : NSView
-@property (nonatomic, strong) NSVisualEffectView *effect;
 @property (nonatomic, strong) NSImageView *glyph;
 @property (nonatomic, strong) NSTextField *label;
+@property (nonatomic, strong) NSButton *addButton;
 @property (nonatomic, assign, getter=isHighlighted) BOOL highlighted;
+@property (nonatomic, assign) BOOL emptyState;
 @end
 
 @implementation DropOverlayView
@@ -282,65 +291,108 @@ static inline BOOL LUFSpotHasUsableContent(NSPasteboard *pb) {
     self = [super initWithFrame:frame];
     if (self) {
         self.hidden = YES;
-        self.wantsLayer = YES;
-
-        // Blurred, rounded background — no opaque fill, so the list stays
-        // faintly visible and it reads well in light and dark mode.
-        _effect = [[NSVisualEffectView alloc] initWithFrame:self.bounds];
-        _effect.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        _effect.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-        _effect.material = NSVisualEffectMaterialPopover;
-        _effect.state = NSVisualEffectStateActive;
-        _effect.wantsLayer = YES;
-        _effect.layer.cornerRadius = 14;
-        _effect.layer.masksToBounds = YES;
-        // Border is off by default; only shown during an active drag
-        // (see -setHighlighted:). Keeps the empty-state overlay unbordered.
-        _effect.layer.borderWidth = 0.0;
-        _effect.layer.borderColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.9].CGColor;
-        [self addSubview:_effect];
-
-        // Classic dropzone glyph: a tray with a downward arrow.
-        NSImage *img = [NSImage imageWithSystemSymbolName:@"tray.and.arrow.down.fill"
-                                 accessibilityDescription:nil];
-        _glyph = [[NSImageView alloc] initWithFrame:NSZeroRect];
-        _glyph.image = img;
-        _glyph.imageScaling = NSImageScaleProportionallyUpOrDown;
-        if (@available(macOS 11.0, *)) {
-            _glyph.contentTintColor = [NSColor controlAccentColor];
-        }
-        [_effect addSubview:_glyph];
-
-        _label = [NSTextField labelWithString:@"Drop MP3 files or folders here"];
-        [_label setFont:[NSFont systemFontOfSize:15 weight:NSFontWeightMedium]];
-        [_label setTextColor:[NSColor labelColor]];
-        [_label setAlignment:NSTextAlignmentCenter];
-        [_label setBordered:NO];
-        [_label setDrawsBackground:NO];
-        [_effect addSubview:_label];
+        _emptyState = YES;
+        NSImageSymbolConfiguration *glyphSize =
+            [NSImageSymbolConfiguration configurationWithPointSize:44 weight:NSFontWeightMedium];
+        _glyph = [NSImageView imageViewWithImage:[[NSImage imageWithSystemSymbolName:@"waveform"
+            accessibilityDescription:nil] imageWithSymbolConfiguration:glyphSize]];
+        _glyph.accessibilityElement = NO;
+        _label = [NSTextField labelWithString:@""];
+        _label.alignment = NSTextAlignmentCenter;
+        _addButton = [NSButton buttonWithTitle:@"Add Files…" target:nil action:@selector(addMoreFiles:)];
+        _addButton.toolTip = @"Add MP3 files or folders to the list";
+        NSStackView *stack = [NSStackView stackViewWithViews:@[_glyph, _label, _addButton]];
+        stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+        stack.alignment = NSLayoutAttributeCenterX;
+        stack.spacing = 14;
+        [stack setCustomSpacing:18 afterView:_label];
+        stack.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:stack];
+        [NSLayoutConstraint activateConstraints:@[
+            [stack.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+            [stack.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [stack.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-24],
+        ]];
+        [self applyState];
     }
     return self;
 }
 - (BOOL)isOpaque { return NO; }
 
-// The accent border is shown only during an active drag, so the persistent
-// empty-state overlay stays unbordered.
+- (void)applyState {
+    BOOL compact = !_emptyState;
+    _glyph.hidden = compact;
+    _addButton.hidden = compact;
+    _label.stringValue = compact ? @"Drop to add" : @"Drop MP3 files or folders here";
+    _label.font = [NSFont systemFontOfSize:compact ? 13 : 15 weight:NSFontWeightSemibold];
+    _label.textColor = compact ? NSColor.whiteColor : NSColor.labelColor;
+    _glyph.contentTintColor = _highlighted ? NSColor.controlAccentColor : NSColor.tertiaryLabelColor;
+    self.needsDisplay = YES;
+}
 - (void)setHighlighted:(BOOL)highlighted {
-    if (highlighted == _highlighted) return;
     _highlighted = highlighted;
-    _effect.layer.borderWidth = highlighted ? 2.0 : 0.0;
+    [self applyState];
+}
+- (void)setEmptyState:(BOOL)emptyState {
+    _emptyState = emptyState;
+    [self applyState];
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay = YES;
 }
 
-- (void)layout {
-    [super layout];
-    [_label sizeToFit];
-    CGFloat glyphSize = 56, gap = 12;
-    CGFloat totalH = glyphSize + gap + _label.frame.size.height;
-    CGFloat cx = NSMidX(self.bounds);
-    CGFloat top = NSMidY(self.bounds) + totalH/2 - glyphSize;
-    _glyph.frame = NSMakeRect(cx - glyphSize/2, top, glyphSize, glyphSize);
-    CGFloat lw = MIN(_label.frame.size.width, self.bounds.size.width - 24);
-    _label.frame = NSMakeRect(cx - lw/2, top - gap - _label.frame.size.height, lw, _label.frame.size.height);
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSColor *accent = NSColor.controlAccentColor;
+    CGFloat lineWidth = _highlighted ? 2 : 1;
+    NSRect inner = NSInsetRect(self.bounds, lineWidth / 2, lineWidth / 2);
+    NSBezierPath *zone = [NSBezierPath bezierPathWithRoundedRect:inner
+        xRadius:LUFSpotListCornerRadius - lineWidth / 2 yRadius:LUFSpotListCornerRadius - lineWidth / 2];
+    zone.lineWidth = lineWidth;
+    if (_emptyState) {
+        // Cover the column headers so the empty list reads as one well.
+        [NSColor.controlBackgroundColor setFill];
+        [zone fill];
+    }
+    if (_highlighted) {
+        [[accent colorWithAlphaComponent:_emptyState ? 0.10 : 0.14] setFill];
+        [zone fill];
+        [accent setStroke];
+        [zone stroke];
+        if (!_emptyState) {
+            NSRect pill = NSInsetRect([_label convertRect:_label.bounds toView:self], -16, -7);
+            [accent setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:NSHeight(pill) / 2
+                yRadius:NSHeight(pill) / 2] fill];
+        }
+    } else if (_emptyState) {
+        [LUFSpotListBorderColor() setStroke];
+        [zone stroke];
+    }
+}
+@end
+
+@interface LUFSpotListScrollView : NSScrollView
+@end
+@implementation LUFSpotListScrollView
+- (void)applyBorder {
+    self.wantsLayer = YES;
+    self.layer.cornerRadius = LUFSpotListCornerRadius;
+    self.layer.masksToBounds = YES;
+    self.layer.borderWidth = 1;
+    // Layer colors do not follow appearance changes on their own.
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.borderColor = LUFSpotListBorderColor().CGColor;
+    }];
+}
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self applyBorder];
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self applyBorder];
 }
 @end
 
@@ -520,6 +572,110 @@ static NSString *LUFSpotStatusMessage(FileEntry *entry) {
     return [parts componentsJoinedByString:@" — "];
 }
 
+static NSString *LUFSpotDetailMessage(FileEntry *entry) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (entry.reason.length) [parts addObject:entry.reason];
+    if (entry.warnings.length && ![entry.warnings isEqualToString:entry.reason]) [parts addObject:entry.warnings];
+    // Worker diagnostics can span lines; a row shows one. Tooltips keep the lines.
+    return [[[parts componentsJoinedByString:@" "] componentsSeparatedByCharactersInSet:
+        NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+}
+
+// Measurements keep their worker strings; only the on-screen sign changes.
+static NSString *LUFSpotDisplayNumber(NSString *value) {
+    return [value stringByReplacingOccurrencesOfString:@"-" withString:@"−"];
+}
+
+// One indicator shape for every status; the color carries the category and the
+// label carries the detail.
+static NSColor *LUFSpotStatusColor(NSString *status) {
+    static NSDictionary<NSString *, NSColor *> *colors;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSColor *blue = NSColor.systemBlueColor, *green = NSColor.systemGreenColor;
+        NSColor *orange = NSColor.systemOrangeColor, *red = NSColor.systemRedColor;
+        NSColor *gray = NSColor.secondaryLabelColor;
+        colors = @{
+            @"READY": blue, @"CAP_READY": orange, @"CAP_NORMAL": orange, @"ALREADY_CAP_NORMAL": orange,
+            @"NORMAL": green, @"ALREADY_NORMAL": green, @"NORMALIZED": green, @"CAP_NORMALIZED": green,
+            @"FAILED": red, @"processing": gray, @"SKIPPED_NOT_MP3": gray, @"SKIPPED_NOT_FOUND": gray,
+        };
+    });
+    return colors[status ?: @""];
+}
+
+// A ring with a centered dot, drawn rather than taken from a symbol image so
+// both parts share an exact center at any scale.
+static void LUFSpotDrawStatusIndicator(NSColor *color, NSPoint center) {
+    const CGFloat ring = 12, line = 1.5, dot = 6;
+    NSBezierPath *outline = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(center.x - (ring - line) / 2,
+        center.y - (ring - line) / 2, ring - line, ring - line)];
+    outline.lineWidth = line;
+    [color setStroke];
+    [outline stroke];
+    [color setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(center.x - dot / 2, center.y - dot / 2, dot, dot)] fill];
+}
+
+// Cell-based rows draw text at the top of the row. Center it for taller rows.
+@interface CenteredTextCell : NSTextFieldCell
+@end
+@implementation CenteredTextCell
+- (NSRect)titleRectForBounds:(NSRect)frame {
+    NSRect rect = [super titleRectForBounds:frame];
+    CGFloat height = ceil(self.font.ascender - self.font.descender + self.font.leading);
+    rect.origin.y = NSMinY(frame) + floor((NSHeight(frame) - height) / 2);
+    rect.size.height = height;
+    return rect;
+}
+- (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {
+    [super drawInteriorWithFrame:[self titleRectForBounds:frame] inView:view];
+}
+@end
+
+// The status color lives in the symbol, so the text keeps label colors and stays
+// readable in both appearances and on selected rows. The represented object is
+// @[status code, label, detail]; the string value stays plain for accessibility.
+static const CGFloat LUFSpotStatusSymbolSlot = 24;
+
+@interface StatusCell : CenteredTextCell
+@end
+@implementation StatusCell
+- (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {
+    NSArray<NSString *> *parts = [self.representedObject isKindOfClass:NSArray.class] ? self.representedObject : nil;
+    if (parts.count != 3) {
+        [super drawInteriorWithFrame:frame inView:view];
+        return;
+    }
+    BOOL emphasized = self.backgroundStyle == NSBackgroundStyleEmphasized;
+    NSColor *color = LUFSpotStatusColor(parts[0]);
+    if (color) {
+        // Round to the pixel grid so the ring and dot stay crisp.
+        CGFloat scale = view.window.backingScaleFactor ?: 2;
+        NSPoint center = NSMakePoint(round((NSMinX(frame) + 2 + (LUFSpotStatusSymbolSlot - 6) / 2) * scale) / scale,
+            round(NSMidY(frame) * scale) / scale);
+        LUFSpotDrawStatusIndicator(color, center);
+    }
+    NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+    paragraph.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSColor *primary = emphasized ? NSColor.alternateSelectedControlTextColor : NSColor.labelColor;
+    NSColor *secondary = emphasized ? [primary colorWithAlphaComponent:0.75] : NSColor.secondaryLabelColor;
+    NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithString:parts[1]
+        attributes:@{NSFontAttributeName: self.font, NSForegroundColorAttributeName: primary,
+            NSParagraphStyleAttributeName: paragraph}];
+    if (parts[2].length) {
+        NSString *detail = parts[1].length ? [@"   " stringByAppendingString:parts[2]] : parts[2];
+        [text appendAttributedString:[[NSAttributedString alloc] initWithString:detail
+            attributes:@{NSFontAttributeName: self.font, NSForegroundColorAttributeName: secondary,
+                NSParagraphStyleAttributeName: paragraph}]];
+    }
+    frame.origin.x += LUFSpotStatusSymbolSlot;
+    frame.size.width -= LUFSpotStatusSymbolSlot;
+    [text drawWithRect:[self titleRectForBounds:frame]
+        options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine];
+}
+@end
+
 static NSArray<NSString *> *LUFSpotStatusOrder(void) {
     return @[@"READY", @"CAP_READY", @"CAP_NORMAL", @"NORMAL", @"NORMALIZED",
              @"CAP_NORMALIZED", @"ALREADY_CAP_NORMAL", @"ALREADY_NORMAL",
@@ -580,7 +736,7 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
 }
 @end
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSPathControlDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSMutableArray *pendingFiles;
 
@@ -599,9 +755,9 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
 @property (nonatomic, strong) NSTextField *selectionLabel;
 @property (nonatomic, strong) NSButton *openOutputBtn;
 @property (nonatomic, strong) NSButton *cancelBtn;
-@property (nonatomic, strong) NSProgressIndicator *spinner;
 @property (nonatomic, strong) NSProgressIndicator *progressBar;
 @property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSStackView *statusRow;
 
 // Main-window normalization target
 @property (nonatomic, strong) NSTextField *targetField;
@@ -631,7 +787,8 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
     @property (nonatomic, assign) BOOL askBeforeApply;
     @property (nonatomic, assign) BOOL showNotifications;
     @property (nonatomic, strong) NSWindow *settingsWindow;
-    @property (nonatomic, strong) NSTextField *settingsDirPathLabel;
+    @property (nonatomic, strong) NSPathControl *settingsPathControl;
+    @property (nonatomic, strong) NSWindow *helpWindow;
     @property (nonatomic, strong) NSButton *settingsAskCheckbox;
     @property (nonatomic, strong) NSButton *settingsNotificationsCheckbox;
 
@@ -647,6 +804,7 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
     @property (nonatomic, assign) BOOL operationInProgress;
     @property (nonatomic, strong) NSMutableArray<NSDictionary *> *deferredImports;
     @property (nonatomic, assign) CGFloat maximumStatusWidth;
+    @property (nonatomic, assign) BOOL fittingStatusColumn;
     @property (nonatomic, copy) NSString *activeOperation;
     @property (nonatomic, copy) NSArray<NSString *> *activeRequestPaths;
     @property (nonatomic, copy) NSSet<NSString *> *activeRequestPathSet;
@@ -787,8 +945,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.dryRunSelectedBtn.enabled = NO;
         // Readiness changes during a batch. Show only the live selection count
         // rather than rescan the file list for every streamed result.
-        self.selectionLabel.stringValue = [NSString stringWithFormat:@"%lu selected",
-            (unsigned long)[self selectedInputPaths].count];
+        NSUInteger count = [self selectedInputPaths].count;
+        self.selectionLabel.stringValue = count ? [NSString stringWithFormat:@"%lu selected",
+            (unsigned long)count] : @"";
         return;
     }
     NSSet *selected = [self selectedInputPaths];
@@ -799,8 +958,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     BOOL previewValid = self.targetInputValid && self.dryRunDone && !self.targetPreviewStale;
     self.applyBtn.enabled = previewValid && ready > 0;
     self.applySelectedBtn.enabled = previewValid && selectedReady > 0;
-    self.selectionLabel.stringValue = [NSString stringWithFormat:@"%lu selected, %lu ready",
-        (unsigned long)selected.count, (unsigned long)(previewValid ? selectedReady : 0)];
+    self.selectionLabel.stringValue = selected.count ? [NSString stringWithFormat:@"%lu selected, %lu ready",
+        (unsigned long)selected.count, (unsigned long)(previewValid ? selectedReady : 0)] : @"";
 }
 
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
@@ -1040,7 +1199,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"LUFSpot"];
     [appMenuItem setSubmenu:appMenu];
     [appMenu addItemWithTitle:@"About LUFSpot"
-                        action:@selector(orderFrontStandardAboutPanel:)
+                        action:@selector(showAbout:)
                  keyEquivalent:@""];
     [appMenu addItemWithTitle:@"Settings\u2026"
                         action:@selector(showSettings:)
@@ -1069,6 +1228,17 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     [fileMenu addItemWithTitle:@"Add Files\u2026"
                          action:@selector(addMoreFiles:)
                   keyEquivalent:@"o"];
+    // The list buttons keep their own shortcuts: Delete removes and Return
+    // normalizes all. Menu items repeat only shortcuts that need a modifier.
+    [fileMenu addItemWithTitle:@"Remove from List" action:@selector(removeSelected:) keyEquivalent:@""];
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    [fileMenu addItemWithTitle:@"Analyze Selected" action:@selector(performDryRunSelected:) keyEquivalent:@""];
+    [fileMenu addItemWithTitle:@"Analyze All" action:@selector(performDryRun:) keyEquivalent:@"r"];
+    [fileMenu addItemWithTitle:@"Normalize Selected" action:@selector(performApplySelected:) keyEquivalent:@""];
+    [fileMenu addItemWithTitle:@"Normalize All" action:@selector(performApply:) keyEquivalent:@""];
+    [fileMenu addItemWithTitle:@"Cancel" action:@selector(cancelTask:) keyEquivalent:@"."];
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    [fileMenu addItemWithTitle:@"Open Output Folder" action:@selector(openOutputFolder:) keyEquivalent:@""];
     [fileMenu addItem:[NSMenuItem separatorItem]];
     [fileMenu addItemWithTitle:@"Close Window"
                          action:@selector(performClose:)
@@ -1156,15 +1326,113 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 // ---------------------------------------------------------------------------
 #pragma mark - Window construction
 
+- (NSTextField *)sheetHeading:(NSString *)title {
+    NSTextField *heading = [NSTextField labelWithString:title];
+    heading.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    return heading;
+}
+
+- (NSTextField *)wrappingLabel:(NSString *)text size:(CGFloat)size width:(CGFloat)width {
+    NSTextField *label = [NSTextField wrappingLabelWithString:text];
+    label.font = [NSFont systemFontOfSize:size];
+    label.textColor = NSColor.secondaryLabelColor;
+    label.selectable = NO;
+    label.preferredMaxLayoutWidth = width;
+    return label;
+}
+
+// Builds a sheet with stacked content above a trailing Done button.
+- (NSWindow *)sheetWithContent:(NSStackView *)stack done:(NSButton *)done {
+    done.keyEquivalent = @"\r";
+    done.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    NSView *contentView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 240)];
+    [contentView addSubview:stack];
+    [contentView addSubview:done];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:contentView.topAnchor constant:20],
+        [stack.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:20],
+        [stack.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-20],
+        [done.topAnchor constraintEqualToAnchor:stack.bottomAnchor constant:20],
+        [done.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-20],
+        [done.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-20],
+        [done.widthAnchor constraintGreaterThanOrEqualToConstant:80],
+    ]];
+    NSWindow *sheet = [[NSWindow alloc] initWithContentRect:contentView.frame
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    sheet.contentView = contentView;
+    [sheet setContentSize:contentView.fittingSize];
+    sheet.releasedWhenClosed = NO;
+    sheet.initialFirstResponder = done;
+    return sheet;
+}
+
+- (void)closeHelp:(NSButton *)sender {
+    [self.window endSheet:sender.window];
+}
+
 - (void)showHelp:(id)sender {
     (void)sender;
-    [self alertWithTitle:@"LUFSpot Help" message:
-        @"Add MP3 files or folders. Analyze All or Analyze Selected previews the gain changes. "
-         "Normalize All or Normalize Selected saves verified copies in a LUFSpot Normalized Audio folder inside your chosen folder. "
-         "Original files stay unchanged.\n\n"
-         "The default target is -14 LUFS. You can choose -30 to -5 LUFS with up to one decimal place. "
-         "MP3 gain changes in steps of about 1.5 dB. Boosted output must stay at or below -1 dBTP. "
-         "Files that need no gain change produce no copy."];
+    if (self.helpWindow) return;
+    NSArray<NSArray<NSString *> *> *steps = @[
+        @[@"plus.circle", @"Add", @"Add MP3 files or folders."],
+        @[@"waveform", @"Analyze", @"Analyze All or Analyze Selected previews the gain changes."],
+        @[@"checkmark.circle", @"Normalize", (@"Normalize All or Normalize Selected saves verified copies in a "
+            "LUFSpot Normalized Audio folder inside your chosen folder. Original files stay unchanged.")],
+    ];
+    NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray array];
+    for (NSArray<NSString *> *step in steps) {
+        NSImageView *icon = [NSImageView imageViewWithImage:[[NSImage imageWithSystemSymbolName:step[0]
+            accessibilityDescription:nil] imageWithSymbolConfiguration:
+            [NSImageSymbolConfiguration configurationWithPointSize:20 weight:NSFontWeightRegular]]];
+        icon.contentTintColor = NSColor.controlAccentColor;
+        icon.accessibilityElement = NO;
+        NSTextField *title = [NSTextField labelWithString:step[1]];
+        title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        NSTextField *body = [self wrappingLabel:step[2] size:12 width:330];
+        NSStackView *text = [NSStackView stackViewWithViews:@[title, body]];
+        text.orientation = NSUserInterfaceLayoutOrientationVertical;
+        text.alignment = NSLayoutAttributeLeading;
+        text.spacing = 2;
+        [rows addObject:@[icon, text]];
+    }
+    NSGridView *grid = [NSGridView gridViewWithViews:rows];
+    grid.rowSpacing = 14;
+    grid.columnSpacing = 12;
+    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementCenter;
+    [grid columnAtIndex:0].width = 28;
+    for (NSInteger i = 0; i < grid.numberOfRows; i++) [grid rowAtIndex:i].yPlacement = NSGridCellPlacementTop;
+
+    NSBox *rule = [[NSBox alloc] initWithFrame:NSZeroRect];
+    rule.boxType = NSBoxSeparator;
+    NSMutableArray<NSView *> *notes = [NSMutableArray array];
+    for (NSString *note in @[
+        [NSString stringWithFormat:@"The default target is %@ LUFS. You can choose %@ to %@ LUFS "
+            "with up to one decimal place.", LUFSpotDisplayNumber([NSString stringWithFormat:@"%g", LUFSpotDefaultTargetLUFS]),
+            LUFSpotDisplayNumber([NSString stringWithFormat:@"%g", LUFSpotMinTargetLUFS]),
+            LUFSpotDisplayNumber([NSString stringWithFormat:@"%g", LUFSpotMaxTargetLUFS])],
+        LUFSpotDisplayNumber(@"MP3 gain changes in steps of about 1.5 dB. Boosted output must stay at or below -1 dBTP."),
+        @"Files that need no gain change produce no copy."]) {
+        [notes addObject:[self wrappingLabel:note size:11 width:370]];
+    }
+    NSStackView *noteStack = [NSStackView stackViewWithViews:notes];
+    noteStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    noteStack.alignment = NSLayoutAttributeLeading;
+    noteStack.spacing = 6;
+
+    NSStackView *stack = [NSStackView stackViewWithViews:@[[self sheetHeading:@"LUFSpot Help"], grid, rule, noteStack]];
+    stack.spacing = 16;
+    [rule.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+    NSButton *done = [NSButton buttonWithTitle:@"Done" target:self action:@selector(closeHelp:)];
+    NSWindow *sheet = [self sheetWithContent:stack done:done];
+    self.helpWindow = sheet;
+    __weak typeof(self) weakSelf = self;
+    [self.window beginSheet:sheet completionHandler:^(NSModalResponse returnCode) {
+        (void)returnCode;
+        if (weakSelf.helpWindow == sheet) weakSelf.helpWindow = nil;
+    }];
 }
 // ---------------------------------------------------------------------------
 
@@ -1209,8 +1477,46 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     [self.window center];
 }
 
+- (NSTableColumn *)addColumn:(NSString *)identifier title:(NSString *)title
+                     numeric:(BOOL)numeric cell:(NSTextFieldCell *)cell {
+    NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:identifier];
+    column.title = title;
+    cell.font = numeric ? [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular]
+                        : [NSFont systemFontOfSize:13];
+    cell.lineBreakMode = NSLineBreakByTruncatingTail;
+    cell.alignment = numeric ? NSTextAlignmentRight : NSTextAlignmentLeft;
+    column.dataCell = cell;
+    column.headerCell.alignment = cell.alignment;
+    column.resizingMask = NSTableColumnUserResizingMask;
+    [self.tableView addTableColumn:column];
+    return column;
+}
+
+- (NSButton *)iconButton:(NSString *)symbol label:(NSString *)label help:(NSString *)help action:(SEL)action {
+    NSButton *button = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol
+        accessibilityDescription:label] target:self action:action];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    button.toolTip = help;
+    button.accessibilityLabel = label;
+    button.accessibilityHelp = help;
+    [button.widthAnchor constraintEqualToConstant:32].active = YES;
+    [self.reviewModeView addSubview:button];
+    return button;
+}
+
+- (NSButton *)actionButton:(NSString *)title help:(NSString *)help action:(SEL)action {
+    NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    button.toolTip = help;
+    button.accessibilityLabel = title;
+    button.accessibilityHelp = help;
+    button.enabled = NO;
+    [self.reviewModeView addSubview:button];
+    return button;
+}
+
 - (void)buildWindow {
-    NSRect r = NSMakeRect(0, 0, 580, 480);
+    NSRect r = NSMakeRect(0, 0, 720, 500);
     NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                      | NSWindowStyleMaskResizable;
     self.window = [[LUFSpotWindow alloc] initWithContentRect:r
@@ -1219,7 +1525,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                                                   defer:NO];
     self.window.title = @"LUFSpot";
     self.window.releasedWhenClosed = NO;
-    self.window.minSize = NSMakeSize(560, 380);
+    self.window.minSize = NSMakeSize(640, 400);
     NSView *content = self.window.contentView;
 
     self.fileList = [NSMutableArray array];
@@ -1231,7 +1537,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.lastApplySummary = nil;
 
     // --- Review mode view (always visible; drop overlay doubles as empty state) ---
-    self.reviewModeView = [[ReviewModeView alloc] initWithFrame:NSMakeRect(0, 0, 580, 440)];
+    self.reviewModeView = [[ReviewModeView alloc] initWithFrame:r];
     self.reviewModeView.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSTextField *targetLabel = [NSTextField labelWithString:@"Target loudness:"];
@@ -1243,6 +1549,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.targetField.translatesAutoresizingMaskIntoConstraints = NO;
     self.targetField.stringValue = [self targetMagnitudeString];
     self.targetField.alignment = NSTextAlignmentLeft;
+    self.targetField.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular];
     self.targetField.delegate = self;
     self.targetField.target = self;
     self.targetField.action = @selector(targetEdited:);
@@ -1254,6 +1561,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     [self.reviewModeView addSubview:self.targetField];
     NSTextField *targetUnit = [NSTextField labelWithString:@"LUFS"];
     self.targetUnit = targetUnit;
+    targetUnit.textColor = NSColor.secondaryLabelColor;
     targetUnit.translatesAutoresizingMaskIntoConstraints = NO;
     [self.reviewModeView addSubview:targetUnit];
     self.targetErrorLabel = [NSTextField labelWithString:@""];
@@ -1263,19 +1571,28 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.targetErrorLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.reviewModeView addSubview:self.targetErrorLabel];
 
+    self.filterControl = [NSSegmentedControl segmentedControlWithLabels:@[@"All", @"Failures", @"Ready"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(filterChanged:)];
+    self.filterControl.selectedSegment = 0;
+    self.filterControl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.filterControl.accessibilityLabel = @"Show";
+    [self.reviewModeView addSubview:self.filterControl];
+
     // Table with scroll
-    self.scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 74, 540, 340)];
+    self.scrollView = [[LUFSpotListScrollView alloc] initWithFrame:NSMakeRect(20, 74, 680, 340)];
     self.scrollView.hasVerticalScroller = YES;
     self.scrollView.hasHorizontalScroller = YES;
     self.scrollView.autohidesScrollers = YES;
-    self.scrollView.borderType = NSBezelBorder;
+    self.scrollView.borderType = NSNoBorder;
     self.scrollView.focusRingType = NSFocusRingTypeNone;
     self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.tableView = [[LUFSpotTableView alloc] initWithFrame:NSMakeRect(0, 0, 536, 340)];
+    self.tableView = [[LUFSpotTableView alloc] initWithFrame:NSMakeRect(0, 0, 680, 340)];
     self.tableView.allowsMultipleSelection = YES;
     self.tableView.usesAlternatingRowBackgroundColors = YES;
-    self.tableView.rowHeight = ceil([NSFont systemFontOfSize:12].capHeight) + 10;
+    self.tableView.style = NSTableViewStyleFullWidth;
+    self.tableView.rowHeight = 24;
+    self.tableView.intercellSpacing = NSMakeSize(12, 0);
     self.tableView.focusRingType = NSFocusRingTypeNone;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
@@ -1283,70 +1600,43 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     ((LUFSpotTableView *)self.tableView).rowMenu = ^NSMenu *(NSEvent *event) {
         return [menuOwner tableView:menuOwner.tableView menuForEvent:event];
     };
+    // -fitStatusColumn sizes Status to its content or the remaining width.
     self.tableView.columnAutoresizingStyle = NSTableViewNoColumnAutoresizing;
-    // The table view is managed as the scroll view's document view, so its frame
-    // is set by NSScrollView directly. Leaving translatesAutoresizingMaskIntoConstraints
-    // at its default YES would create auto-layout width constraints from the
-    // table's initial frame (536px), which conflicts with the scroll view's
-    // narrower content area (~523px after the vertical scroller). During
-    // reloadData — especially after a modal alert dismissal in the Apply path —
-    // this conflict is detected and resolved by the auto-layout engine growing
-    // the window horizontally. Setting this to NO lets the scroll view own the
-    // document view's frame without auto-layout interference.
+    // The scroll view owns the document view's frame. Autoresizing-mask
+    // constraints from the initial frame once grew the window during reloadData.
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSTableColumn *colName = [[NSTableColumn alloc] initWithIdentifier:@"name"];
-    colName.title = @"File";
+    NSTableColumn *colName = [self addColumn:@"name" title:@"File" numeric:NO
+        cell:[[CenteredTextCell alloc] initTextCell:@""]];
+    [colName.dataCell setLineBreakMode:NSLineBreakByTruncatingMiddle];
     colName.width = 175;
     colName.minWidth = 120;
-    colName.resizingMask = NSTableColumnAutoresizingMask | NSTableColumnUserResizingMask;
-    [self.tableView addTableColumn:colName];
 
-    NSTableColumn *colLufs = [[NSTableColumn alloc] initWithIdentifier:@"lufs"];
-    colLufs.title = @"LUFS";
-    colLufs.minWidth = LUFSpotMeasurementColumnWidth(colLufs, @"-999.99");
+    NSTableColumn *colLufs = [self addColumn:@"lufs" title:@"LUFS" numeric:YES
+        cell:[[CenteredTextCell alloc] initTextCell:@""]];
+    colLufs.minWidth = LUFSpotMeasurementColumnWidth(colLufs, LUFSpotDisplayNumber(@"-999.99"));
     colLufs.width = colLufs.minWidth;
-    [self.tableView addTableColumn:colLufs];
 
-    NSTableColumn *colTp = [[NSTableColumn alloc] initWithIdentifier:@"truePeak"];
-    colTp.title = @"True peak (dBTP)";
-    colTp.minWidth = LUFSpotMeasurementColumnWidth(colTp, @"-999.99");
+    NSTableColumn *colTp = [self addColumn:@"truePeak" title:@"True peak (dBTP)" numeric:YES
+        cell:[[CenteredTextCell alloc] initTextCell:@""]];
+    colTp.minWidth = LUFSpotMeasurementColumnWidth(colTp, LUFSpotDisplayNumber(@"-999.99"));
     colTp.width = colTp.minWidth;
-    [self.tableView addTableColumn:colTp];
 
-    NSTableColumn *colGain = [[NSTableColumn alloc] initWithIdentifier:@"gain"];
-    colGain.title = @"Gain (dB)";
-    colGain.minWidth = LUFSpotMeasurementColumnWidth(colGain, @"+45.00");
+    NSTableColumn *colGain = [self addColumn:@"gain" title:@"Gain (dB)" numeric:YES
+        cell:[[CenteredTextCell alloc] initTextCell:@""]];
+    colGain.minWidth = LUFSpotMeasurementColumnWidth(colGain, LUFSpotDisplayNumber(@"-45.00"));
     colGain.width = colGain.minWidth;
-    [self.tableView addTableColumn:colGain];
 
-    NSTableColumn *colStatus = [[NSTableColumn alloc] initWithIdentifier:@"status"];
-    colStatus.title = @"Status";
-    colStatus.width = 120;
-    colStatus.minWidth = 90;
-    colStatus.resizingMask = NSTableColumnUserResizingMask;
-    [self.tableView addTableColumn:colStatus];
+    NSTableColumn *colStatus = [self addColumn:@"status" title:@"Status" numeric:NO
+        cell:[[StatusCell alloc] initTextCell:@""]];
+    colStatus.minWidth = 120;
 
     self.scrollView.documentView = self.tableView;
     [self.reviewModeView addSubview:self.scrollView];
 
-    // Filter control (All / Failures / Ready)
-    self.filterControl = [[NSSegmentedControl alloc] initWithFrame:NSZeroRect];
-    self.filterControl.segmentCount = 3;
-    [self.filterControl setLabel:@"All" forSegment:0];
-    [self.filterControl setLabel:@"Failures" forSegment:1];
-    [self.filterControl setLabel:@"Ready" forSegment:2];
-    [self.filterControl setSelected:YES forSegment:0];
-    self.filterControl.segmentStyle = NSSegmentStyleTexturedSquare;
-    self.filterControl.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.filterControl setTarget:self];
-    [self.filterControl setAction:@selector(filterChanged:)];
-    [self.reviewModeView addSubview:self.filterControl];
-
-    // Subtle overlay shown over the file list when a drag is in progress.
-    self.reviewModeView.dropOverlay =
-        [[DropOverlayView alloc] initWithFrame:NSMakeRect(20, 74, 540, 340)];
+    self.reviewModeView.dropOverlay = [[DropOverlayView alloc] initWithFrame:self.scrollView.frame];
     self.reviewModeView.dropOverlay.translatesAutoresizingMaskIntoConstraints = NO;
+    self.reviewModeView.dropOverlay.addButton.target = self;
     [self.reviewModeView addSubview:self.reviewModeView.dropOverlay];
 
     __weak typeof(self) weakSelf = self;
@@ -1354,293 +1644,162 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [weakSelf addFiles:paths];
     };
 
-// Buttons row
-    NSImage *gearImage = [NSImage imageWithSystemSymbolName:@"gearshape"
-                                                        accessibilityDescription:nil];
-    gearImage = [gearImage copy];
-    [gearImage setTemplate:YES];
-    NSImage *resizedGear = [[NSImage alloc] initWithSize:NSMakeSize(14, 14)];
-    [resizedGear lockFocus];
-    [gearImage drawInRect:NSMakeRect(0, 0, 14, 14)
-                   fromRect:NSZeroRect
-                  operation:NSCompositingOperationSourceOver
-                   fraction:1.0];
-    [resizedGear unlockFocus];
-    [resizedGear setTemplate:YES];
-    self.settingsBtn = [NSButton buttonWithImage:resizedGear
-                                           target:self
-                                           action:@selector(showSettings:)];
-    self.settingsBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.settingsBtn.toolTip = @"Open settings";
-    self.settingsBtn.accessibilityLabel = @"Settings";
-    self.settingsBtn.accessibilityHelp = @"Open settings";
-    self.settingsBtn.bezelStyle = NSBezelStyleInline;
-    self.settingsBtn.imagePosition = NSImageOnly;
-    [self.settingsBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [self.settingsBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
-    [self.reviewModeView addSubview:self.settingsBtn];
-
-    self.removeBtn = [NSButton buttonWithTitle:@"Remove"
-                                        target:self
-                                        action:@selector(removeSelected:)];
-    self.removeBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.removeBtn.toolTip = @"Remove selected files from the list";
-    self.removeBtn.accessibilityLabel = @"Remove";
-    self.removeBtn.accessibilityHelp = @"Remove selected files from the list";
-    self.removeBtn.keyEquivalent = @"\x7F"; // Delete/Backspace key
-    [self.removeBtn setEnabled:NO];
-    [self.reviewModeView addSubview:self.removeBtn];
-
-    self.addMoreBtn = [NSButton buttonWithTitle:@"Add More\u2026"
-                                         target:self
-                                         action:@selector(addMoreFiles:)];
-    self.addMoreBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.addMoreBtn.toolTip = @"Add more files or folders to the list";
-    self.addMoreBtn.accessibilityLabel = @"Add More";
-    self.addMoreBtn.accessibilityHelp = @"Add more files or folders to the list";
-    self.addMoreBtn.keyEquivalent = @"A";
-    self.addMoreBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
-    [self.reviewModeView addSubview:self.addMoreBtn];
-
-    self.dryRunBtn = [NSButton buttonWithTitle:@"Analyze All"
-                                        target:self
-                                        action:@selector(performDryRun:)];
-    self.dryRunBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.dryRunBtn.toolTip = @"Analyze all tracks, including tracks hidden by the filter";
-    self.dryRunBtn.accessibilityLabel = @"Analyze All";
-    self.dryRunBtn.accessibilityHelp = self.dryRunBtn.toolTip;
-    self.dryRunBtn.keyEquivalent = @"r";
-    self.dryRunBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand;
-    [self.reviewModeView addSubview:self.dryRunBtn];
-
-    self.dryRunSelectedBtn = [NSButton buttonWithTitle:@"Analyze Selected"
-        target:self action:@selector(performDryRunSelected:)];
-    self.dryRunSelectedBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.dryRunSelectedBtn.toolTip = @"Analyze selected tracks";
-    self.dryRunSelectedBtn.accessibilityLabel = @"Analyze Selected";
-    self.dryRunSelectedBtn.accessibilityHelp = self.dryRunSelectedBtn.toolTip;
-    [self.reviewModeView addSubview:self.dryRunSelectedBtn];
-
-    self.applyBtn = [NSButton buttonWithTitle:@"Normalize All"
-                                       target:self
-                                       action:@selector(performApply:)];
-    self.applyBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.applyBtn.toolTip = @"Normalize all ready tracks, including tracks hidden by the filter";
-    self.applyBtn.accessibilityLabel = @"Normalize All";
-    self.applyBtn.accessibilityHelp = self.applyBtn.toolTip;
-    self.applyBtn.keyEquivalent = @"\r";
-    [self.applyBtn setEnabled:NO];
-    [self.reviewModeView addSubview:self.applyBtn];
-
-    self.applySelectedBtn = [NSButton buttonWithTitle:@"Normalize Selected"
-        target:self action:@selector(performApplySelected:)];
-    self.applySelectedBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.applySelectedBtn.toolTip = @"Normalize only ready tracks in the selection";
-    self.applySelectedBtn.accessibilityLabel = @"Normalize Selected";
-    self.applySelectedBtn.accessibilityHelp = self.applySelectedBtn.toolTip;
-    self.applySelectedBtn.enabled = NO;
-    [self.reviewModeView addSubview:self.applySelectedBtn];
-    self.selectionLabel = [NSTextField labelWithString:@"0 selected, 0 ready"];
-    self.selectionLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.selectionLabel.font = [NSFont systemFontOfSize:11];
-    self.selectionLabel.textColor = NSColor.secondaryLabelColor;
-    self.selectionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [self.selectionLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
-        forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [self.reviewModeView addSubview:self.selectionLabel];
-
-    self.openOutputBtn = [NSButton buttonWithTitle:@"Open Output Folder"
-                                            target:self
-                                            action:@selector(openOutputFolder:)];
-    self.openOutputBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.openOutputBtn.toolTip = @"Open the completed run's output folder in Finder";
-    self.openOutputBtn.accessibilityLabel = @"Open Output Folder";
-    self.openOutputBtn.accessibilityHelp = @"Open the completed run's output folder in Finder";
-    self.openOutputBtn.hidden = YES;
-    [self.reviewModeView addSubview:self.openOutputBtn];
-
-    // Cancel replaces Normalize Selected during either analysis or normalization,
-    // regardless of which Selected or All action started the batch.
-    self.cancelBtn = [NSButton buttonWithTitle:@"Cancel"
-                                         target:self
-                                         action:@selector(cancelTask:)];
-    self.cancelBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    self.cancelBtn.toolTip = @"Cancel the current operation";
-    self.cancelBtn.accessibilityLabel = @"Cancel";
-    self.cancelBtn.accessibilityHelp = @"Cancel the current operation";
-    [self.cancelBtn setHidden:YES];
-    [self.reviewModeView addSubview:self.cancelBtn];
-
-    // Status label
+    // Status row: run summary, then output access or progress, then the selection.
     self.statusLabel = [NSTextField labelWithString:@""];
-    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.statusLabel setFont:[NSFont systemFontOfSize:11]];
-    [self.statusLabel setTextColor:[NSColor secondaryLabelColor]];
-    [self.statusLabel setLineBreakMode:NSLineBreakByTruncatingTail];
-    // Prevent the long "Apply complete — ..." summary from expanding the window:
-    // the label's intrinsic content size is the full text width; with low
-    // hugging priority, auto-layout compresses it (truncating with tail
-    // ellipsis) instead of growing the window to fit.
+    self.statusLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    self.statusLabel.textColor = NSColor.secondaryLabelColor;
+    self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    // Long summaries truncate instead of widening the window.
     [self.statusLabel setContentHuggingPriority:NSLayoutPriorityDefaultLow
-                                 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [self.reviewModeView addSubview:self.statusLabel];
+        forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+        forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-    // Spinner
-    self.spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(540, 8, 20, 20)];
-    self.spinner.style = NSProgressIndicatorStyleSpinning;
-    self.spinner.controlSize = NSControlSizeSmall;
-    self.spinner.displayedWhenStopped = NO;
-    self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.reviewModeView addSubview:self.spinner];
+    self.openOutputBtn = [NSButton buttonWithTitle:@"Open Output Folder" target:self
+        action:@selector(openOutputFolder:)];
+    self.openOutputBtn.image = [NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
+    self.openOutputBtn.imagePosition = NSImageLeading;
+    self.openOutputBtn.controlSize = NSControlSizeSmall;
+    self.openOutputBtn.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    self.openOutputBtn.toolTip = @"Open the completed run's output folder in Finder";
+    self.openOutputBtn.accessibilityHelp = self.openOutputBtn.toolTip;
+    self.openOutputBtn.hidden = YES;
 
-    // Progress bar (determinate, shown during batch processing)
     self.progressBar = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
     self.progressBar.style = NSProgressIndicatorStyleBar;
+    self.progressBar.controlSize = NSControlSizeSmall;
+    self.progressBar.indeterminate = NO;
     self.progressBar.minValue = 0;
     self.progressBar.maxValue = 1.0;
     self.progressBar.doubleValue = 0;
-    self.progressBar.translatesAutoresizingMaskIntoConstraints = NO;
     self.progressBar.hidden = YES;
-    [self.reviewModeView addSubview:self.progressBar];
+    [self.progressBar.widthAnchor constraintEqualToConstant:140].active = YES;
+
+    self.selectionLabel = [NSTextField labelWithString:@""];
+    self.selectionLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    self.selectionLabel.textColor = NSColor.secondaryLabelColor;
+
+    self.statusRow = [NSStackView stackViewWithViews:@[self.statusLabel, self.openOutputBtn,
+        self.progressBar, self.selectionLabel]];
+    self.statusRow.distribution = NSStackViewDistributionFill;
+    self.statusRow.spacing = 12;
+    self.statusRow.edgeInsets = NSEdgeInsetsMake(0, 2, 0, 2);
+    self.statusRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.reviewModeView addSubview:self.statusRow];
+
+    // Bottom row: list tools on the left, batch actions on the right.
+    self.addMoreBtn = [self iconButton:@"plus" label:@"Add Files"
+        help:@"Add MP3 files or folders to the list" action:@selector(addMoreFiles:)];
+    self.addMoreBtn.keyEquivalent = @"A";
+    self.addMoreBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    self.removeBtn = [self iconButton:@"minus" label:@"Remove"
+        help:@"Remove selected files from the list" action:@selector(removeSelected:)];
+    self.removeBtn.keyEquivalent = @"\x7F"; // Delete/Backspace key
+    self.removeBtn.enabled = NO;
+    self.settingsBtn = [self iconButton:@"gearshape" label:@"Settings"
+        help:@"Open settings" action:@selector(showSettings:)];
+
+    self.dryRunSelectedBtn = [self actionButton:@"Analyze Selected"
+        help:@"Analyze selected tracks" action:@selector(performDryRunSelected:)];
+    self.applySelectedBtn = [self actionButton:@"Normalize Selected"
+        help:@"Normalize only ready tracks in the selection" action:@selector(performApplySelected:)];
+    self.dryRunBtn = [self actionButton:@"Analyze All"
+        help:@"Analyze all tracks, including tracks hidden by the filter" action:@selector(performDryRun:)];
+    self.dryRunBtn.keyEquivalent = @"r";
+    self.dryRunBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    self.applyBtn = [self actionButton:@"Normalize All"
+        help:@"Normalize all ready tracks, including tracks hidden by the filter" action:@selector(performApply:)];
+    self.applyBtn.keyEquivalent = @"\r";
+
+    // Cancel takes Normalize All's place during either analysis or normalization.
+    self.cancelBtn = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancelTask:)];
+    self.cancelBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.cancelBtn.toolTip = @"Cancel the current operation";
+    self.cancelBtn.accessibilityHelp = self.cancelBtn.toolTip;
+    self.cancelBtn.keyEquivalent = @".";
+    self.cancelBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    self.cancelBtn.hidden = YES;
+    [self.reviewModeView addSubview:self.cancelBtn];
 
     [content addSubview:self.reviewModeView];
-
     [self applyLayoutConstraints:content];
+    // Start in the list, not the target field with its text selected.
+    self.window.initialFirstResponder = self.tableView;
 
     [self updateOverlayVisibility];
-
     [self updateTargetValidation];
     [self restoreMainWindowFrame];
+    [self.window layoutIfNeeded];
+    [self fitStatusColumn];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(listViewportDidResize:)
+        name:NSViewFrameDidChangeNotification object:self.scrollView.contentView];
     [self.window makeKeyAndOrderFront:nil];
-    if (@available(macOS 14.0, *)) {
-        [NSApp activate];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [NSApp activateIgnoringOtherApps:YES];
-#pragma clang diagnostic pop
-    }
+    [self.window makeFirstResponder:self.tableView];
+    [NSApp activate];
 }
 
 - (void)applyLayoutConstraints:(NSView *)content {
-    [content addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|[v]|"
-                                                options:0 metrics:nil
-                                                  views:@{@"v": self.reviewModeView}]];
-    [content addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|[v]|"
-                                                options:0 metrics:nil
-                                                  views:@{@"v": self.reviewModeView}]];
-
-    NSDictionary *rv = @{
+    ReviewModeView *view = self.reviewModeView;
+    DropOverlayView *overlay = view.dropOverlay;
+    NSDictionary *views = @{
         @"targetLabel": self.targetLabel, @"target": self.targetField,
         @"targetUnit": self.targetUnit, @"targetError": self.targetErrorLabel,
-        @"scroll": self.scrollView,
-        @"overlay": self.reviewModeView.dropOverlay,
-        @"filter": self.filterControl,
-        @"settings": self.settingsBtn,
-        @"remove": self.removeBtn,
-        @"add": self.addMoreBtn,
-        @"dry": self.dryRunBtn, @"drySelected": self.dryRunSelectedBtn,
-        @"openOutput": self.openOutputBtn,
+        @"filter": self.filterControl, @"scroll": self.scrollView, @"status": self.statusRow,
         @"apply": self.applyBtn,
-        @"selected": self.applySelectedBtn, @"selection": self.selectionLabel,
-        @"status": self.statusLabel,
-        @"spin": self.spinner,
-        @"progress": self.progressBar,
     };
-
-    [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[targetLabel]-6-[target(64)]-6-[targetUnit]-12-[targetError]->=20-|"
-                                                options:NSLayoutFormatAlignAllCenterY metrics:nil views:rv]];
+    [view addConstraints:[NSLayoutConstraint constraintsWithVisualFormat:
+        @"H:|-20-[targetLabel]-6-[target(64)]-6-[targetUnit]-12-[targetError]->=12-[filter]-20-|"
+        options:NSLayoutFormatAlignAllCenterY metrics:nil views:views]];
     [self.targetErrorLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
         forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[scroll]-20-|"
-                                                options:0 metrics:nil views:rv]];
-    [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-16-[target(24)]-12-[scroll]-8-[filter(28)]-4-[remove(28)]-2-[apply(28)]-8-[status]-4-[progress(==spin)]-6-|"
-                                                 options:0 metrics:nil views:rv]];
-    [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[filter]-12-[selection]-20-|"
-                                                options:0 metrics:nil views:rv]];
-    [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[progress]-20-|"
-                                                options:0 metrics:nil views:rv]];
-
-    [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[overlay]-20-|"
-                                                options:0 metrics:nil views:rv]];
-    [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:[target]-12-[overlay]-8-[filter(28)]"
-                                                options:0 metrics:nil views:rv]];
-
+    [view addConstraints:[NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[scroll]-20-|"
+        options:0 metrics:nil views:views]];
+    [view addConstraints:[NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[status]-20-|"
+        options:0 metrics:nil views:views]];
+    // A fixed status row keeps the list still when the output button appears.
+    [view addConstraints:[NSLayoutConstraint constraintsWithVisualFormat:
+        @"V:|-16-[target(24)]-12-[scroll(>=120)]-8-[status(22)]-8-[apply]-16-|"
+        options:0 metrics:nil views:views]];
     [NSLayoutConstraint activateConstraints:@[
-        [self.selectionLabel.centerYAnchor constraintEqualToAnchor:self.filterControl.centerYAnchor],
-        [self.settingsBtn.leadingAnchor constraintEqualToAnchor:self.reviewModeView.leadingAnchor constant:20],
-        [self.settingsBtn.centerYAnchor constraintEqualToAnchor:self.removeBtn.centerYAnchor],
-        [self.settingsBtn.widthAnchor constraintEqualToConstant:28],
-        [self.settingsBtn.heightAnchor constraintEqualToConstant:28],
-        [self.removeBtn.leadingAnchor constraintEqualToAnchor:self.settingsBtn.trailingAnchor constant:8],
-        [self.addMoreBtn.leadingAnchor constraintEqualToAnchor:self.removeBtn.trailingAnchor constant:8],
-        [self.addMoreBtn.topAnchor constraintEqualToAnchor:self.removeBtn.topAnchor],
-        [self.addMoreBtn.heightAnchor constraintEqualToConstant:28],
-        [self.dryRunSelectedBtn.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.addMoreBtn.trailingAnchor constant:8],
-        [self.dryRunSelectedBtn.topAnchor constraintEqualToAnchor:self.removeBtn.topAnchor],
-        [self.dryRunSelectedBtn.heightAnchor constraintEqualToConstant:28],
+        [content.leadingAnchor constraintEqualToAnchor:view.leadingAnchor],
+        [content.trailingAnchor constraintEqualToAnchor:view.trailingAnchor],
+        [content.topAnchor constraintEqualToAnchor:view.topAnchor],
+        [content.bottomAnchor constraintEqualToAnchor:view.bottomAnchor],
+        [overlay.leadingAnchor constraintEqualToAnchor:self.scrollView.leadingAnchor],
+        [overlay.trailingAnchor constraintEqualToAnchor:self.scrollView.trailingAnchor],
+        [overlay.topAnchor constraintEqualToAnchor:self.scrollView.topAnchor],
+        [overlay.bottomAnchor constraintEqualToAnchor:self.scrollView.bottomAnchor],
+        [self.addMoreBtn.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:20],
+        [self.removeBtn.leadingAnchor constraintEqualToAnchor:self.addMoreBtn.trailingAnchor constant:6],
+        [self.settingsBtn.leadingAnchor constraintEqualToAnchor:self.removeBtn.trailingAnchor constant:14],
+        [self.dryRunSelectedBtn.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.settingsBtn.trailingAnchor
+            constant:20],
         [self.applySelectedBtn.leadingAnchor constraintEqualToAnchor:self.dryRunSelectedBtn.trailingAnchor constant:8],
-        [self.applySelectedBtn.trailingAnchor constraintEqualToAnchor:self.reviewModeView.trailingAnchor constant:-20],
-        [self.applySelectedBtn.topAnchor constraintEqualToAnchor:self.removeBtn.topAnchor],
-        [self.applySelectedBtn.heightAnchor constraintEqualToConstant:28],
-        [self.applyBtn.leadingAnchor constraintEqualToAnchor:self.applySelectedBtn.leadingAnchor],
-        [self.applyBtn.trailingAnchor constraintEqualToAnchor:self.applySelectedBtn.trailingAnchor],
-        [self.dryRunBtn.leadingAnchor constraintEqualToAnchor:self.dryRunSelectedBtn.leadingAnchor],
-        [self.dryRunBtn.trailingAnchor constraintEqualToAnchor:self.dryRunSelectedBtn.trailingAnchor],
-        [self.dryRunBtn.topAnchor constraintEqualToAnchor:self.applyBtn.topAnchor],
-        [self.dryRunBtn.heightAnchor constraintEqualToConstant:28],
-        [self.openOutputBtn.leadingAnchor constraintEqualToAnchor:self.settingsBtn.leadingAnchor],
-        [self.openOutputBtn.trailingAnchor constraintLessThanOrEqualToAnchor:self.dryRunBtn.leadingAnchor constant:-8],
-        [self.openOutputBtn.topAnchor constraintEqualToAnchor:self.applyBtn.topAnchor],
-        [self.openOutputBtn.heightAnchor constraintEqualToConstant:28],
-        [self.cancelBtn.leadingAnchor constraintEqualToAnchor:self.applySelectedBtn.leadingAnchor],
-        [self.cancelBtn.trailingAnchor constraintEqualToAnchor:self.applySelectedBtn.trailingAnchor],
-        [self.cancelBtn.topAnchor constraintEqualToAnchor:self.applySelectedBtn.topAnchor],
-        [self.cancelBtn.heightAnchor constraintEqualToConstant:28],
+        [self.dryRunBtn.leadingAnchor constraintEqualToAnchor:self.applySelectedBtn.trailingAnchor constant:20],
+        [self.applyBtn.leadingAnchor constraintEqualToAnchor:self.dryRunBtn.trailingAnchor constant:8],
+        [self.applyBtn.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-20],
+        [self.cancelBtn.leadingAnchor constraintEqualToAnchor:self.applyBtn.leadingAnchor],
+        [self.cancelBtn.trailingAnchor constraintEqualToAnchor:self.applyBtn.trailingAnchor],
     ]];
+    for (NSView *button in @[self.addMoreBtn, self.removeBtn, self.settingsBtn, self.dryRunSelectedBtn,
+                             self.applySelectedBtn, self.dryRunBtn, self.cancelBtn]) {
+        [button.centerYAnchor constraintEqualToAnchor:self.applyBtn.centerYAnchor].active = YES;
+    }
 
-    [self.reviewModeView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[status]->=4-[spin]-20-|"
-                                                options:0 metrics:nil views:rv]];
-    // Cap status label width so long apply summaries truncate (via tail ellipsis)
-    // instead of expanding the window. 450pt ≈ 60–70 chars at 11pt font.
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.statusLabel
-                                     attribute:NSLayoutAttributeWidth
-                                     relatedBy:NSLayoutRelationLessThanOrEqual
-                                        toItem:nil
-                                     attribute:NSLayoutAttributeNotAnAttribute
-                                    multiplier:1.0
-                                      constant:450]];
-    [self.reviewModeView addConstraint:
-        [NSLayoutConstraint constraintWithItem:self.spinner attribute:NSLayoutAttributeCenterY
-                                     relatedBy:NSLayoutRelationEqual toItem:self.statusLabel
-                                     attribute:NSLayoutAttributeCenterY
-                                    multiplier:1.0 constant:0]];
-
-    // Focus follows the selected row, then the All row, before returning to settings.
-    self.tableView.nextKeyView = self.removeBtn;
-    self.removeBtn.nextKeyView = self.addMoreBtn;
-    self.addMoreBtn.nextKeyView = self.dryRunSelectedBtn;
+    // Focus moves from the list through its tools, then the Selected and All actions.
+    self.tableView.nextKeyView = self.addMoreBtn;
+    self.addMoreBtn.nextKeyView = self.removeBtn;
+    self.removeBtn.nextKeyView = self.settingsBtn;
+    self.settingsBtn.nextKeyView = self.dryRunSelectedBtn;
     self.dryRunSelectedBtn.nextKeyView = self.applySelectedBtn;
-    self.applySelectedBtn.nextKeyView = self.openOutputBtn;
-    self.openOutputBtn.nextKeyView = self.dryRunBtn;
+    self.applySelectedBtn.nextKeyView = self.dryRunBtn;
     self.dryRunBtn.nextKeyView = self.applyBtn;
-    self.applyBtn.nextKeyView = self.settingsBtn;
-    self.settingsBtn.nextKeyView = self.filterControl;
-    self.filterControl.nextKeyView = self.targetField;
-    self.targetField.nextKeyView = self.tableView;
+    self.applyBtn.nextKeyView = self.cancelBtn;
+    self.cancelBtn.nextKeyView = self.openOutputBtn;
+    self.openOutputBtn.nextKeyView = self.targetField;
+    self.targetField.nextKeyView = self.filterControl;
+    self.filterControl.nextKeyView = self.tableView;
 }
-
 
 
 // ---------------------------------------------------------------------------
@@ -1658,7 +1817,11 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 - (void)updateOverlayVisibility {
     BOOL empty = self.fileList.count == 0;
     self.reviewModeView.listIsEmpty = empty;
+    self.reviewModeView.dropOverlay.emptyState = empty;
     self.reviewModeView.dropOverlay.hidden = empty ? NO : YES;
+    // The empty state explains itself; filtering and summaries need files.
+    self.filterControl.hidden = empty;
+    self.statusRow.hidden = empty;
 }
 
 // ---------------------------------------------------------------------------
@@ -1871,6 +2034,21 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (item.action == @selector(undo:)) return [self textEditingUndoManager].canUndo;
     if (item.action == @selector(redo:)) return [self textEditingUndoManager].canRedo;
     if (item.action == @selector(addMoreFiles:)) return self.activeTask == nil && !self.operationInProgress;
+    // List and batch commands mirror their buttons, and wait while a sheet is open.
+    NSDictionary<NSString *, NSButton *> *buttons = @{
+        NSStringFromSelector(@selector(removeSelected:)): self.removeBtn,
+        NSStringFromSelector(@selector(performDryRunSelected:)): self.dryRunSelectedBtn,
+        NSStringFromSelector(@selector(performDryRun:)): self.dryRunBtn,
+        NSStringFromSelector(@selector(performApplySelected:)): self.applySelectedBtn,
+        NSStringFromSelector(@selector(performApply:)): self.applyBtn,
+        NSStringFromSelector(@selector(cancelTask:)): self.cancelBtn,
+        NSStringFromSelector(@selector(openOutputFolder:)): self.openOutputBtn,
+    };
+    NSButton *button = buttons[NSStringFromSelector(item.action)];
+    if (button) {
+        BOOL removable = item.action != @selector(removeSelected:) || self.tableView.numberOfSelectedRows > 0;
+        return button.enabled && !button.hidden && removable && !self.window.attachedSheet;
+    }
     return YES;
 }
 
@@ -1967,8 +2145,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.statusLabel.stringValue = [NSString stringWithFormat:@"%@. %@", LUFSpotFileCount(total),
             [parts componentsJoinedByString:@", "]];
     } else if (total == 0) {
-        self.statusLabel.stringValue =
-            @"Drop MP3 files or folders here, or choose Add More\u2026";
+        // The empty list shows its own drop instructions.
+        self.statusLabel.stringValue = @"";
     } else {
         self.statusLabel.stringValue = [NSString stringWithFormat:
             @"%@. Choose Analyze Selected or Analyze All.", LUFSpotFileCount(total)];
@@ -1985,21 +2163,19 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.targetField.enabled = !busy;
     self.reviewModeView.acceptsImports = !busy;
     if (busy) {
-        [self.spinner startAnimation:nil];
         self.progressBar.doubleValue = 0;
         self.progressBar.hidden = NO;
         [self.dryRunBtn setEnabled:NO];
         [self.dryRunSelectedBtn setEnabled:NO];
-        [self.applyBtn setEnabled:NO];
-        [self.applySelectedBtn setHidden:YES];
+        [self.applySelectedBtn setEnabled:NO];
+        [self.applyBtn setHidden:YES];
         [self.removeBtn setEnabled:NO];
         [self.addMoreBtn setEnabled:NO];
         [self.cancelBtn setHidden:NO];
     } else {
-        [self.spinner stopAnimation:nil];
         self.progressBar.hidden = YES;
         [self.cancelBtn setHidden:YES];
-        [self.applySelectedBtn setHidden:NO];
+        [self.applyBtn setHidden:NO];
         [self.removeBtn setEnabled:YES];
         [self.addMoreBtn setEnabled:YES];
         [self updateTargetValidation];
@@ -2059,8 +2235,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     NSData *requestData = [NSJSONSerialization dataWithJSONObject:request options:0 error:&serializationError];
     if (!requestData) {
         [self setBusy:NO];
-        [self alertWithTitle:@"LUFSpot error"
-                      message:serializationError.localizedDescription ?: @"Could not prepare the processing request."];
+        [self alertWithTitle:@"Couldn\u2019t start processing"
+                      message:serializationError.localizedDescription ?: @"Could not prepare the processing request."
+                        style:NSAlertStyleCritical];
         [self drainDeferredImports];
         return;
     }
@@ -2091,7 +2268,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     // Convert a worker's early exit into a write exception rather than SIGPIPE.
     if (fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == -1) {
         [self setBusy:NO];
-        [self alertWithTitle:@"LUFSpot error" message:@"Could not start audio processing. The input connection failed."];
+        [self alertWithTitle:@"Couldn\u2019t start processing"
+                      message:@"Could not start audio processing. The input connection failed."
+                        style:NSAlertStyleCritical];
         [self drainDeferredImports];
         return;
     }
@@ -2167,8 +2346,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             if (generation != weakSelf.workerLaunchGeneration) return;
             [weakSelf setBusy:NO];
             [weakSelf updateStatusForCount];
-            [weakSelf alertWithTitle:@"LUFSpot error"
-                             message:launchError.localizedDescription ?: @"Could not start audio processing."];
+            [weakSelf alertWithTitle:@"Couldn\u2019t start processing"
+                             message:launchError.localizedDescription ?: @"Could not start audio processing."
+                               style:NSAlertStyleCritical];
             [weakSelf drainDeferredImports];
         });
         return;
@@ -2523,7 +2703,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [self invalidateUnfinishedRequestPaths];
         [self resetInFlightStatus];
         [self restorePublishedOutputAccess];
-        [self alertWithTitle:@"LUFSpot error" message:message];
+        [self alertWithTitle:self.activeTaskIsDryRun ? @"Analysis couldn\u2019t finish" : @"Normalization couldn\u2019t finish"
+                     message:message style:NSAlertStyleCritical];
     } else if (!self.activeTaskIsDryRun) {
         // Build the completion message from the captured result line.
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
@@ -2700,28 +2881,57 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     [self updateNormalizationControls];
 }
 
-- (CGFloat)statusWidthForText:(NSString *)text {
-    return ceil([text sizeWithAttributes:@{
-        NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightMedium]
-    }].width) + 24.0;
+// Status widens to its longest text, so every reason can be read by scrolling
+// the list horizontally. When the text is shorter, it fills the visible width.
+- (void)fitStatusColumn {
+    NSTableColumn *status = [self.tableView tableColumnWithIdentifier:@"status"];
+    if (!status) return;
+    CGFloat available = NSWidth(self.scrollView.contentView.bounds) -
+        self.tableView.intercellSpacing.width * self.tableView.numberOfColumns;
+    for (NSTableColumn *column in self.tableView.tableColumns)
+        if (column != status) available -= column.width;
+    self.fittingStatusColumn = YES;
+    status.width = MAX(MAX(status.minWidth, floor(available)), self.maximumStatusWidth);
+    self.fittingStatusColumn = NO;
 }
 
+- (void)listViewportDidResize:(NSNotification *)notification {
+    (void)notification;
+    [self fitStatusColumn];
+}
+
+// Resizing another column changes the space left for Status.
+- (void)tableViewColumnDidResize:(NSNotification *)notification {
+    NSTableColumn *column = notification.userInfo[@"NSTableColumn"];
+    if (self.fittingStatusColumn || [column.identifier isEqualToString:@"status"]) return;
+    [self fitStatusColumn];
+}
+
+- (CGFloat)statusWidthForText:(NSString *)text {
+    return ceil([text sizeWithAttributes:@{NSFontAttributeName: [NSFont systemFontOfSize:13]}].width) +
+        LUFSpotStatusSymbolSlot + 12;
+}
+
+- (CGFloat)statusWidthForEntry:(FileEntry *)entry {
+    NSString *label = entry.status.length ? LUFSpotStatusLabel(entry.status) : @"";
+    NSString *detail = LUFSpotDetailMessage(entry);
+    return [self statusWidthForText:label.length && detail.length ?
+        [NSString stringWithFormat:@"%@   %@", label, detail] : [label stringByAppendingString:detail]];
+}
+
+// A streamed result measures only its own row; the column only grows mid-batch.
 - (void)updateStatusWidthForEntry:(FileEntry *)entry {
-    CGFloat width = [self statusWidthForText:LUFSpotStatusMessage(entry)];
-    if (width > self.maximumStatusWidth) {
-        self.maximumStatusWidth = width;
-        [self.tableView tableColumnWithIdentifier:@"status"].width = width;
-    }
+    CGFloat width = [self statusWidthForEntry:entry];
+    if (width <= self.maximumStatusWidth) return;
+    self.maximumStatusWidth = width;
+    [self fitStatusColumn];
 }
 
 - (void)updateStatusColumnWidth {
-    NSTableColumn *column = [self.tableView tableColumnWithIdentifier:@"status"];
-    self.maximumStatusWidth = [self statusWidthForText:column.title ?: @"Status"];
-    for (FileEntry *entry in self.filteredFileList) {
-        self.maximumStatusWidth = MAX(self.maximumStatusWidth,
-            [self statusWidthForText:LUFSpotStatusMessage(entry)]);
-    }
-    column.width = self.maximumStatusWidth;
+    self.maximumStatusWidth = 0;
+    for (FileEntry *entry in self.filteredFileList)
+        self.maximumStatusWidth = MAX(self.maximumStatusWidth, [self statusWidthForEntry:entry]);
+    [self fitStatusColumn];
 }
 
 - (void)filterChanged:(id)sender {
@@ -2742,9 +2952,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     FileEntry *e = self.filteredFileList[row];
     NSString *ident = column.identifier;
     if ([ident isEqualToString:@"name"]) return e.name;
-    if ([ident isEqualToString:@"lufs"]) return e.lufs;
-    if ([ident isEqualToString:@"truePeak"]) return e.truePeak;
-    if ([ident isEqualToString:@"gain"]) return e.gain;
+    if ([ident isEqualToString:@"lufs"]) return LUFSpotDisplayNumber(e.lufs);
+    if ([ident isEqualToString:@"truePeak"]) return LUFSpotDisplayNumber(e.truePeak);
+    if ([ident isEqualToString:@"gain"]) return LUFSpotDisplayNumber(e.gain);
     if ([ident isEqualToString:@"status"]) return LUFSpotStatusMessage(e);
     return @"";
 }
@@ -2787,26 +2997,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     c.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", colTitle, cellValue];
     
     if (![tableColumn.identifier isEqualToString:@"status"]) return;
-
-    NSString *status = e.status;
-
-    NSColor *color = [NSColor labelColor];
-    if ([status isEqualToString:@"FAILED"]) {
-        color = [NSColor systemRedColor];
-    } else if ([status isEqualToString:@"CAP_READY"] ||
-               [status isEqualToString:@"CAP_NORMAL"] ||
-               [status isEqualToString:@"CAP_NORMALIZED"] ||
-               [status isEqualToString:@"ALREADY_CAP_NORMAL"]) {
-        color = [NSColor systemYellowColor];
-    } else if ([status isEqualToString:@"NORMAL"] ||
-               [status isEqualToString:@"NORMALIZED"] ||
-               [status isEqualToString:@"ALREADY_NORMAL"]) {
-        color = [NSColor systemGreenColor];
-    } else if ([status isEqualToString:@"READY"]) {
-        color = [NSColor systemBlueColor];
-    }
-    [c setTextColor:color];
-    [c setFont:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium]];
+    c.representedObject = @[e.status ?: @"", e.status.length ? LUFSpotStatusLabel(e.status) : @"",
+        LUFSpotDetailMessage(e)];
 }
 
 - (NSMenu *)tableView:(NSTableView *)tableView menuForEvent:(NSEvent *)event {
@@ -2814,9 +3006,16 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (row < 0 || row >= (NSInteger)self.filteredFileList.count) return nil;
     
     FileEntry *entry = self.filteredFileList[row];
-    
+    // Commands in this menu act on the selection, so a click outside it selects
+    // the clicked row first, as in Mail and Music.
+    if (![tableView isRowSelected:row])
+        [tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
+
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Row Context Menu"];
-    
+    [menu addItemWithTitle:@"Analyze Selected" action:@selector(performDryRunSelected:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Normalize Selected" action:@selector(performApplySelected:) keyEquivalent:@""].target = self;
+    [menu addItem:[NSMenuItem separatorItem]];
+
     NSMenuItem *revealInputItem = [[NSMenuItem alloc] initWithTitle:@"Reveal Input in Finder"
                                                                action:@selector(revealInputInFinder:)
                                                         keyEquivalent:@""];
@@ -2836,7 +3035,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         revealOutputItem.representedObject = entry;
         [menu addItem:revealOutputItem];
     }
-    
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"Remove from List" action:@selector(removeSelected:) keyEquivalent:@""].target = self;
     return menu;
 }
 
@@ -2888,148 +3088,51 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (void)showSettings:(id)sender {
+    (void)sender;
     if (self.settingsWindow) {
         [self.window endSheet:self.settingsWindow];
         self.settingsWindow = nil;
         return;
     }
-    
-    NSView *contentView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 220)];
-    contentView.translatesAutoresizingMaskIntoConstraints = NO;
-    
-    // Section header
-    NSTextField *sectionLabel = [[NSTextField alloc] initWithFrame:NSZeroRect];
-    sectionLabel.stringValue = @"Output folder";
-    sectionLabel.font = [NSFont boldSystemFontOfSize:13];
-    sectionLabel.bezeled = NO;
-    sectionLabel.drawsBackground = NO;
-    sectionLabel.editable = NO;
-    sectionLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [contentView addSubview:sectionLabel];
-    
-    // Default directory row
-    NSTextField *dirLabel = [[NSTextField alloc] initWithFrame:NSZeroRect];
-    dirLabel.stringValue = @"Save copies inside:";
-    dirLabel.font = [NSFont systemFontOfSize:12];
-    dirLabel.bezeled = NO;
-    dirLabel.drawsBackground = NO;
-    dirLabel.editable = NO;
-    dirLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [contentView addSubview:dirLabel];
-    
-    self.settingsDirPathLabel = [[NSTextField alloc] initWithFrame:NSZeroRect];
-    self.settingsDirPathLabel.stringValue = self.defaultOutputDirectory ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
-    self.settingsDirPathLabel.font = [NSFont systemFontOfSize:12];
-    self.settingsDirPathLabel.bezeled = YES;
-    self.settingsDirPathLabel.drawsBackground = YES;
-    self.settingsDirPathLabel.editable = NO;
-    self.settingsDirPathLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    [self.settingsDirPathLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
-        forOrientation:NSLayoutConstraintOrientationHorizontal];
-    self.settingsDirPathLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [contentView addSubview:self.settingsDirPathLabel];
-    
-    NSButton *chooseBtn = [NSButton buttonWithTitle:@"Choose…"
-                                           target:self
-                                         action:@selector(chooseDirectory:)];
-    chooseBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    chooseBtn.bezelStyle = NSBezelStylePush;
-    [contentView addSubview:chooseBtn];
+    NSString *directory = self.defaultOutputDirectory ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
 
-    NSTextField *folderHint = [NSTextField labelWithString:@"Copies go in the LUFSpot Normalized Audio subfolder."];
-    folderHint.font = [NSFont systemFontOfSize:11];
-    folderHint.textColor = NSColor.secondaryLabelColor;
-    folderHint.translatesAutoresizingMaskIntoConstraints = NO;
-    [contentView addSubview:folderHint];
-    
-    // Ask before apply checkbox
-    self.settingsAskCheckbox = [[NSButton alloc] initWithFrame:NSZeroRect];
-    [self.settingsAskCheckbox setButtonType:NSButtonTypeSwitch];
-    self.settingsAskCheckbox.title = @"Choose a save folder before normalizing";
-    self.settingsAskCheckbox.font = [NSFont systemFontOfSize:12];
+    NSTextField *folderLabel = [NSTextField labelWithString:@"Save copies inside"];
+    self.settingsPathControl = [[NSPathControl alloc] initWithFrame:NSZeroRect];
+    self.settingsPathControl.pathStyle = NSPathStylePopUp;
+    self.settingsPathControl.URL = [NSURL fileURLWithPath:directory isDirectory:YES];
+    self.settingsPathControl.delegate = self;
+    self.settingsPathControl.target = self;
+    self.settingsPathControl.action = @selector(settingsPathChosen:);
+    self.settingsPathControl.accessibilityLabel = @"Save copies inside";
+    NSTextField *folderHint = [self wrappingLabel:@"Copies go in the LUFSpot Normalized Audio subfolder."
+        size:11 width:360];
+
+    self.settingsAskCheckbox = [NSButton checkboxWithTitle:@"Choose a save folder before normalizing"
+        target:nil action:nil];
     self.settingsAskCheckbox.state = self.askBeforeApply ? NSControlStateValueOn : NSControlStateValueOff;
-    self.settingsAskCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
-    [contentView addSubview:self.settingsAskCheckbox];
-    
-    // Show notifications checkbox
-    self.settingsNotificationsCheckbox = [[NSButton alloc] initWithFrame:NSZeroRect];
-    [self.settingsNotificationsCheckbox setButtonType:NSButtonTypeSwitch];
-    self.settingsNotificationsCheckbox.title = @"Show notifications on completion";
-    self.settingsNotificationsCheckbox.font = [NSFont systemFontOfSize:12];
+    self.settingsNotificationsCheckbox = [NSButton checkboxWithTitle:@"Show notifications on completion"
+        target:nil action:nil];
     self.settingsNotificationsCheckbox.state = self.showNotifications ? NSControlStateValueOn : NSControlStateValueOff;
-    self.settingsNotificationsCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
-    [contentView addSubview:self.settingsNotificationsCheckbox];
-    
-    // Done button
-    NSButton *doneBtn = [NSButton buttonWithTitle:@"Done"
-                                           target:self
-                                         action:@selector(saveSettings:)];
-    doneBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    doneBtn.bezelStyle = NSBezelStylePush;
-    doneBtn.keyEquivalent = @"\r";
-    [contentView addSubview:doneBtn];
-    
-    // Layout constraints
-    NSDictionary *views = @{
-        @"section": sectionLabel,
-        @"dirLabel": dirLabel,
-        @"dirPath": self.settingsDirPathLabel,
-        @"chooseBtn": chooseBtn,
-        @"folderHint": folderHint,
-        @"askCheckbox": self.settingsAskCheckbox,
-        @"notifyCheckbox": self.settingsNotificationsCheckbox,
-        @"doneBtn": doneBtn
-    };
-    
-    [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[section]-20-|"
-                                            options:0 metrics:nil views:views]];
-    [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[dirLabel]-20-|"
-                                            options:0 metrics:nil views:views]];
-    [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[dirPath]-[chooseBtn(80)]-20-|"
-                                            options:0 metrics:nil views:views]];
-    [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[folderHint]-20-|"
-                                            options:0 metrics:nil views:views]];
-    [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[askCheckbox]-20-|"
-                                            options:0 metrics:nil views:views]];
-    [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[notifyCheckbox]-20-|"
-                                            options:0 metrics:nil views:views]];
-    [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"H:[doneBtn(80)]-20-|"
-                                            options:0 metrics:nil views:views]];
-    
-    [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:|-16-[section]-16-[dirLabel]-4-[dirPath(28)]-4-[folderHint]-16-[askCheckbox]-8-[notifyCheckbox]-20-[doneBtn]-16-|"
-                                            options:0 metrics:nil views:views]];
-    [contentView addConstraints:
-        [NSLayoutConstraint constraintsWithVisualFormat:@"V:[chooseBtn(28)]"
-                                            options:0 metrics:nil views:@{@"chooseBtn": chooseBtn}]];
-    [contentView addConstraint:
-        [NSLayoutConstraint constraintWithItem:chooseBtn
-                                     attribute:NSLayoutAttributeCenterY
-                                     relatedBy:NSLayoutRelationEqual
-                                        toItem:self.settingsDirPathLabel
-                                     attribute:NSLayoutAttributeCenterY
-                                    multiplier:1.0 constant:0]];
-    
-    self.settingsWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 220)
-                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
-                                                      backing:NSBackingStoreBuffered
-                                                        defer:NO];
-    self.settingsWindow.title = @"Settings";
-    self.settingsWindow.delegate = self;
-    self.settingsWindow.contentView = contentView;
-    self.settingsWindow.releasedWhenClosed = NO;
-    NSWindow *settingsSheet = self.settingsWindow;
+
+    NSStackView *stack = [NSStackView stackViewWithViews:@[[self sheetHeading:@"Settings"], folderLabel,
+        self.settingsPathControl, folderHint, self.settingsAskCheckbox, self.settingsNotificationsCheckbox]];
+    stack.spacing = 8;
+    [stack setCustomSpacing:16 afterView:stack.arrangedSubviews[0]];
+    [stack setCustomSpacing:4 afterView:folderLabel];
+    [stack setCustomSpacing:4 afterView:self.settingsPathControl];
+    [stack setCustomSpacing:18 afterView:folderHint];
+    [self.settingsPathControl.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+    [stack.widthAnchor constraintEqualToConstant:360].active = YES;
+
+    NSButton *done = [NSButton buttonWithTitle:@"Done" target:self action:@selector(saveSettings:)];
+    NSWindow *sheet = [self sheetWithContent:stack done:done];
+    sheet.title = @"Settings";
+    sheet.delegate = self;
+    self.settingsWindow = sheet;
     __weak typeof(self) weakSelf = self;
-    [self.window beginSheet:settingsSheet completionHandler:^(NSModalResponse returnCode) {
+    [self.window beginSheet:sheet completionHandler:^(NSModalResponse returnCode) {
         (void)returnCode;
-        if (weakSelf.settingsWindow == settingsSheet) weakSelf.settingsWindow = nil;
+        if (weakSelf.settingsWindow == sheet) weakSelf.settingsWindow = nil;
     }];
 }
 
@@ -3037,27 +3140,31 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (notification.object == self.settingsWindow) self.settingsWindow = nil;
 }
 
-- (void)chooseDirectory:(id)sender {
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
+// A pop-up path control reports a chosen ancestor through clickedPathItem
+// without changing its own URL; Choose sets the URL directly.
+- (void)settingsPathChosen:(NSPathControl *)sender {
+    NSURL *url = sender.clickedPathItem.URL ?: sender.URL;
+    if (url) sender.URL = url;
+}
+
+- (void)pathControl:(NSPathControl *)pathControl willDisplayOpenPanel:(NSOpenPanel *)panel {
+    (void)pathControl;
     panel.canChooseDirectories = YES;
     panel.canChooseFiles = NO;
     panel.canCreateDirectories = YES;
     panel.allowsMultipleSelection = NO;
     panel.message = @"Choose a default save folder for normalized audio files";
     panel.prompt = @"Choose";
-    
-    if ([panel runModal] == NSModalResponseOK) {
-        self.settingsDirPathLabel.stringValue = panel.URL.path;
-    }
 }
 
 - (void)saveSettings:(id)sender {
-    NSString *dirPath = self.settingsDirPathLabel.stringValue;
+    (void)sender;
+    NSString *dirPath = self.settingsPathControl.URL.path;
     if (!dirPath.length) dirPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
     BOOL isDirectory = NO;
-    if (dirPath.length &&
-        (![[NSFileManager defaultManager] fileExistsAtPath:dirPath isDirectory:&isDirectory] || !isDirectory)) {
-        [self alertWithTitle:@"Invalid output location" message:@"Choose an existing folder."];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:dirPath isDirectory:&isDirectory] || !isDirectory) {
+        [self alertWithTitle:@"Invalid output location" message:@"Choose an existing folder."
+                       style:NSAlertStyleWarning];
         return;
     }
     BOOL askBefore = [self.settingsAskCheckbox state] == NSControlStateValueOn;
@@ -3282,11 +3389,26 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 #pragma mark - Alerts
 // ---------------------------------------------------------------------------
 
-- (void)alertWithTitle:(NSString *)title message:(NSString *)message {
+// Alerts attach to the window they concern, or to its open sheet, so the rest
+// of the app stays usable. AppKit queues a sheet while another is attached.
+- (void)alertWithTitle:(NSString *)title message:(NSString *)message style:(NSAlertStyle)style {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = title;
     alert.informativeText = message;
-    [alert runModal];
+    alert.alertStyle = style;
+    NSWindow *host = self.window;
+    while (host.attachedSheet) host = host.attachedSheet;
+    if (host.isVisible) {
+        [alert beginSheetModalForWindow:host completionHandler:nil];
+    } else {
+        [alert runModal];
+    }
+}
+
+- (void)showAbout:(id)sender {
+    // An empty build version hides the "(1.0.0)" that repeats the short version.
+    [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionVersion: @""}];
+    (void)sender;
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
@@ -3301,10 +3423,10 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         NSString *action = response.actionIdentifier;
 
         if ([action isEqualToString:@"SHOW_APP"] || [action isEqualToString:UNNotificationDefaultActionIdentifier]) {
-            [NSApp activateIgnoringOtherApps:YES];
+            [NSApp activate];
             [self.window makeKeyAndOrderFront:nil];
         } else if ([action isEqualToString:@"DO_APPLY"]) {
-            [NSApp activateIgnoringOtherApps:YES];
+            [NSApp activate];
             [self performApply:nil];
         } else if ([action isEqualToString:@"OPEN_FOLDER"] && outPath.length) {
             [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];

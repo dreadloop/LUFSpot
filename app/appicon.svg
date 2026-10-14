@@ -5,13 +5,16 @@
       <stop offset="0.52" stop-color="#3D47D6"/>
       <stop offset="1" stop-color="#24258F"/>
     </linearGradient>
+    <clipPath id="tile">
+      <rect x="104" y="96" width="816" height="816" rx="184"/>
+    </clipPath>
   </defs>
 
   <!-- Generous optical inset and continuous rounded-square silhouette follow
        current macOS app-icon proportions without relying on fragile detail. -->
   <g>
     <rect x="104" y="96" width="816" height="816" rx="184" fill="url(#background)"/>
-    <path d="M104 280C274 126 598 82 920 226V96H104Z" fill="#FFFFFF" fill-opacity="0.10"/>
+    <path d="M104 280C274 126 598 82 920 226V96H104Z" fill="#FFFFFF" fill-opacity="0.10" clip-path="url(#tile)"/>
     <rect x="105.5" y="97.5" width="813" height="813" rx="182.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
   </g>
 

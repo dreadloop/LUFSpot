@@ -26,7 +26,7 @@ def test_native_app_requests_review_and_large_table(tmp_path):
         pytest.skip("native tests require an installed macOS SDK")
     root = Path(__file__).resolve().parents[1]
     binary = tmp_path / "lufspot-native-regressions"
-    command = ["clang", "-mmacosx-version-min=11.0", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-O2"]
+    command = ["clang", "-mmacosx-version-min=14.0", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-O2"]
     for framework in ("AppKit", "Foundation", "UniformTypeIdentifiers", "UserNotifications", "QuartzCore"):
         command += ["-framework", framework]
     compiled = subprocess.run(command + [str(root / "tests/native_app_tests.m"), "-o", str(binary)], capture_output=True, text=True)
@@ -54,14 +54,14 @@ def test_native_app_requests_review_and_large_table(tmp_path):
         restored = window_process("restore")
         for phase in ("corrupt", "wrong-type", "truncated", "nonfinite-screen", "overflow", "offscreen"):
             recovered = window_process(phase)
-            assert recovered["width"] >= 560 and recovered["height"] >= 380
+            assert recovered["width"] >= 640 and recovered["height"] >= 400
             if first["display"]:
                 if phase != "offscreen":
                     assert recovered == first
                 assert window_process("restore") == recovered
         if first["display"]:
             assert restored == saved
-            assert first["width"] == 580
+            assert first["width"] == 720
             assert saved != first
             print("Native window: separate-process persistence passed with a display")
         else:

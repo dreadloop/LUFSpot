@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP="$ROOT/LUFSpot.app"
 RELEASE=0
-MACOS_MIN=11.0
+MACOS_MIN=14.0
 COMPILE_FLAGS=()
 if [ "$#" -gt 0 ]; then
   if [ "$#" -ne 2 ] || [ "$1" != "--release-stage" ] || \
@@ -145,6 +145,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>1.0</string>
     <key>CFBundleShortVersionString</key>
     <string>1.0</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 LUFSpot contributors.</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
@@ -152,7 +154,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>14.0</string>
     <key>CFBundleIconFile</key>
     <string>appicon</string>
     <key>CFBundleDocumentTypes</key>

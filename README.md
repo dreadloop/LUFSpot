@@ -18,7 +18,7 @@ build is Developer ID signed or notarized.
 
 The development build needs Python 3.10 or newer with pip, Homebrew, and Xcode Command
 Line Tools. Setup installs ffmpeg, mp3rgain from `M-Igashi/tap`, and librsvg for the app
-icon. The app targets macOS 11, but your Python and Homebrew packages must also support
+icon. The app targets macOS 14, but your Python and Homebrew packages must also support
 your macOS version. The self-contained build targets Apple Silicon and macOS 14 or
 newer. Older macOS versions and Intel Macs have not been validated for distribution.
 
@@ -81,7 +81,7 @@ To repeat packaging of an existing build without rebuilding, use
 ## Use
 
 1. Open `LUFSpot.app`.
-2. Drop MP3 files or folders into the window, or choose **Add More...**.
+2. Drop MP3 files or folders into the window, or choose **Add Files…** (the **+** button).
 3. Set **Target loudness** if needed. Enter `14` or `-14` for a target of -14 LUFS.
 4. Select rows and choose **Analyze Selected** to review their measured loudness,
    true peak, and planned gain, or choose **Analyze All** to measure the whole list.
@@ -98,7 +98,7 @@ columns by name rather than position.
 **Analyze Selected** analyzes all selected tracks, including failed and previously
 normalized tracks. **Analyze All** analyzes the whole list, including tracks hidden by
 the filter. Selected actions require a selection. Command-R runs **Analyze All**; Return
-runs **Normalize All**.
+runs **Normalize All**; Command-period cancels a run. The File menu lists every action.
 
 Analyze tracks again to refresh their plans or retry failures. Unchanged files reuse
 verified cached measurements; changed files are measured again. The selection count
@@ -117,8 +117,10 @@ retrying. Completed outputs and reports remain accessible.
 Adding or removing inputs clears planned gains. Analyze the list again before
 normalizing.
 
-Right-click a row to reveal its input or last verified output in Finder. The output menu
-label shows the target used for that copy. Changing the target preserves the earlier
+Right-click a row to select it, analyze, normalize, or remove the selection, or reveal
+its input or last verified output in Finder. The output menu label shows the target used
+for that copy. The Status column widens to fit every reason; scroll the list sideways or
+hover over a status to read it in full. Changing the target preserves the earlier
 output. Imports are disabled during a run. Any import already in progress is added when
 the run finishes.
 
