@@ -146,7 +146,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleShortVersionString</key>
     <string>1.0</string>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright © 2026 LUFSpot contributors.</string>
+    <string>Copyright © 2026 dreadloop.</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
