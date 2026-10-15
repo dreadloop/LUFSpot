@@ -29,23 +29,20 @@ MACOS="$CONTENTS/MacOS"
 RES="$CONTENTS/Resources/lufspot"
 VENDOR="$RES/vendor"
 
-for tool in clang rsvg-convert iconutil xcrun; do
+for tool in clang xcrun; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Error: Required build tool is missing: $tool. See README.md." >&2
     exit 1
   fi
 done
 if ! xcrun --show-sdk-path >/dev/null 2>&1; then
-  echo "Error: Xcode Command Line Tools are required. Run xcode-select --install." >&2
+  echo "Error: Select Xcode 26 or newer with xcode-select. See README.md." >&2
   exit 1
 fi
-ICONSET=""
-ASSET_TMP=""
-cleanup_assets() {
-  if [ -n "$ICONSET" ]; then rm -rf "$ICONSET"; fi
-  if [ -n "$ASSET_TMP" ]; then rm -rf "$ASSET_TMP"; fi
-}
-trap cleanup_assets EXIT
+if ! xcrun --find actool >/dev/null 2>&1; then
+  echo "Error: Xcode 26 or newer with Icon Composer support is required. See README.md." >&2
+  exit 1
+fi
 
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RES"
@@ -70,59 +67,14 @@ if [ "$RELEASE" -eq 0 ]; then
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$VENDOR" python3 -c 'import mutagen'
 fi
 
-# Build a complete .icns from the vector source.
-ICONSET="$CONTENTS/Resources/appicon.iconset"
-mkdir -p "$ICONSET"
-for size in 16 32 128 256 512; do
-  rsvg-convert -w "$size" -h "$size" -o "$ICONSET/icon_${size}x${size}.png" \
-    "$SCRIPT_DIR/appicon.svg"
-  double=$((size * 2))
-  rsvg-convert -w "$double" -h "$double" -o "$ICONSET/icon_${size}x${size}@2x.png" \
-    "$SCRIPT_DIR/appicon.svg"
-done
-
-if ! iconutil -c icns "$ICONSET" -o "$CONTENTS/Resources/appicon.icns" 2>/dev/null; then
-  echo "==> iconutil rejected the iconset; falling back to actool"
-  ASSET_TMP="$(mktemp -d "${TMPDIR:-/tmp}/lufspot-assets.XXXXXX")"
-  ASSET_CATALOG="$ASSET_TMP/LUFSpotAssets.xcassets"
-  APPICONSET="$ASSET_CATALOG/AppIcon.appiconset"
-  mkdir -p "$APPICONSET" "$ASSET_TMP/out"
-  cp "$ICONSET"/*.png "$APPICONSET/"
-
-  cat > "$ASSET_CATALOG/Contents.json" <<'JSON'
-{"info":{"author":"xcode","version":1}}
-JSON
-  cat > "$APPICONSET/Contents.json" <<'JSON'
-{
-  "images": [
-    {"filename":"icon_16x16.png","idiom":"mac","scale":"1x","size":"16x16"},
-    {"filename":"icon_16x16@2x.png","idiom":"mac","scale":"2x","size":"16x16"},
-    {"filename":"icon_32x32.png","idiom":"mac","scale":"1x","size":"32x32"},
-    {"filename":"icon_32x32@2x.png","idiom":"mac","scale":"2x","size":"32x32"},
-    {"filename":"icon_128x128.png","idiom":"mac","scale":"1x","size":"128x128"},
-    {"filename":"icon_128x128@2x.png","idiom":"mac","scale":"2x","size":"128x128"},
-    {"filename":"icon_256x256.png","idiom":"mac","scale":"1x","size":"256x256"},
-    {"filename":"icon_256x256@2x.png","idiom":"mac","scale":"2x","size":"256x256"},
-    {"filename":"icon_512x512.png","idiom":"mac","scale":"1x","size":"512x512"},
-    {"filename":"icon_512x512@2x.png","idiom":"mac","scale":"2x","size":"512x512"}
-  ],
-  "info":{"author":"xcode","version":1}
-}
-JSON
-
-  if ! xcrun actool --compile "$ASSET_TMP/out" \
-      --platform macosx --minimum-deployment-target "$MACOS_MIN" \
-      --app-icon AppIcon --output-partial-info-plist "$ASSET_TMP/partial.plist" \
-      "$ASSET_CATALOG" >/dev/null 2>"$ASSET_TMP/actool.log"; then
-    cat "$ASSET_TMP/actool.log" >&2
-    rm -rf "$ASSET_TMP"
-    echo "Error: iconutil and actool could not compile the app icon." >&2
-    exit 1
-  fi
-  cp "$ASSET_TMP/out/AppIcon.icns" "$CONTENTS/Resources/appicon.icns"
-  rm -rf "$ASSET_TMP"
-fi
-rm -rf "$ICONSET"
+# Compile the native icon and its legacy fallback from one Icon Composer source.
+xcrun actool --compile "$CONTENTS/Resources" \
+  --platform macosx --minimum-deployment-target "$MACOS_MIN" \
+  --app-icon AppIcon --output-partial-info-plist "$CONTENTS/icon-partial.plist" \
+  "$SCRIPT_DIR/AppIcon.icon"
+test -s "$CONTENTS/Resources/Assets.car"
+test -s "$CONTENTS/Resources/AppIcon.icns"
+rm "$CONTENTS/icon-partial.plist"
 
 # Compile the native drop-target executable.
 echo "==> Compiling native app executable"
@@ -156,7 +108,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>CFBundleIconFile</key>
-    <string>appicon</string>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -195,7 +149,8 @@ plutil -replace LSMinimumSystemVersion -string "$MACOS_MIN" "$CONTENTS/Info.plis
 if [ "$RELEASE" -eq 1 ]; then
   plutil -insert LUFSpotSelfContained -bool YES "$CONTENTS/Info.plist"
 fi
-test -f "$CONTENTS/Resources/appicon.icns"
+test -s "$CONTENTS/Resources/AppIcon.icns"
+test -s "$CONTENTS/Resources/Assets.car"
 if [ "$RELEASE" -eq 0 ]; then
   test -d "$VENDOR/mutagen"
 

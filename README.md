@@ -16,9 +16,9 @@ LUFSpot is currently built locally. The development build uses installed tools;
 the self-contained build bundles its Python runtime and audio tools. Neither
 build is Developer ID signed or notarized.
 
-The development build needs Python 3.10 or newer with pip, Homebrew, and Xcode Command
-Line Tools. Setup installs ffmpeg, mp3rgain from `M-Igashi/tap`, and librsvg for the app
-icon. The app targets macOS 14, but your Python and Homebrew packages must also support
+The development build needs Python 3.10 or newer with pip, Homebrew, and Xcode 26 or newer
+(selected with `xcode-select`). Setup installs ffmpeg and mp3rgain from `M-Igashi/tap`. The app targets
+macOS 14, but your Python and Homebrew packages must also support
 your macOS version. The self-contained build targets Apple Silicon and macOS 14 or
 newer. Older macOS versions and Intel Macs have not been validated for distribution.
 
@@ -32,8 +32,8 @@ notarized.
 
 ### Self-contained local build
 
-On an Apple Silicon Mac with Python 3.10 or newer, Xcode tools, ffmpeg, and
-librsvg installed, run:
+On an Apple Silicon Mac with Python 3.10 or newer, Xcode 26 or newer, and ffmpeg
+installed, run:
 
 ```sh
 make build-release
@@ -77,6 +77,11 @@ upload them. Commit the reviewed source before sharing a release.
 
 To repeat packaging of an existing build without rebuilding, use
 `python3 -m app.package_release`. This refuses stale source companions.
+
+The icon source is `app/AppIcon.icon`, editable in Icon Composer. Its artwork has
+an opaque, full-bleed background; macOS supplies the icon shape and edge treatment.
+The build compiles both `Assets.car` and a legacy `AppIcon.icns` with Xcode's asset
+compiler. Keep both resources in the bundle.
 
 ## Use
 

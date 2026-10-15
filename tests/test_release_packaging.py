@@ -119,14 +119,24 @@ def test_source_allowlist_excludes_local_audits_and_build_products(tmp_path):
         "app/LUFSpot",
         "tests/__pycache__/local.py",
         "app/main.m",
+        "app/AppIcon.icon/Assets/Artwork.png",
+        "app/AppIcon.icon/icon.json",
+        "app/private-preview.png",
     ):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     files = {p.relative_to(tmp_path).as_posix() for p in B.source_files(tmp_path)}
     assert "app/main.m" in files
+    assert "app/AppIcon.icon/Assets/Artwork.png" in files
+    assert "app/AppIcon.icon/icon.json" in files
     assert not files.intersection(
-        {"docs/PRIVATE_AUDIT.md", "app/LUFSpot", "tests/__pycache__/local.py"}
+        {
+            "docs/PRIVATE_AUDIT.md",
+            "app/LUFSpot",
+            "tests/__pycache__/local.py",
+            "app/private-preview.png",
+        }
     )
 
 

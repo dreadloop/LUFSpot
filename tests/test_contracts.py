@@ -671,7 +671,9 @@ def test_build_and_ci_enable_warning_hygiene_and_bundle_project_version():
     assert "_lufspot_version.py" not in build
     assert 'plutil -replace CFBundleVersion -string "$VERSION"' in build
     assert 'plutil -replace CFBundleShortVersionString -string "$VERSION"' in build
-    assert "iconutil rejected the iconset; falling back to actool" in build
+    assert '"$SCRIPT_DIR/AppIcon.icon"' in build
+    assert "CFBundleIconName" in build
+    assert 'test -s "$CONTENTS/Resources/Assets.car"' in build
     assert "xcrun actool --compile" in build
     assert 'codesign --verify --deep --strict "$APP"' in build
 
@@ -682,7 +684,7 @@ def test_setup_and_development_tooling_contracts():
     project = (root / "pyproject.toml").read_text()
     makefile = (root / "Makefile").read_text()
     assert "sys.version_info >= (3, 10)" in setup
-    assert 'binary="rsvg-convert"' in setup
+    assert "librsvg" not in setup
     assert "head -1" not in setup
     assert "[tool.hypothesis]" not in project
     assert 'source_paths = ["backend/lufspot_core.py"]' in project

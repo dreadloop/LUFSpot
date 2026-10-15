@@ -1,7 +1,7 @@
 #!/bin/bash
 # One-time setup for LUFSpot.
 #
-# Installs ffmpeg and mp3rgain for the backend, and librsvg for app icons.
+# Installs ffmpeg and mp3rgain for the backend.
 # This is NOT run automatically by the app — run it
 # once from Terminal after cloning/downloading the project.
 #
@@ -22,8 +22,9 @@ if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) e
 fi
 
 # Fail before dependency installation when the native build tools are absent.
-if ! xcrun --find clang >/dev/null 2>&1 || ! xcrun --show-sdk-path >/dev/null 2>&1; then
-  echo "Error: Xcode Command Line Tools are required. Run xcode-select --install, then re-run setup." >&2
+if ! xcrun --find clang >/dev/null 2>&1 || ! xcrun --find actool >/dev/null 2>&1 || \
+    ! xcrun --show-sdk-path >/dev/null 2>&1; then
+  echo "Error: Select Xcode 26 or newer with xcode-select, then re-run setup. See README.md." >&2
   exit 1
 fi
 
@@ -36,9 +37,8 @@ fi
 echo "    Homebrew: $(brew --prefix)"
 
 # 2. Install any missing dependencies.
-for pkg in ffmpeg M-Igashi/tap/mp3rgain librsvg; do
+for pkg in ffmpeg M-Igashi/tap/mp3rgain; do
   binary="${pkg##*/}"
-  if [ "$pkg" = "librsvg" ]; then binary="rsvg-convert"; fi
   if command -v "$binary" >/dev/null 2>&1; then
     echo "    $pkg: already installed ($(command -v "$binary"))"
   else
@@ -52,11 +52,9 @@ echo "==> Verifying tools"
 ffmpeg -hide_banner -version >/dev/null 2>&1 || { echo "Error: ffmpeg failed to run" >&2; exit 1; }
 ffprobe -hide_banner -version >/dev/null 2>&1 || { echo "Error: ffprobe failed to run" >&2; exit 1; }
 mp3rgain --version >/dev/null 2>&1 || { echo "Error: mp3rgain failed to run" >&2; exit 1; }
-rsvg-convert --version >/dev/null 2>&1 || { echo "Error: rsvg-convert failed to run" >&2; exit 1; }
 
 echo "    ffmpeg  : $(ffmpeg -version 2>&1 | sed -n '1p')"
 echo "    mp3rgain: $(mp3rgain --version 2>&1 | sed -n '1p')"
-echo "    librsvg : $(rsvg-convert --version 2>&1 | sed -n '1p')"
 python3 -m pip --version >/dev/null 2>&1 || {
   echo "Error: Python 3 with pip is required to bundle the metadata verifier." >&2
   exit 1

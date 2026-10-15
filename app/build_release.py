@@ -260,6 +260,7 @@ def source_files(root: pathlib.Path) -> list[pathlib.Path]:
         "Makefile",
         "pyproject.toml",
         "requirements-runtime.txt",
+        "app/AppIcon.icon/Assets/Artwork.png",
         "setup.sh",
         "sample_report.csv",
         ".gitignore",
@@ -349,7 +350,7 @@ def publish_local(app: pathlib.Path, archive: pathlib.Path, dist: pathlib.Path) 
 def build(jobs: int) -> None:
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise RuntimeError("The release build requires an Apple Silicon Mac")
-    for tool in ("clang", "make", "rsvg-convert", "ffmpeg", "codesign", "lipo"):
+    for tool in ("clang", "make", "ffmpeg", "codesign", "lipo"):
         if not shutil.which(tool):
             raise RuntimeError(f"Build tool missing: {tool}. See README.md build requirements.")
     cache = ROOT / "build/release-downloads"
