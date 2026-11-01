@@ -1,9 +1,11 @@
 name: CI
 
+# Runs for version tags and on demand. macOS minutes count ten times against
+# this private repository's Actions allowance; run the checks locally for
+# everyday changes.
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags: ['v*']
   workflow_dispatch:
 
 concurrency:
@@ -19,7 +21,8 @@ jobs:
     timeout-minutes: 20
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        # The oldest and newest supported versions; each macOS job is costly.
+        python-version: ["3.10", "3.14"]
     steps:
       - uses: actions/checkout@v4
         with:
