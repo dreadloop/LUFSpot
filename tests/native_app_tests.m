@@ -1520,8 +1520,12 @@ static void TestCopyPresentation(NSString *root) {
     app.applyDone = YES;
     app.lastApplySummary = nil;
     [app updateStatusForCount];
-    Check([app.statusLabel.stringValue isEqual:@"Normalization finished. 0 ready remaining."],
-        @"completion without a summary has no redundant done suffix");
+    Check([app.statusLabel.stringValue isEqual:@"Normalization finished."],
+        @"completion omits a zero ready count and a redundant done suffix");
+    app.lastApplySummary = @"1 normalized";
+    [app updateStatusForCount];
+    Check([app.statusLabel.stringValue isEqual:@"Normalization finished. 1 normalized"],
+        @"completion summary omits a zero ready count");
     [app showSettings:nil];
     [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
     [app.settingsWindow.contentView layoutSubtreeIfNeeded];

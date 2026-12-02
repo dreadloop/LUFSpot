@@ -2126,9 +2126,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (self.targetPreviewStale && total > 0) {
         self.statusLabel.stringValue = @"Target changed. Choose Analyze Selected or Analyze All to refresh.";
     } else if (self.applyDone) {
-        self.statusLabel.stringValue = LUFSpotJoinSentences([NSString stringWithFormat:
-            @"Normalization finished. %lu ready remaining.",
-            (unsigned long)[self readyInputPathsSelectedOnly:NO].count], self.lastApplySummary);
+        NSUInteger ready = [self readyInputPathsSelectedOnly:NO].count;
+        NSString *finished = ready ? [NSString stringWithFormat:
+            @"Normalization finished. %lu ready remaining.", (unsigned long)ready] : @"Normalization finished.";
+        self.statusLabel.stringValue = LUFSpotJoinSentences(finished, self.lastApplySummary);
     } else if (self.dryRunDone) {
         NSUInteger ready = 0, normal = 0, capped = 0, completed = 0, skipped = 0, pending = 0, failed = 0;
         for (FileEntry *entry in self.fileList) {
