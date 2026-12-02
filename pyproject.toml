@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lufspot"
-version = "1.0.0"
+version = "1.1.0"
 description = "MP3 loudness normalizer that creates verified copies without re-encoding"
 readme = "README.md"
 requires-python = ">=3.10"

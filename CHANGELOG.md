@@ -5,6 +5,8 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 ## Unreleased
 
+## 1.1.0
+
 ### Added
 
 - LUFSpot remembers the main window's size and position and keeps the window visible
