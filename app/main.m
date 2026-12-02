@@ -98,8 +98,8 @@ static NSRect LUFSpotConstrainWindowFrame(NSRect frame, NSSize minimum,
 
 @implementation TargetLUFSCell
 - (NSRect)magnitudeFrame:(NSRect)frame {
-    frame.origin.x += 10;
-    frame.size.width -= 10;
+    frame.origin.x += 7;
+    frame.size.width -= 7;
     return frame;
 }
 - (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {

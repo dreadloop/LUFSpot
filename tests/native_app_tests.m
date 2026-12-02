@@ -793,6 +793,9 @@ static void TestTargets(NSString *root) {
     NSRect editorBounds = [app.targetField convertRect:editor.bounds fromView:editor];
     Check(NSMinX(editorBounds) >= 10 && NSMaxX(editorBounds) <= NSWidth(app.targetField.bounds),
         @"editable text cannot overlap the fixed sign or exceed the field");
+    CGFloat signEnd = 5 + [@"−" sizeWithAttributes:@{NSFontAttributeName: app.targetField.font}].width;
+    Check(fabs(NSMinX(editorBounds) + editor.textContainer.lineFragmentPadding - signEnd) < 1,
+        @"fixed sign sits against the magnitude like one number");
     NSSize widest = [@"14.33" sizeWithAttributes:@{NSFontAttributeName: editor.font}];
     Check(widest.width <= NSWidth(editor.bounds), @"excessive-precision magnitude fits for correction");
     SaveWindowImage(app, [root stringByAppendingPathComponent:@"target-focused.png"]);
