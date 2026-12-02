@@ -67,10 +67,20 @@ jobs:
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/lufspot-wheel-env/bin/python" -I -c 'import backend.lufspot_core'
       - run: make test-all
-      # The icon needs Xcode 26; the macos-15 runner defaults to Xcode 16.
+
+  # Building the Icon Composer icon needs Xcode 26. Its compiler crashed with
+  # Xcode 26.3 on macos-15, and is reported to crash in 26.5 and 26.6.
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.4.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
       - run: bash app/build_app.sh
-        env:
-          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       - run: test -x LUFSpot.app/Contents/MacOS/LUFSpot
       - run: test -s LUFSpot.app/Contents/Resources/AppIcon.icns
       - run: test -s LUFSpot.app/Contents/Resources/Assets.car

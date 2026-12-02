@@ -53,8 +53,8 @@ runs only for `v*` version tags and manual dispatch (`gh workflow run CI`),
 because macOS minutes count ten times against the private repository's Actions
 allowance; run the checks locally for everyday changes. It has a fast job for
 the oldest and newest supported Python (3.10 and 3.14)
-and an integration job that runs the full suite and builds `LUFSpot.app`; CI
-also runs `git show --format= --check --diff-merges=first-parent HEAD` on the
+an integration job that runs the full suite, and a macOS 26 job that builds
+`LUFSpot.app` with Xcode 26.4.1; CI also runs `git show --format= --check --diff-merges=first-parent HEAD` on the
 committed HEAD and compiles both development and bundled-runtime launchers.
 
 The self-contained release is separate from the development app. Its compiled
