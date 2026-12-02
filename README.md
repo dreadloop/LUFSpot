@@ -10,6 +10,8 @@ setting](https://support.spotify.com/us/artists/article/loudness-normalization/)
 LUFSpot adjusts each MP3 independently and does not control Spotify playback. The
 resulting files also work in other players.
 
+<img src="docs/images/analyzed.png" width="900" alt="LUFSpot after analysis, listing each MP3 with its loudness, true peak, planned gain, and status">
+
 ## Install
 
 LUFSpot is currently built locally. The development build uses installed tools;
@@ -92,6 +94,8 @@ compiler. Keep both resources in the bundle.
    true peak, and planned gain, or choose **Analyze All** to measure the whole list.
 5. Choose **Normalize All** to create verified copies of every ready track, or
    **Normalize Selected** to copy only the ready tracks in your selection.
+
+![Analyzing twelve MP3s, then normalizing the eleven that need a copy](docs/images/analyze-and-normalize.gif)
 
 Changing the target clears planned gains. Analyze tracks again before normalizing.
 **Analyze Selected** refreshes only the selected tracks; other tracks need analysis at
@@ -242,6 +246,11 @@ Its analysis cache stays in memory for the current session. Processing writes te
 files and saves requested outputs and reports. The app has no analytics or network
 service. Setup and build commands may contact package repositories for declared
 dependencies.
+
+## AI-assisted development
+
+AI coding tools helped write and review this project's code, tests, and
+documentation. dreadloop directs the work and is responsible for the result.
 
 ## License
 
