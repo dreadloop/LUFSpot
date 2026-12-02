@@ -1529,7 +1529,10 @@ static void TestCopyPresentation(NSString *root) {
     [app showSettings:nil];
     [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
     [app.settingsWindow.contentView layoutSubtreeIfNeeded];
-    Check(NSContainsRect(app.settingsWindow.contentView.bounds, app.settingsAskCheckbox.frame), @"revised settings choice fits the sheet");
+    NSRect settingsChoice = [app.settingsWindow.contentView
+        convertRect:[app.settingsAskCheckbox alignmentRectForFrame:app.settingsAskCheckbox.frame]
+        fromView:app.settingsAskCheckbox.superview];
+    Check(NSContainsRect(app.settingsWindow.contentView.bounds, settingsChoice), @"revised settings choice fits the sheet");
     app.settingsWindow.contentView.wantsLayer = YES;
     [app.settingsWindow.contentView.effectiveAppearance performAsCurrentDrawingAppearance:^{
         app.settingsWindow.contentView.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;

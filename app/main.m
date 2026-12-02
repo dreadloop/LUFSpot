@@ -98,8 +98,13 @@ static NSRect LUFSpotConstrainWindowFrame(NSRect frame, NSSize minimum,
 
 @implementation TargetLUFSCell
 - (NSRect)magnitudeFrame:(NSRect)frame {
-    frame.origin.x += 7;
-    frame.size.width -= 7;
+    // AppKit's inset for field text differs between macOS versions (2 points when linked
+    // for macOS 15, 4 for macOS 27). The field editor pads its text by 2 more.
+    CGFloat signEnd = 5 + [@"−" sizeWithAttributes:@{NSFontAttributeName: self.font}].width;
+    CGFloat textInset = NSMinX([self drawingRectForBounds:frame]) - NSMinX(frame) + 2;
+    CGFloat offset = floor(signEnd - textInset);
+    frame.origin.x += offset;
+    frame.size.width -= offset;
     return frame;
 }
 - (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {
