@@ -67,7 +67,10 @@ jobs:
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/lufspot-wheel-env/bin/python" -I -c 'import backend.lufspot_core'
       - run: make test-all
+      # The icon needs Xcode 26; the macos-15 runner defaults to Xcode 16.
       - run: bash app/build_app.sh
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       - run: test -x LUFSpot.app/Contents/MacOS/LUFSpot
       - run: test -s LUFSpot.app/Contents/Resources/AppIcon.icns
       - run: test -s LUFSpot.app/Contents/Resources/Assets.car
