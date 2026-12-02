@@ -103,6 +103,40 @@ def test_processing_output_permission_failure_gives_output_remedy(tmp_path, oper
     assert source.read_bytes() == b"source"
 
 
+@pytest.mark.parametrize("lufs, true_peak, planned, applied", [
+    (-18.5, -10.0, "Boost by +4.5 dB toward -14 LUFS.", "Boosted by +4.5 dB toward -14 LUFS."),
+    (-10.0, -2.0, "Reduce by 4.5 dB toward -14 LUFS.", "Reduced by 4.5 dB toward -14 LUFS."),
+    (-20.0, -3.0, "Boost limited to +1.5 dB by the -1 dBTP ceiling (requested +6.0 dB).",
+     "Boost limited to +1.5 dB by the -1 dBTP ceiling (requested +6.0 dB)."),
+])
+def test_published_row_describes_applied_gain_instead_of_the_plan(
+        tmp_path, lufs, true_peak, planned, applied):
+    source = tmp_path / "source.mp3"
+    source.write_bytes(b"source")
+    destination = tmp_path / "out" / "source.mp3"
+    analysis = {
+        "ok": True, "integrated_lufs": lufs, "true_peak_dbtp": true_peak,
+        "error": None, "probe_info": {"codec": "mp3"},
+        "_fingerprint": C.input_fingerprint(str(source)),
+    }
+
+    def fake_apply(src, dst, steps, tools):
+        Path(dst).write_bytes(b"verified candidate")
+
+    checks = {"resulting_lufs": -14.0, "resulting_tp": -2.0}
+    with (
+        patch.object(C, "analyze", return_value=analysis),
+        patch.object(C, "apply_lossless_gain", side_effect=fake_apply),
+        patch.object(C, "verify", return_value=(True, checks)),
+        patch.object(C, "make_analysis_cache_entry", return_value={}),
+    ):
+        preview = C.preview_file(str(source), str(destination), {})
+        row = C.process_file(str(source), str(destination), {})
+    assert preview["reason"] == planned
+    assert row["output_path"] == str(destination)
+    assert row["reason"] == applied
+
+
 def test_reduction_and_rounded_headroom_copy_preserve_gain_decisions():
     reduction = C.choose_gain(-10.0, -2.0)
     assert reduction.steps == -3

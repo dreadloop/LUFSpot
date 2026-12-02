@@ -142,6 +142,7 @@ class GainPlan:
         internal_status: One of "ALREADY_OPTIMAL", "NORMALIZED", "PEAK_LIMITED".
         reason: Human-readable explanation of the decision.
         warnings: List of warning strings (empty if none).
+        applied_reason: Past-tense reason for a published copy, when it differs.
     """
     ideal_gain_db: float
     peak_limited_max_db: float
@@ -149,6 +150,7 @@ class GainPlan:
     internal_status: Literal["ALREADY_OPTIMAL", "NORMALIZED", "PEAK_LIMITED"]
     reason: str
     warnings: list[str]
+    applied_reason: str = ""
 
 
 def resolve_status(
@@ -816,6 +818,8 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
             reason=("Reduce by %.1f dB toward %g LUFS."
                     % (abs(steps * STEP_DB), target_lufs)),
             warnings=warnings,
+            applied_reason=("Reduced by %.1f dB toward %g LUFS."
+                            % (abs(steps * STEP_DB), target_lufs)),
         )
 
     # Positive gain requested -> peak safety dominates.
@@ -866,6 +870,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
         internal_status="NORMALIZED",
         reason=("Boost by %+.1f dB toward %g LUFS." % (steps * STEP_DB, target_lufs)),
         warnings=warnings,
+        applied_reason=("Boosted by %+.1f dB toward %g LUFS." % (steps * STEP_DB, target_lufs)),
     )
 
 
@@ -1499,7 +1504,7 @@ def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
         for key in ("resulting_lufs", "resulting_tp"):
             row[key] = "%.2f" % checks[key] if checks.get(key) is not None else ""
         row["status"] = resolve_status(plan, phase="apply")
-        row["reason"] = plan.reason
+        row["reason"] = plan.applied_reason or plan.reason
     except Exception as exc:  # A single failed file must not abort its batch.
         row["status"] = "FAILED"
         error = (_filesystem_tool_error(
