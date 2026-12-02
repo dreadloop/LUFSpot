@@ -415,7 +415,7 @@ def test_reporting_helpers_preserve_schema_escaping_and_counts(tmp_path):
     assert counts["NORMALIZED"] == 1
     assert counts["FAILED"] == 1
     assert counts["warnings"] == 0
-    assert summary == "2 files scanned — 1 normalized — 1 failed"
+    assert summary == "2 files processed — 1 normalized — 1 failed"
 
 
 def test_sigterm_during_gain_removes_inflight_temp_and_preserves_published_output(tmp_path):

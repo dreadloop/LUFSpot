@@ -1929,7 +1929,7 @@ def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:
     counts["warnings"] = warnings
 
     # Build human-readable parts based on which phase statuses are present
-    parts = ["%d %s scanned" % (total, "file" if total == 1 else "files")]
+    parts = ["%d %s processed" % (total, "file" if total == 1 else "files")]
     if ready:
         parts.append("%d ready" % ready)
     if capped_ready:

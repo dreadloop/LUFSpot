@@ -16,13 +16,13 @@ def test_summary_counts_warning_files_without_double_counting_failures():
     ]
     counts, summary = C.summarize(rows)
     assert counts == {"READY": 1, "FAILED": 1, "SKIPPED_NOT_MP3": 1, "warnings": 1}
-    assert summary == "3 files scanned — 1 ready — 1 skipped — 1 file with warnings — 1 failed"
+    assert summary == "3 files processed — 1 ready — 1 skipped — 1 file with warnings — 1 failed"
     rows[1]["status"] = "CAP_READY"
     counts, summary = C.summarize(rows)
     assert counts["warnings"] == 2
     assert "2 files with warnings" in summary
-    assert C.summarize(rows[:1])[1].startswith("1 file scanned")
-    assert C.summarize([])[1] == "0 files scanned"
+    assert C.summarize(rows[:1])[1].startswith("1 file processed")
+    assert C.summarize([])[1] == "0 files processed"
 
 
 @pytest.mark.parametrize("filename, expected", [
