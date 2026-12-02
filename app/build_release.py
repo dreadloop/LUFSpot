@@ -255,6 +255,7 @@ def source_files(root: pathlib.Path) -> list[pathlib.Path]:
     """Explicit source allowlist; local audit reports and build products stay out."""
     names = [
         "README.md",
+        "CHANGELOG.md",
         "AGENTS.md",
         "LICENSE",
         "Makefile",

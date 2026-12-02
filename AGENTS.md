@@ -89,6 +89,11 @@ cases for safety changes.
   filename/destination behavior, the loudness target or peak ceiling, or macOS
   packaging and signing explicitly.
 
+## Changelog
+
+For a user-visible change, add one line under `## Unreleased` in `CHANGELOG.md` in
+the same commit.
+
 ## Handoff
 
 Before handoff, inspect the exact diff and confirm that tests/builds created no

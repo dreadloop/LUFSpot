@@ -75,7 +75,9 @@ companion against the current source, extracts the ZIP, compares contents, permi
 and symlinks, and verifies the extracted app. Archive headers use fixed timestamps, omit
 builder identity, and store no extended attributes. A verification failure preserves the
 previous download directory. Generated downloads stay out of Git. The command does not
-upload them. Commit the reviewed source before sharing a release.
+upload them. Before packaging a new version, set it in `pyproject.toml` and move the
+`Unreleased` changelog entries under it. Commit the reviewed source before sharing a
+release.
 
 To repeat packaging of an existing build without rebuilding, use
 `python3 -m app.package_release`. This refuses stale source companions.
@@ -222,7 +224,8 @@ package. Tests and the bundled worker configure their own search paths for `impo
 lufspot_core`; installed code should use `import backend.lufspot_core`.
 
 LUFSpot supports its macOS app, not a normalization command-line interface. The worker
-protocol is private. [AGENTS.md](AGENTS.md) records project rules. [Performance
+protocol is private. [AGENTS.md](AGENTS.md) records project rules. The
+[changelog](CHANGELOG.md) lists user-visible changes. [Performance
 notes](docs/PERFORMANCE.md) describe the synthetic benchmark.
 [sample_report.csv](sample_report.csv) uses fictitious paths and measurements; real
 `LUFSpot_report_*.csv` files stay out of Git. Development installs allow compatible
