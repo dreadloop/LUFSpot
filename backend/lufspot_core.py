@@ -822,7 +822,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
     if peak_limited_max < EXACT_STEP_DB:
         # Even a single +1.5 dB step would push past the -1 dBTP ceiling.
         if peak_limited_max <= 0:
-            reason = ("True peak: %.1f dBTP. At or above the -1 dBTP ceiling, "
+            reason = ("True peak: %+.1f dBTP. At or above the -1 dBTP ceiling, "
                       "so no boost will be applied." % true_peak_dbtp)
         else:
             reason = ("Safe boost limit: %.2f dB. "

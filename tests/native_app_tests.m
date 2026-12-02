@@ -1350,6 +1350,15 @@ static void TestMeasurementColumns(NSString *root) {
     [app switchToReviewMode];
     Check([app.tableView tableColumnWithIdentifier:@"name"].width == 175,
         @"measurement layout preserves the filename width");
+    NSTableColumn *truePeakColumn = [app.tableView tableColumnWithIdentifier:@"truePeak"];
+    NSDictionary<NSString *, NSString *> *displayedPeaks = @{@"1.60": @"+1.60", @"0.00": @"+0.00",
+        @"-1.25": @"−1.25", @"": @""};
+    for (NSString *stored in displayedPeaks) {
+        entry.truePeak = stored;
+        Check([[app tableView:app.tableView objectValueForTableColumn:truePeakColumn row:0] isEqual:displayedPeaks[stored]] &&
+            [entry.truePeak isEqual:stored], @"true peak displays its sign without changing the stored value");
+    }
+    entry.truePeak = @"-1.25";
     // Check rendered text bounds, including values wider than typical audio results.
     for (NSString *identifier in @[@"lufs", @"truePeak", @"gain"]) {
         NSTableColumn *column = [app.tableView tableColumnWithIdentifier:identifier];

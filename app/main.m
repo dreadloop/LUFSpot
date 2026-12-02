@@ -586,6 +586,12 @@ static NSString *LUFSpotDisplayNumber(NSString *value) {
     return [value stringByReplacingOccurrencesOfString:@"-" withString:@"−"];
 }
 
+// Worker gain strings are already signed; true-peak strings sign only negatives.
+static NSString *LUFSpotDisplayTruePeak(NSString *value) {
+    BOOL unsignedNumber = value.length && [NSCharacterSet.decimalDigitCharacterSet characterIsMember:[value characterAtIndex:0]];
+    return unsignedNumber ? [@"+" stringByAppendingString:value] : LUFSpotDisplayNumber(value);
+}
+
 // One indicator shape for every status; the color carries the category and the
 // label carries the detail.
 static NSColor *LUFSpotStatusColor(NSString *status) {
@@ -2953,7 +2959,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     NSString *ident = column.identifier;
     if ([ident isEqualToString:@"name"]) return e.name;
     if ([ident isEqualToString:@"lufs"]) return LUFSpotDisplayNumber(e.lufs);
-    if ([ident isEqualToString:@"truePeak"]) return LUFSpotDisplayNumber(e.truePeak);
+    if ([ident isEqualToString:@"truePeak"]) return LUFSpotDisplayTruePeak(e.truePeak);
     if ([ident isEqualToString:@"gain"]) return LUFSpotDisplayNumber(e.gain);
     if ([ident isEqualToString:@"status"]) return LUFSpotStatusMessage(e);
     return @"";

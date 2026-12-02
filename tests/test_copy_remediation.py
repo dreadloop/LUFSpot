@@ -110,6 +110,9 @@ def test_reduction_and_rounded_headroom_copy_preserve_gain_decisions():
     capped = C.choose_gain(-20.0, -2.504)
     assert capped.steps == 0
     assert capped.reason == "Safe boost limit: 1.50 dB. No gain step fits within the -1 dBTP ceiling."
+    over_full_scale = C.choose_gain(-20.0, 1.6)
+    assert over_full_scale.steps == 0
+    assert over_full_scale.reason == "True peak: +1.6 dBTP. At or above the -1 dBTP ceiling, so no boost will be applied."
     unknown_peak = C.choose_gain(-20.0, float("-inf"))
     assert unknown_peak.steps == 0
     assert "silent" not in unknown_peak.reason
