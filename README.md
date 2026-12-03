@@ -79,6 +79,9 @@ upload them. Before packaging a new version, set it in `pyproject.toml` and move
 `Unreleased` changelog entries under it. Commit the reviewed source before sharing a
 release.
 
+Before tagging, compare the README images with the release build and recapture any that
+no longer match, following the [capture notes](docs/images/CAPTURE.md).
+
 To repeat packaging of an existing build without rebuilding, use
 `python3 -m app.package_release`. This refuses stale source companions.
 

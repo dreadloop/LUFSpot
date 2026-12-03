@@ -94,6 +94,10 @@ cases for safety changes.
 For a user-visible change, add one line under `## Unreleased` in `CHANGELOG.md` in
 the same commit.
 
+If a change alters anything shown in a README image (`docs/images/`), recapture that
+image in the same change following [docs/images/CAPTURE.md](docs/images/CAPTURE.md),
+or say in the handoff which image is now stale.
+
 ## Handoff
 
 Before handoff, inspect the exact diff and confirm that tests/builds created no
