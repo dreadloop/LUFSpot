@@ -471,6 +471,34 @@ def test_unusable_undo_information_is_refused(generate_mp3, tools, undo, message
     assert_untouched(path, before, C.restore_file(str(path), tools), message)
 
 
+def test_mp3gain_album_range_does_not_block_a_change(generate_mp3, tools, temp_dir):
+    path = generate_mp3("song.mp3", src_filter="volume=2", duration=1)
+    original = shutil.copyfile(path, temp_dir / "original.mp3")
+    tag = APEv2()
+    tag["MP3GAIN_ALBUM_MINMAX"] = "010,200"
+    tag["Title"] = "Song"
+    tag.save(path)
+    row = C.process_file(str(path), tools)
+    assert row["status"] in NORMALIZED, row
+    assert C.restore_file(str(path), tools)["status"] == "RESTORED"
+    assert C._decodes_identically(str(original), str(path), tools)
+    assert dict(APEv2(path)) == {"Title": "Song"}
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_ape_tag_at_the_start_is_refused_with_the_reason(generate_mp3, tools, operation):
+    path = generate_mp3("song.mp3", src_filter="volume=2", duration=1)
+    audio = path.read_bytes()
+    path.write_bytes(b"")
+    tag = APEv2()
+    tag["MP3GAIN_UNDO"] = "+003,+003,N"
+    tag.save(path)
+    path.write_bytes(path.read_bytes() + audio)
+    before = path.read_bytes()
+    change = C.process_file if operation == "normalize" else C.restore_file
+    assert_untouched(path, before, change(str(path), tools), "APE tag is at its start")
+
+
 def test_normalize_requires_an_undo_tag_in_the_candidate(ready):
     path, run = ready("normalize")
     before = path.read_bytes()

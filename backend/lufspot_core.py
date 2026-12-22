@@ -139,6 +139,7 @@ IGNORE_TAGS = {
     "encoded_by",
     "mp3gain_undo",
     "mp3gain_minmax",
+    "mp3gain_album_minmax",
     "replaygain_track_gain",
     "replaygain_track_peak",
     "replaygain_album_gain",
@@ -1255,6 +1256,15 @@ def _require_replaceable(real):
         raise ToolError("The file cannot be replaced. Check the permissions of the file and its folder.")
 
 
+def _require_supported_tags(real):
+    """Refuse an APE tag at the start of a file, which mp3rgain hides with a new tag at the end."""
+    if not MUTAGEN_AVAILABLE:
+        return
+    with open(real, "rb") as stream:
+        if _APEv2Data(stream).is_at_start:
+            raise ToolError("The file's APE tag is at its start, where LUFSpot cannot update it.")
+
+
 INPUT_CHANGED = "The file changed while LUFSpot was working on it, so it was not replaced. Analyze it again."
 
 
@@ -2139,6 +2149,7 @@ def process_file(src, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     real = a["_fingerprint"]["canonical_path"]
     try:
         _require_replaceable(real)
+        _require_supported_tags(real)
         with _work_folder(real, warn) as folder:
             candidate = os.path.join(folder, "candidate.mp3")
             apply_lossless_gain(real, candidate, plan.steps, tools)
@@ -2173,6 +2184,7 @@ def restore_file(src, tools, analysis_cache=None):
     try:
         real = os.path.realpath(src)
         _require_replaceable(real)
+        _require_supported_tags(real)
         undo = read_undo_steps(real)
         if undo is None:
             raise ToolError("The file has no undo information, so there is nothing to restore.")

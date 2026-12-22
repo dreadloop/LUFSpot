@@ -150,6 +150,7 @@ analysis, or you cancel, the original stays as it was.
 - A symbolic link stays in place. LUFSpot replaces the file it points to.
 - LUFSpot refuses locked and read-only files, and files with more than one hard link. The
   Status column gives the reason.
+- LUFSpot also refuses a file whose APE tag is at its start instead of its end.
 - LUFSpot does not replace a file unless the gain change recorded in it can be undone.
 
 ### Restore Original
@@ -161,7 +162,8 @@ repeated normalizations and changes made by other MP3 gain tools before LUFSpot.
 needs no analysis first and ignores the target.
 
 The command is unavailable when analysis finds nothing to undo. If another program
-removes the tag, LUFSpot cannot restore the file. Analyze a restored track before
+removes the tag, LUFSpot cannot restore the file. It also cannot restore a file that is
+too loud or too quiet to measure, and leaves that file unchanged. Analyze a restored track before
 normalizing it again.
 
 ### When a track is not changed

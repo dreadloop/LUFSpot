@@ -33,6 +33,8 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
   the decoded audio.
 - ReplayGain values in ID3 and APE tags now change with the gain, so ReplayGain players no
   longer play normalized tracks at the wrong level. **Restore Original** changes them back.
+- Tracks with MP3Gain's album range tag can be normalized. They were refused before.
+- A track with an APE tag at its start is still refused, but the message now says why.
 
 ### Removed
 
