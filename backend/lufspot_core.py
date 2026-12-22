@@ -21,7 +21,7 @@ Performance notes:
     for parallelism. Audio tools run outside the GIL, and the decoded sample
     comparison releases it inside Accelerate. Worker count is bounded to limit
     resource contention.
-  * _probe_all() consolidates format and metadata probes. Frame counts require
+  * _probe_all() reads every format detail in one call. Frame counts require
     separate probes during verification.
   * The re-encode check decodes full files at native sample rate using chunked
     streaming (64K-sample chunks) to compare every sample against the expected
@@ -190,16 +190,12 @@ class GainPlan:
 def resolve_status(
     plan: GainPlan,
     phase: Literal["preview", "apply"],
-    apply_ok: bool = True,
-    verify_ok: bool = True,
 ) -> str:
     """Map a GainPlan to a user-facing status code.
 
     Args:
         plan: The gain plan from choose_gain().
         phase: "preview" (dry-run) or "apply" (after processing).
-        apply_ok: Whether the gain application succeeded (apply phase only).
-        verify_ok: Whether post-apply verification succeeded (apply phase only).
 
     Returns:
         User-facing status string:
@@ -207,12 +203,6 @@ def resolve_status(
           Apply:   NORMALIZED, CAP_NORMALIZED, ALREADY_CAP_NORMAL, ALREADY_NORMAL
           Failure: FAILED
     """
-    if phase == "apply":
-        if not apply_ok:
-            return "FAILED"
-        if not verify_ok:
-            return "FAILED"
-
     if plan.internal_status == "ALREADY_OPTIMAL":
         return "NORMAL" if phase == "preview" else "ALREADY_NORMAL"
 
@@ -480,7 +470,7 @@ def _require_success(proc, operation):
 
 
 # ---------------------------------------------------------------------------
-# Unified probe -- single ffprobe call for all metadata needs
+# Unified probe -- single ffprobe call for all format details
 # ---------------------------------------------------------------------------
 
 def _safe_int(val):
@@ -502,11 +492,10 @@ def _round_half_away_from_zero(x):
 
 
 def _probe_all(path, tools):
-    """Return codec, sample rate, bitrate, duration, tags, and artwork presence."""
+    """Return codec, sample rate, bitrate, and duration."""
     cmd = [
         tools["ffprobe"], "-v", "error",
-        "-show_entries", "stream=codec_name,sample_rate,bit_rate,codec_type,disposition,attached_pic:format=duration:format_tags",
-        "-show_format",
+        "-show_entries", "stream=codec_name,sample_rate,bit_rate,codec_type:format=duration",
         "-of", "json", path,
     ]
     proc = _run(tools, cmd, operation="Audio probe")
@@ -517,19 +506,8 @@ def _probe_all(path, tools):
         data = json.loads(proc.stdout.decode("utf-8", "replace"))
     except json.JSONDecodeError as exc:
         raise ToolError("ffprobe returned invalid JSON: %s" % exc) from exc
-    streams = data.get("streams", [])
-    audio = None
-    has_artwork = False
-    for s in streams:
-        if s.get("codec_type") == "audio" and audio is None:
-            audio = s
-            disp = s.get("disposition", {})
-            if disp.get("attached_pic") == 1 or s.get("attached_pic") == 1:
-                has_artwork = True
-        elif s.get("codec_type") == "video":
-            has_artwork = True
+    audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
     fmt = data.get("format") or {}
-    fmt_tags = fmt.get("tags") or {}
     duration: float | None
     try:
         duration = float(str(fmt.get("duration")))
@@ -542,8 +520,6 @@ def _probe_all(path, tools):
         "sample_rate": _safe_int(audio.get("sample_rate")) if audio else None,
         "bit_rate": _safe_int(audio.get("bit_rate")) if audio else None,
         "duration": duration,
-        "tags": {k.lower(): v for k, v in fmt_tags.items()},
-        "has_artwork": has_artwork,
     }
 
 
@@ -605,17 +581,7 @@ def measure_true_peak(path, tools, mult=4, sr=None, duration=None):
     ffprobe call.
     """
     if sr is None:
-        cmd = [
-            tools["ffprobe"], "-v", "error",
-            "-show_entries", "stream=sample_rate",
-            "-select_streams", "a:0", "-of", "csv=p=0", path,
-        ]
-        proc = _run(tools, cmd, operation="Sample-rate probe")
-        _require_success(proc, "Sample-rate probe")
-        out = proc.stdout.decode().strip()
-        if not out:
-            raise ToolError("Could not read the sample rate.")
-        sr = int(out.splitlines()[0])
+        sr = _get_sample_rate(path, tools)
     osr = sr * mult
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-nostats", "-i", path,
@@ -853,7 +819,7 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
     # An unavailable peak cannot establish whether a boost is safe.
     # Reject any positive gain (boosting) to avoid massive unsafe amplification.
     # Attenuation still obeys the same per-pass MAX_STEPS cap as measured audio.
-    if true_peak_dbtp == float("-inf") or math.isinf(true_peak_dbtp):
+    if math.isinf(true_peak_dbtp):
         ideal = target_lufs - integrated_lufs
         warnings = []
         if ideal > 0:
@@ -898,22 +864,13 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
                         % (abs(desired), MAX_STEPS * STEP_DB))
         desired = -MAX_STEPS * STEP_DB
 
-    if desired <= 0:
-        # Attenuation (or no change). Attenuation can never violate the peak
-        # rule, so we simply pick the 1.5 dB step closest to the target.
+    if desired < 0:
+        # Attenuation can never violate the peak rule, so we simply pick the
+        # 1.5 dB step closest to the target. Beyond the no-change band that is
+        # always at least one step.
         # Use deterministic rounding (half-away-from-zero) to avoid banker's
         # rounding ambiguity at exact half-step boundaries.
         steps = _target_gain_steps(desired)
-        if steps == 0:
-            return GainPlan(
-                ideal_gain_db=ideal,
-                peak_limited_max_db=peak_limited_max,
-                steps=steps,
-                internal_status="ALREADY_OPTIMAL",
-                reason=("within %.2f dB of target; no gain step needed"
-                        % (STEP_DB / 2)),
-                warnings=warnings,
-            )
         return GainPlan(
             ideal_gain_db=ideal,
             peak_limited_max_db=peak_limited_max,
@@ -948,15 +905,6 @@ def choose_gain(integrated_lufs, true_peak_dbtp, target_lufs=TARGET_LUFS):
     desired_steps = _target_gain_steps(desired)
     steps = min(desired_steps, max_steps)
 
-    if steps <= 0:
-        return GainPlan(
-            ideal_gain_db=ideal,
-            peak_limited_max_db=peak_limited_max,
-            steps=steps,
-            internal_status="ALREADY_OPTIMAL",
-            reason="within %.2f dB of target; no gain step needed" % (STEP_DB / 2),
-            warnings=warnings,
-        )
     if desired_steps > max_steps:
         return GainPlan(
             ideal_gain_db=ideal,
@@ -2201,7 +2149,7 @@ def process_file(src, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     if plan.steps == 0:
         # Idempotent: do not rewrite the file unnecessarily.
         row["actual_mp3_gain_db"] = "+0.00"
-        row["status"] = resolve_status(plan, phase="apply", apply_ok=True, verify_ok=True)
+        row["status"] = resolve_status(plan, phase="apply")
         row["reason"] = plan.reason
         row["warnings"] = "; ".join(warn)
         return row

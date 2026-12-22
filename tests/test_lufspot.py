@@ -26,6 +26,7 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "backend"))
 import lufspot_core as C  # noqa: E402
+from mutagen.id3 import ID3  # noqa: E402
 
 
 def tools_available():
@@ -223,15 +224,14 @@ class TestIntegration(LUFSpotTestCase):
                         meta={"title": "Héllo Wörld 🎵",
                               "artist": "Artïst",
                               "album": "Albüm (Vol.1)"})
-        self.assertTrue(C._probe_all(src, self.tools)["has_artwork"])
+        artwork = ID3(src).getall("APIC")[0].data
         row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        self.assertTrue(C._probe_all(src, self.tools)["has_artwork"],
-                        "artwork must be preserved")
-        tags = C._probe_all(src, self.tools)["tags"]
-        self.assertEqual(tags.get("title"), "Héllo Wörld 🎵")
-        self.assertEqual(tags.get("artist"), "Artïst")
-        self.assertEqual(tags.get("album"), "Albüm (Vol.1)")
+        self.assertEqual(ID3(src).getall("APIC")[0].data, artwork, "artwork must be preserved")
+        tags = ID3(src)
+        self.assertEqual(str(tags["TIT2"]), "Héllo Wörld 🎵")
+        self.assertEqual(str(tags["TPE1"]), "Artïst")
+        self.assertEqual(str(tags["TALB"]), "Albüm (Vol.1)")
 
     def test_mp3gain_preprocessed_delta(self):
         # Simulate a file previously modified by MP3Gain (mp3rgain -g).
@@ -623,10 +623,10 @@ class TestEdgeCases(LUFSpotTestCase):
                         meta={"title": "测试歌曲", "artist": "アーティスト", "album": "앨범"})
         row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        tags = C._probe_all(src, self.tools)["tags"]
-        self.assertEqual(tags.get("title"), "测试歌曲")
-        self.assertEqual(tags.get("artist"), "アーティスト")
-        self.assertEqual(tags.get("album"), "앨범")
+        tags = ID3(src)
+        self.assertEqual(str(tags["TIT2"]), "测试歌曲")
+        self.assertEqual(str(tags["TPE1"]), "アーティスト")
+        self.assertEqual(str(tags["TALB"]), "앨범")
 
     def test_rtl_tags(self):
         """RTL (Right-to-Left) script tags should be preserved."""
@@ -634,9 +634,9 @@ class TestEdgeCases(LUFSpotTestCase):
                         meta={"title": "שיר בדיקה", "artist": "فنان"})
         row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        tags = C._probe_all(src, self.tools)["tags"]
-        self.assertEqual(tags.get("title"), "שיר בדיקה")
-        self.assertEqual(tags.get("artist"), "فنان")
+        tags = ID3(src)
+        self.assertEqual(str(tags["TIT2"]), "שיר בדיקה")
+        self.assertEqual(str(tags["TPE1"]), "فنان")
 
     def test_very_short_mp3(self):
         """Very short MP3 (< 1 second) should be handled gracefully."""

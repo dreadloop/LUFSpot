@@ -53,8 +53,14 @@ static void TestAlignmentGeometry(void) {
 @end
 @implementation UnreapedTask
 - (BOOL)isRunning { return YES; }
+- (int)processIdentifier { return 0; }
 - (void)terminate { self.terminateCalled = YES; }
 @end
+
+static void UseRequest(AppDelegate *app, NSString *operation, NSArray<NSString *> *paths) {
+    app.worker = [[LUFSpotWorker alloc] initWithRequest:@{@"operation": operation, @"paths": paths}];
+    app.worker.delegate = app;
+}
 
 @interface TestTable : LUFSpotTableView
 @end
@@ -72,16 +78,15 @@ static void TestAlignmentGeometry(void) {
 - (NSString *)mainWindowFrameAutosaveName { return nil; }
 - (NSString *)findPython { return @"/usr/bin/python3"; }
 - (NSString *)workerScript { return [NSString stringWithUTF8String:__FILE__]; }
-- (void)launchWorkerWithRequest:(NSDictionary *)request isDryRun:(BOOL)isDryRun {
+- (void)launchWorkerWithRequest:(NSDictionary *)request {
     self.capturedRequest = request;
-    self.activeOperation = request[@"operation"];
-    self.activeTaskIsDryRun = isDryRun;
-    self.activeRequestPaths = request[@"paths"];
-    self.activeRequestPathSet = [NSSet setWithArray:self.activeRequestPaths];
-    self.completedRequestPaths = [NSMutableSet set];
-    self.batchResultStatuses = [NSMutableDictionary dictionary];
-    self.unprocessedRequestPaths = nil;
+    UseRequest(self, request[@"operation"], request[@"paths"]);
     self.launchCount++;
+}
+- (void)handleFileDone:(NSDictionary *)dict {
+    // Tests deliver results directly, so record them as the worker would.
+    self.worker.statuses[dict[@"row"][@"input_path"]] = dict[@"row"][@"status"];
+    [super handleFileDone:dict];
 }
 - (void)commitImportedPaths:(NSArray<NSString *> *)paths {
     [super commitImportedPaths:paths];
@@ -111,8 +116,8 @@ static void TestAlignmentGeometry(void) {
     dispatch_semaphore_wait(self.releaseLookup, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 2));
     return @"/usr/bin/python3";
 }
-- (void)launchWorkerWithRequest:(NSDictionary *)request isDryRun:(BOOL)isDryRun python:(NSString *)py {
-    (void)request; (void)isDryRun; (void)py;
+- (void)launchWorkerWithRequest:(NSDictionary *)request python:(NSString *)py {
+    (void)request; (void)py;
     self.resolvedLaunches++;
 }
 @end
@@ -127,8 +132,8 @@ static void TestAlignmentGeometry(void) {
 @implementation TestNotificationObject
 @end
 
-// Only UI presentation and executable discovery are substituted. Streaming,
-// pipe draining, termination, cancellation and Normalize use AppDelegate itself.
+// Only UI presentation and executable discovery are substituted. Streaming, pipe
+// draining, termination, cancellation and Normalize use the app's own classes.
 @interface StreamDelegate : AppDelegate
 @property (nonatomic, copy) NSString *script;
 @property (nonatomic, copy) NSString *presentedError;
@@ -159,14 +164,11 @@ static void TestAlignmentGeometry(void) {
 }
 @end
 
-@interface FinalizationDelegate : AppDelegate
+@interface FinalizationWorker : LUFSpotWorker
 @property (nonatomic, assign) NSUInteger finalizations;
 @end
-@implementation FinalizationDelegate
-- (void)taskDidTerminate:(NSTask *)task {
-    (void)task;
-    self.finalizations++;
-}
+@implementation FinalizationWorker
+- (void)finish { self.finalizations++; }
 @end
 
 static NSData *EventData(NSDictionary *fields) {
@@ -188,87 +190,92 @@ static NSData *EventData(NSDictionary *fields) {
 
 static StreamDelegate *StreamApp(void) {
     StreamDelegate *app = [StreamDelegate new];
-    app.activeOperation = @"normalize";
-    app.taskOutputBuffer = [NSMutableData data];
     app.fileList = [NSMutableArray array];
     app.statusLabel = [NSTextField labelWithString:@""];
     app.showNotifications = NO;
     return app;
 }
 
-static void WaitForWorker(StreamDelegate *app) {
+static StreamDelegate *ParserApp(NSString *operation, NSArray<NSString *> *paths) {
+    StreamDelegate *app = StreamApp();
+    UseRequest(app, operation, paths);
+    return app;
+}
+
+static LUFSpotWorker *WaitForWorker(StreamDelegate *app) {
+    LUFSpotWorker *worker = app.worker;
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8];
     while (app.operationInProgress && deadline.timeIntervalSinceNow > 0) {
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        // Normalize finds Python before it creates the worker.
+        if (!worker) worker = app.worker;
     }
-    if (app.operationInProgress || app.activeTask) {
+    if (app.operationInProgress || app.worker) {
         fprintf(stderr, "Worker state: busy=%d running=%d terminated=%d stdoutEOF=%d stderrEOF=%d error=%s\n",
-            app.operationInProgress, app.activeTask.running, app.processTerminated, app.stdoutEOF, app.stderrEOF,
-            app.workerProtocolError.UTF8String ?: "none");
+            app.operationInProgress, worker.running, worker.processTerminated, worker.stdoutEOF, worker.stderrEOF,
+            worker.protocolError.UTF8String ?: "none");
     }
-    Check(!app.operationInProgress && !app.activeTask, @"stream worker finalized before deadline");
-    Check(app.processTerminated && app.stdoutEOF && app.stderrEOF, @"finalization waits for process and both pipe EOFs");
+    Check(!app.operationInProgress && !app.worker, @"stream worker finalized before deadline");
+    Check(worker.processTerminated && worker.stdoutEOF && worker.stderrEOF, @"finalization waits for process and both pipe EOFs");
+    return worker;
 }
 
 static void TestStreams(NSString *root) {
     for (NSUInteger state = 0; state < 8; state++) {
-        FinalizationDelegate *gate = [FinalizationDelegate new];
-        gate.terminatedTask = [NSTask new];
+        FinalizationWorker *gate = [[FinalizationWorker alloc] initWithRequest:@{}];
         gate.processTerminated = (state & 1) != 0;
         gate.stdoutEOF = (state & 2) != 0;
         gate.stderrEOF = (state & 4) != 0;
-        [gate finalizeTaskIfReady];
+        [gate finishIfReady];
         Check(gate.finalizations == (state == 7 ? 1U : 0U), @"each finalization prerequisite is required");
-        [gate finalizeTaskIfReady];
+        [gate finishIfReady];
         Check(gate.finalizations <= 1, @"finalization runs exactly once");
     }
     NSDictionary *result = @{@"type": @"result", @"summary": @"1 file processed"};
     NSData *data = EventData(result);
-    StreamDelegate *parser = StreamApp();
-    [parser.taskOutputBuffer appendData:[data subdataWithRange:NSMakeRange(0, data.length - 1)]];
-    [parser processBufferedOutput];
-    Check(!parser.terminalEventReceived, @"partial event waits for newline");
-    [parser.taskOutputBuffer appendData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
-    [parser processBufferedOutput];
-    Check(parser.terminalEventReceived && !parser.workerProtocolError, @"complete event accepted");
-    Check([parser.applySummary isEqual:@"1 file processed"], @"result summary retained");
+    StreamDelegate *parser = ParserApp(@"normalize", @[]);
+    [parser.worker.outputBuffer appendData:[data subdataWithRange:NSMakeRange(0, data.length - 1)]];
+    [parser.worker processBufferedOutput];
+    Check(!parser.worker.terminalEventReceived, @"partial event waits for newline");
+    [parser.worker.outputBuffer appendData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [parser.worker processBufferedOutput];
+    Check(parser.worker.terminalEventReceived && !parser.worker.protocolError, @"complete event accepted");
+    Check([parser.worker.summary isEqual:@"1 file processed"], @"result summary retained");
     for (NSDictionary *extra in @[@{@"type": @"result"}, @{@"type": @"progress"}, @{@"type": @"fatal_error"}]) {
-        StreamDelegate *duplicate = StreamApp();
-        [duplicate.taskOutputBuffer appendData:data];
-        [duplicate.taskOutputBuffer appendData:EventData(extra)];
-        [duplicate processBufferedOutput];
-        Check(duplicate.workerProtocolError.length > 0, @"events after terminal are rejected");
+        StreamDelegate *duplicate = ParserApp(@"normalize", @[]);
+        [duplicate.worker.outputBuffer appendData:data];
+        [duplicate.worker.outputBuffer appendData:EventData(extra)];
+        [duplicate.worker processBufferedOutput];
+        Check(duplicate.worker.protocolError.length > 0, @"events after terminal are rejected");
     }
     for (id badType in @[NSNull.null, @7, @{}]) {
-        StreamDelegate *bad = StreamApp();
-        [bad.taskOutputBuffer appendData:EventData(@{@"type": badType})];
-        [bad processBufferedOutput];
-        Check(bad.workerProtocolError.length > 0, @"non-string type fails without throwing");
+        StreamDelegate *bad = ParserApp(@"normalize", @[]);
+        [bad.worker.outputBuffer appendData:EventData(@{@"type": badType})];
+        [bad.worker processBufferedOutput];
+        Check(bad.worker.protocolError.length > 0, @"non-string type fails without throwing");
     }
     for (NSDictionary *fields in @[
         @{@"type": @"result", @"protocol_version": @2},
         @{@"type": @"result", @"operation": @"analyze"},
         @{@"type": @"file_done", @"row": @{@"input_path": @"relative.mp3"}}
     ]) {
-        StreamDelegate *bad = StreamApp();
-        [bad.taskOutputBuffer appendData:EventData(fields)];
-        [bad processBufferedOutput];
-        Check(bad.workerProtocolError.length > 0, @"invalid protocol envelope or file mapping rejected");
+        StreamDelegate *bad = ParserApp(@"normalize", @[]);
+        [bad.worker.outputBuffer appendData:EventData(fields)];
+        [bad.worker processBufferedOutput];
+        Check(bad.worker.protocolError.length > 0, @"invalid protocol envelope or file mapping rejected");
     }
     NSString *inside = [root stringByAppendingPathComponent:@"inside.mp3"];
     NSString *outside = [root stringByAppendingPathComponent:@"outside.mp3"];
     for (NSString *key in @[@"status", @"original_lufs", @"warnings", @"can_restore",
                            @"ideal_gain_db", @"peak_limited_max_gain_db", @"target_lufs"]) {
-        StreamDelegate *bad = StreamApp();
-        bad.activeRequestPathSet = [NSSet setWithObject:inside];
-        bad.completedRequestPaths = [NSMutableSet set];
+        StreamDelegate *bad = ParserApp(@"normalize", @[inside]);
         [bad.fileList addObject:[FileEntry withPath:inside]];
         [bad rebuildPathIndex];
         NSMutableDictionary *row = [@{@"input_path": inside, @"status": @"FAILED"} mutableCopy];
         row[key] = NSNull.null;
-        [bad.taskOutputBuffer appendData:EventData(@{@"type": @"file_done", @"row": row})];
-        [bad processBufferedOutput];
-        Check(bad.workerProtocolError.length && !bad.completedRequestPaths.count,
+        [bad.worker.outputBuffer appendData:EventData(@{@"type": @"file_done", @"row": row})];
+        [bad.worker processBufferedOutput];
+        Check(bad.worker.protocolError.length && !bad.worker.statuses.count,
             @"invalid row fields fail before entering UI state");
     }
     for (NSDictionary *invalid in @[
@@ -279,52 +286,42 @@ static void TestStreams(NSString *root) {
         @{@"operation": @"restore", @"row": @{@"status": @"RESTORED", @"can_restore": @"yes"}},
         @{@"operation": @"restore", @"row": @{@"status": @"RESTORED", @"can_restore": @1}}
     ]) {
-        StreamDelegate *bad = StreamApp();
-        bad.activeOperation = invalid[@"operation"];
-        bad.activeRequestPathSet = [NSSet setWithObject:inside];
-        bad.completedRequestPaths = [NSMutableSet set];
+        StreamDelegate *bad = ParserApp(invalid[@"operation"], @[inside]);
         [bad.fileList addObject:[FileEntry withPath:inside]];
         [bad rebuildPathIndex];
         NSMutableDictionary *row = [invalid[@"row"] mutableCopy];
         row[@"input_path"] = inside;
-        [bad.taskOutputBuffer appendData:EventData(@{@"type": @"file_done",
-            @"operation": bad.activeOperation, @"row": row})];
-        [bad processBufferedOutput];
-        Check(bad.workerProtocolError.length && !bad.completedRequestPaths.count,
+        [bad.worker.outputBuffer appendData:EventData(@{@"type": @"file_done",
+            @"operation": bad.worker.operation, @"row": row})];
+        [bad.worker processBufferedOutput];
+        Check(bad.worker.protocolError.length && !bad.worker.statuses.count,
             @"wrong-phase statuses and invalid restore availability fail before entering UI state");
     }
     for (NSDictionary *invalid in @[@{@"current": @"1"}, @{@"total": @0},
                                    @{@"current": @2}, @{@"status": NSNull.null}, @{@"status": @"done"}, @{@"file": @7}]) {
-        StreamDelegate *bad = StreamApp();
-        bad.activeRequestPathSet = [NSSet setWithObject:inside];
+        StreamDelegate *bad = ParserApp(@"normalize", @[inside]);
         NSMutableDictionary *progress = [@{@"type": @"progress", @"path": inside,
             @"current": @1, @"total": @1, @"status": @"processing"} mutableCopy];
         [progress addEntriesFromDictionary:invalid];
-        [bad.taskOutputBuffer appendData:EventData(progress)];
-        [bad processBufferedOutput];
-        Check(bad.workerProtocolError.length, @"malformed progress cannot crash or misreport completion");
+        [bad.worker.outputBuffer appendData:EventData(progress)];
+        [bad.worker processBufferedOutput];
+        Check(bad.worker.protocolError.length, @"malformed progress cannot crash or misreport completion");
     }
     for (NSDictionary *invalid in @[@{@"current": NSNull.null}, @{@"total": NSNull.null},
                                    @{@"current": @YES}, @{@"total": @0}, @{@"current": @2},
                                    @{@"current": @1.5}, @{@"total": @"1"}, @{@"total": @1e100}]) {
-        StreamDelegate *bad = StreamApp();
-        bad.activeRequestPathSet = [NSSet setWithObject:inside];
-        bad.completedRequestPaths = [NSMutableSet set];
+        StreamDelegate *bad = ParserApp(@"normalize", @[inside]);
         NSMutableDictionary *event = [@{@"type": @"file_done", @"current": @1, @"total": @1,
             @"row": @{@"input_path": inside, @"status": @"FAILED"}} mutableCopy];
         [event addEntriesFromDictionary:invalid];
-        [bad.taskOutputBuffer appendData:EventData(event)];
-        [bad processBufferedOutput];
-        Check(bad.workerProtocolError.length && !bad.completedRequestPaths.count,
+        [bad.worker.outputBuffer appendData:EventData(event)];
+        [bad.worker processBufferedOutput];
+        Check(bad.worker.protocolError.length && !bad.worker.statuses.count,
             @"invalid completion counters fail before changing UI state");
     }
     for (NSString *operation in @[@"analyze", @"normalize", @"restore"]) {
         for (NSString *type in @[@"progress", @"file_done"]) {
-            StreamDelegate *scoped = StreamApp();
-            scoped.activeTaskIsDryRun = [operation isEqual:@"analyze"];
-            scoped.activeOperation = operation;
-            scoped.activeRequestPathSet = [NSSet setWithObject:inside];
-            scoped.completedRequestPaths = [NSMutableSet set];
+            StreamDelegate *scoped = ParserApp(operation, @[inside]);
             FileEntry *entry = [FileEntry withPath:outside];
             entry.status = @"READY";
             [scoped.fileList addObject:entry];
@@ -334,50 +331,45 @@ static void TestStreams(NSString *root) {
                 @{@"type": type, @"row": @{@"input_path": outside, @"status": @"FAILED"}};
             NSMutableDictionary *scopedFields = [fields mutableCopy];
             scopedFields[@"operation"] = operation;
-            [scoped.taskOutputBuffer appendData:EventData(scopedFields)];
-            [scoped processBufferedOutput];
-            Check(scoped.workerProtocolError.length && [entry.status isEqual:@"READY"],
+            [scoped.worker.outputBuffer appendData:EventData(scopedFields)];
+            [scoped.worker processBufferedOutput];
+            Check(scoped.worker.protocolError.length && [entry.status isEqual:@"READY"],
                 @"out-of-request progress and results fail before changing another row");
         }
     }
-    StreamDelegate *missingResult = StreamApp();
-    missingResult.activeRequestPathSet = [NSSet setWithObject:inside];
-    missingResult.completedRequestPaths = [NSMutableSet set];
-    [missingResult.taskOutputBuffer appendData:data];
-    [missingResult processBufferedOutput];
-    Check(!missingResult.workerProtocolError.length && missingResult.terminalEventReceived &&
-        [missingResult.unprocessedRequestPaths containsObject:inside] &&
-        [missingResult.applySummary containsString:@"1 file was not processed"],
+    StreamDelegate *missingResult = ParserApp(@"normalize", @[inside]);
+    [missingResult.worker.outputBuffer appendData:data];
+    [missingResult.worker processBufferedOutput];
+    Check(!missingResult.worker.protocolError.length && missingResult.worker.terminalEventReceived &&
+        [missingResult.worker.unprocessedPaths isEqual:[NSSet setWithObject:inside]],
         @"a valid terminal reports collection omissions without a protocol error");
-    StreamDelegate *duplicateFile = StreamApp();
-    duplicateFile.activeRequestPathSet = [NSSet setWithObject:inside];
-    duplicateFile.completedRequestPaths = [NSMutableSet set];
+    StreamDelegate *duplicateFile = ParserApp(@"normalize", @[inside]);
     NSData *fileDone = EventData(@{@"type": @"file_done", @"row": @{@"input_path": inside, @"status": @"FAILED"}});
-    [duplicateFile.taskOutputBuffer appendData:fileDone];
-    [duplicateFile.taskOutputBuffer appendData:fileDone];
-    [duplicateFile processBufferedOutput];
-    Check(duplicateFile.workerProtocolError.length && duplicateFile.completedRequestPaths.count == 1,
+    [duplicateFile.worker.outputBuffer appendData:fileDone];
+    [duplicateFile.worker.outputBuffer appendData:fileDone];
+    [duplicateFile.worker processBufferedOutput];
+    Check(duplicateFile.worker.protocolError.length && duplicateFile.worker.statuses.count == 1,
         @"duplicate completion cannot count twice");
 
-    StreamDelegate *malformed = StreamApp();
-    [malformed.taskOutputBuffer appendData:[@"{bad json}\n" dataUsingEncoding:NSUTF8StringEncoding]];
-    [malformed processBufferedOutput];
-    Check(malformed.workerProtocolError.length > 0, @"malformed JSON rejected");
-    StreamDelegate *nullable = StreamApp();
-    [nullable.taskOutputBuffer appendData:EventData(@{@"type": @"result", @"summary": NSNull.null})];
-    [nullable processBufferedOutput];
-    Check(!nullable.applySummary, @"a non-string summary never reaches a string property");
-    StreamDelegate *invalid = StreamApp();
+    StreamDelegate *malformed = ParserApp(@"normalize", @[]);
+    [malformed.worker.outputBuffer appendData:[@"{bad json}\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [malformed.worker processBufferedOutput];
+    Check(malformed.worker.protocolError.length > 0, @"malformed JSON rejected");
+    StreamDelegate *nullable = ParserApp(@"normalize", @[]);
+    [nullable.worker.outputBuffer appendData:EventData(@{@"type": @"result", @"summary": NSNull.null})];
+    [nullable.worker processBufferedOutput];
+    Check(!nullable.worker.summary, @"a non-string summary never reaches a string property");
+    StreamDelegate *invalid = ParserApp(@"normalize", @[]);
     const unsigned char invalidBytes[] = {0xff, '\n'};
-    [invalid.taskOutputBuffer appendBytes:invalidBytes length:sizeof(invalidBytes)];
-    [invalid processBufferedOutput];
-    Check([invalid.workerProtocolError containsString:@"UTF-8"], @"invalid UTF-8 fails closed");
+    [invalid.worker.outputBuffer appendBytes:invalidBytes length:sizeof(invalidBytes)];
+    [invalid.worker processBufferedOutput];
+    Check([invalid.worker.protocolError containsString:@"UTF-8"], @"invalid UTF-8 fails closed");
 
     NSString *script = [root stringByAppendingPathComponent:@"stream-worker.sh"];
     StreamDelegate *launchFailure = StreamApp();
     launchFailure.script = script;
     [launchFailure setBusy:YES];
-    [launchFailure launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO
+    [launchFailure launchWorkerWithRequest:@{@"operation": @"normalize"}
         python:[root stringByAppendingPathComponent:@"missing-python"]];
     NSDate *launchDeadline = [NSDate dateWithTimeIntervalSinceNow:5];
     while (launchFailure.operationInProgress && launchDeadline.timeIntervalSinceNow > 0) {
@@ -385,7 +377,7 @@ static void TestStreams(NSString *root) {
             beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     }
     Check(launchFailure.presentedError.length && !launchFailure.operationInProgress &&
-        !launchFailure.activeTask && !launchFailure.taskOutputBuffer && !launchFailure.activeOperation,
+        !launchFailure.worker,
         @"launch failure closes the request pipe and releases operation state without throwing");
     for (NSString *error in @[@"", @"fixture failure"]) {
         NSString *event = [[NSString alloc] initWithData:EventData(@{@"type": @"fatal_error", @"error": error}) encoding:NSUTF8StringEncoding];
@@ -394,7 +386,7 @@ static void TestStreams(NSString *root) {
         StreamDelegate *fatal = StreamApp();
         fatal.script = script;
         [fatal setBusy:YES];
-        [fatal launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+        [fatal launchWorkerWithRequest:@{@"operation": @"normalize"} python:@"/bin/sh"];
         WaitForWorker(fatal);
         Check(fatal.presentedError.length && !fatal.presentedResult, @"even an empty fatal message cannot report success");
     }
@@ -405,7 +397,7 @@ static void TestStreams(NSString *root) {
     StreamDelegate *badExit = StreamApp();
     badExit.script = script;
     [badExit setBusy:YES];
-    [badExit launchWorkerWithRequest:@{@"operation": @"analyze"} isDryRun:YES python:@"/bin/sh"];
+    [badExit launchWorkerWithRequest:@{@"operation": @"analyze"} python:@"/bin/sh"];
     WaitForWorker(badExit);
     Check(badExit.presentedError.length && !badExit.completionNotice,
         @"analysis completion waits for a consistent process exit");
@@ -418,7 +410,7 @@ static void TestStreams(NSString *root) {
             StreamDelegate *app = StreamApp();
             app.script = script;
             [app setBusy:YES];
-            [app launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+            [app launchWorkerWithRequest:@{@"operation": @"normalize"} python:@"/bin/sh"];
             WaitForWorker(app);
             BOOL success = [type isEqual:@"result"] && (exitCode.intValue == 0 || exitCode.intValue == 2);
             Check((app.presentedResult != nil) == success, @"result and exit status must agree");
@@ -432,7 +424,7 @@ static void TestStreams(NSString *root) {
         StreamDelegate *app = StreamApp();
         app.script = script;
         [app setBusy:YES];
-        [app launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+        [app launchWorkerWithRequest:@{@"operation": @"normalize"} python:@"/bin/sh"];
         WaitForWorker(app);
         Check(app.presentedError.length > 0 && !app.presentedResult, @"missing or incomplete terminal cannot succeed");
     }
@@ -461,7 +453,7 @@ static void TestStreams(NSString *root) {
             [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n%@", done, fatal, ending]
                 writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
             [partial setBusy:YES];
-            [partial launchWorkerWithRequest:@{@"operation": @"normalize", @"paths": @[input, unfinished]} isDryRun:NO python:@"/bin/sh"];
+            [partial launchWorkerWithRequest:@{@"operation": @"normalize", @"paths": @[input, unfinished]} python:@"/bin/sh"];
             WaitForWorker(partial);
             Check(partial.presentedError.length > 0 && !partial.presentedResult, @"partial failure remains an error");
             Check(!partial.fileList[1].status.length && !partial.fileList[1].analyzed &&
@@ -493,7 +485,7 @@ static void TestStreams(NSString *root) {
         [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n%@", done, fatal, ending]
             writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
         [partial setBusy:YES];
-        [partial launchWorkerWithRequest:@{@"operation": @"analyze", @"paths": @[input, unfinished]} isDryRun:YES python:@"/bin/sh"];
+        [partial launchWorkerWithRequest:@{@"operation": @"analyze", @"paths": @[input, unfinished]} python:@"/bin/sh"];
         WaitForWorker(partial);
         Check(partial.presentedError.length > 0 && [partial.fileList[0].status isEqual:@"CAP_READY"] &&
             !partial.fileList[1].status.length && !partial.fileList[1].analyzed &&
@@ -537,8 +529,8 @@ static void TestStreams(NSString *root) {
     StreamDelegate *cancel = StreamApp();
     cancel.script = script;
     [cancel setBusy:YES];
-    [cancel launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
-    NSTask *task = cancel.activeTask;
+    [cancel launchWorkerWithRequest:@{@"operation": @"normalize"} python:@"/bin/sh"];
+    NSTask *task = cancel.worker.task;
     [cancel cancelTask:nil];
     WaitForWorker(cancel);
     Check(cancel.didCancel && !cancel.presentedResult && !cancel.presentedError && !task.running,
@@ -550,12 +542,12 @@ static void TestStreams(NSString *root) {
     StreamDelegate *stubborn = StreamApp();
     stubborn.script = script;
     [stubborn setBusy:YES];
-    [stubborn launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+    [stubborn launchWorkerWithRequest:@{@"operation": @"normalize"} python:@"/bin/sh"];
     NSDate *readyDeadline = [NSDate dateWithTimeIntervalSinceNow:2];
     while (![[NSFileManager defaultManager] fileExistsAtPath:readyPath] && readyDeadline.timeIntervalSinceNow > 0)
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     Check([[NSFileManager defaultManager] fileExistsAtPath:readyPath], @"stubborn worker installed its signal handler");
-    NSTask *stubbornTask = stubborn.activeTask;
+    NSTask *stubbornTask = stubborn.worker.task;
     [stubborn cancelTask:nil];
     WaitForWorker(stubborn);
     Check(stubborn.didCancel && !stubborn.presentedError && !stubbornTask.running &&
@@ -567,7 +559,7 @@ static void TestStreams(NSString *root) {
     StreamDelegate *orphan = StreamApp();
     orphan.script = script;
     [orphan setBusy:YES];
-    [orphan launchWorkerWithRequest:@{@"operation": @"normalize"} isDryRun:NO python:@"/bin/sh"];
+    [orphan launchWorkerWithRequest:@{@"operation": @"normalize"} python:@"/bin/sh"];
     WaitForWorker(orphan);
     Check([orphan.presentedError containsString:@"pipes did not close"], @"inherited pipes cannot hang finalization");
     NSString *pidText = [NSString stringWithContentsOfFile:orphanPID encoding:NSUTF8StringEncoding error:nil];
@@ -580,30 +572,26 @@ static void TestStreams(NSString *root) {
     blocked.script = script;
     [blocked setBusy:YES];
     NSString *padding = [@"x" stringByPaddingToLength:1024 * 1024 withString:@"x" startingAtIndex:0];
-    [blocked launchWorkerWithRequest:@{@"operation": @"normalize", @"padding": padding} isDryRun:NO python:@"/bin/sh"];
-    Check(blocked.activeTask.running, @"launch returns while the worker is alive and not reading its full stdin pipe");
+    [blocked launchWorkerWithRequest:@{@"operation": @"normalize", @"padding": padding} python:@"/bin/sh"];
+    Check(blocked.worker.running, @"launch returns while the worker is alive and not reading its full stdin pipe");
     [blocked cancelTask:nil];
     WaitForWorker(blocked);
     Check(blocked.didCancel && !blocked.presentedResult && !blocked.presentedError,
         @"cancellation interrupts a worker before it reads its request without a pipe error alert");
 
-    StreamDelegate *race = StreamApp();
+    StreamDelegate *race = ParserApp(@"normalize", @[]);
     UnreapedTask *unreaped = [UnreapedTask new];
-    race.activeTask = unreaped;
-    NSUInteger generation = race.workerLaunchGeneration;
+    race.worker.task = unreaped;
     [race cancelTask:nil];
-    [race handleWorkerRequestWriteError:@"broken pipe" task:unreaped generation:generation];
-    Check(unreaped.terminateCalled && unreaped.running && !race.workerProtocolError,
+    [race.worker handleRequestWriteError:@"broken pipe"];
+    Check(unreaped.terminateCalled && race.worker.running && !race.worker.protocolError,
         @"cancel intent suppresses a write error even before NSTask reaps the child");
-    race.terminationPending = YES;
-    [race handleWorkerRequestWriteError:@"broken pipe" task:unreaped generation:race.workerLaunchGeneration];
-    Check(!race.workerProtocolError, @"quit intent suppresses a write error from its terminating worker");
-    race.terminationPending = NO;
+    UseRequest(race, @"normalize", @[]);
     unreaped.terminateCalled = NO;
-    [race handleWorkerRequestWriteError:@"broken pipe" task:unreaped generation:race.workerLaunchGeneration];
-    Check([race.workerProtocolError isEqual:@"broken pipe"] && unreaped.terminateCalled,
+    race.worker.task = unreaped;
+    [race.worker handleRequestWriteError:@"broken pipe"];
+    Check([race.worker.protocolError isEqual:@"broken pipe"] && unreaped.terminateCalled,
         @"a current uncancelled request write failure still terminates and reports its worker");
-    race.activeTask = nil;
 }
 
 static void SaveWindowImage(TestDelegate *app, NSString *path) {
@@ -667,9 +655,9 @@ static void TestOmittedRequests(NSString *root) {
             [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n", done, terminal]
                 writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
             [app setBusy:YES];
-            [app launchWorkerWithRequest:@{@"operation": operation, @"paths": paths} isDryRun:analyze python:@"/bin/sh"];
-            WaitForWorker(app);
-            Check(!app.presentedError && app.terminalEventReceived && !app.fileList[1].status.length &&
+            [app launchWorkerWithRequest:@{@"operation": operation, @"paths": paths} python:@"/bin/sh"];
+            LUFSpotWorker *worker = WaitForWorker(app);
+            Check(!app.presentedError && worker.terminalEventReceived && !app.fileList[1].status.length &&
                 !app.fileList[1].analyzed && [app.fileList[1].reason containsString:@"before retrying"] &&
                 [app.fileList[2].status isEqual:@"READY"],
                 @"all-excluded and mixed batches finish without a backend error and keep only processed rows eligible");
@@ -698,12 +686,7 @@ static NSData *StartData(NSString *operation, id path) {
 static StreamDelegate *ProcessingApp(NSString *operation, NSArray<NSString *> *paths) {
     StreamDelegate *app = StreamApp();
     [app buildWindow];
-    app.activeOperation = operation;
-    app.activeTaskIsDryRun = [operation isEqual:@"analyze"];
-    app.activeRequestPaths = paths;
-    app.activeRequestPathSet = [NSSet setWithArray:paths];
-    app.startedRequestPaths = [NSMutableSet set];
-    app.completedRequestPaths = [NSMutableSet set];
+    UseRequest(app, operation, paths);
     for (NSString *path in paths) {
         FileEntry *entry = [FileEntry withPath:path];
         entry.status = @"READY";
@@ -732,9 +715,9 @@ static void TestProcessingRows(NSString *root) {
         [app updateFilteredFileList];
         [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
         NSArray *order = [app.filteredFileList copy];
-        for (NSUInteger i = 0; i < 2; i++) [app.taskOutputBuffer appendData:StartData(operation, paths[i])];
-        [app processBufferedOutput];
-        Check(!app.workerProtocolError && [ShownStatus(app, 0) isEqual:@"Processing"] &&
+        for (NSUInteger i = 0; i < 2; i++) [app.worker.outputBuffer appendData:StartData(operation, paths[i])];
+        [app.worker processBufferedOutput];
+        Check(!app.worker.protocolError && [ShownStatus(app, 0) isEqual:@"Processing"] &&
             [ShownStatus(app, 1) isEqual:@"Processing"] && [ShownStatus(app, 2) isEqual:waiting],
             @"every started row shows Processing and waiting rows keep their appearance");
         NSTableColumn *status = [app.tableView tableColumnWithIdentifier:@"status"];
@@ -757,12 +740,12 @@ static void TestProcessingRows(NSString *root) {
             [app.tableView.selectedRowIndexes isEqual:[NSIndexSet indexSetWithIndex:1]],
             @"started rows stay in the Ready filter with their order and selection");
 
-        [app.taskOutputBuffer appendData:EventData(@{@"type": @"file_done", @"operation": operation,
+        [app.worker.outputBuffer appendData:EventData(@{@"type": @"file_done", @"operation": operation,
             @"current": @1, @"total": @4, @"row": @{@"input_path": paths[0],
                 @"status": analyze ? @"CAP_READY" : restore ? @"RESTORED" : @"NORMALIZED"}})];
-        [app processBufferedOutput];
+        [app.worker processBufferedOutput];
         NSString *finished = analyze ? @"Ready (peak-limited)" : restore ? @"Restored" : @"Normalized";
-        Check(!app.workerProtocolError && [ShownStatus(app, 0) isEqual:finished] &&
+        Check(!app.worker.protocolError && [ShownStatus(app, 0) isEqual:finished] &&
             [ShownStatus(app, 1) isEqual:@"Processing"] && app.progressBar.doubleValue == 0.25 &&
             [app.filteredFileList isEqual:order] &&
             [app.tableView.selectedRowIndexes isEqual:[NSIndexSet indexSetWithIndex:1]],
@@ -785,11 +768,11 @@ static void TestProcessingRows(NSString *root) {
             @[StartData(operation, NSNull.null)]]) {
             StreamDelegate *bad = ProcessingApp(operation, paths);
             for (NSData *event in events) {
-                Check(!bad.workerProtocolError, @"only the last event of each sequence is invalid");
-                [bad.taskOutputBuffer appendData:event];
-                [bad processBufferedOutput];
+                Check(!bad.worker.protocolError, @"only the last event of each sequence is invalid");
+                [bad.worker.outputBuffer appendData:event];
+                [bad.worker processBufferedOutput];
             }
-            Check(bad.workerProtocolError.length > 0,
+            Check(bad.worker.protocolError.length > 0,
                 @"duplicate, late, unknown and malformed starts are protocol errors");
         }
 
@@ -802,11 +785,12 @@ static void TestProcessingRows(NSString *root) {
         for (NSArray<NSString *> *ending in @[@[@"", @"kill -KILL $$"], @[fatal, @"exit 1"],
                                              @[omitted, @"exit 0"], @[@"", @"exec sleep 30"]]) {
             StreamDelegate *run = ProcessingApp(operation, paths);
+            run.worker = nil;
             run.script = script;
             [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@EVENT\nsleep 0.2\ncat <<'EVENT'\n%@EVENT\n%@\n",
                 started, ending[0], ending[1]] writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
             [run setBusy:YES];
-            [run launchWorkerWithRequest:@{@"operation": operation, @"paths": paths} isDryRun:analyze python:@"/bin/sh"];
+            [run launchWorkerWithRequest:@{@"operation": operation, @"paths": paths} python:@"/bin/sh"];
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
             while (!run.fileList[0].processing && run.operationInProgress && deadline.timeIntervalSinceNow > 0)
                 [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
@@ -825,8 +809,10 @@ static void TestProcessingRows(NSString *root) {
     }
 }
 
+// A path keeps test preferences in the temporary folder. Removing a named domain
+// still leaves an empty file in the user's Preferences folder.
 static void TestTargets(NSString *root) {
-    NSString *suite = [@"LUFSpotTargetTests." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *suite = [root stringByAppendingPathComponent:@"LUFSpotTargetTests"];
     NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
     TestDelegate *app = [TestDelegate new];
     app.targetDefaults = defaults;
@@ -1019,7 +1005,7 @@ static void TestTargets(NSString *root) {
 
 static NSDictionary *TestAnalysisSelected(NSString *root) {
     TestDelegate *app = [TestDelegate new];
-    NSString *suite = [@"LUFSpotAnalysisSelection." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *suite = [root stringByAppendingPathComponent:@"LUFSpotAnalysisSelection"];
     app.targetDefaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
     [app buildWindow];
     app.targetField.stringValue = @"18.5";
@@ -1163,7 +1149,7 @@ static NSDictionary *TestAnalysisSelected(NSString *root) {
 
 static NSDictionary *TestSelected(NSString *root) {
     TestDelegate *app = [TestDelegate new];
-    NSString *suite = [@"LUFSpotSelectedTests." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *suite = [root stringByAppendingPathComponent:@"LUFSpotSelectedTests"];
     app.targetDefaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
     [app buildWindow];
     app.targetField.stringValue = @"18.5";
@@ -1281,11 +1267,7 @@ static NSDictionary *TestSelected(NSString *root) {
     // Interrupted requested rows lose readiness; untouched rows can continue.
     app.fileList[1].status = @"CAP_READY";
     app.fileList[4].status = @"READY";
-    app.activeRequestPaths = @[first, app.fileList[1].path];
-    app.activeRequestPathSet = [NSSet setWithArray:app.activeRequestPaths];
-    app.completedRequestPaths = [NSMutableSet set];
-    app.activeTaskIsDryRun = NO;
-    app.activeOperation = @"normalize";
+    UseRequest(app, @"normalize", @[first, app.fileList[1].path]);
     [app handleFileDone:@{@"row": @{@"input_path": first, @"status": @"NORMALIZED"}}];
     [app cancelCompleted];
     [app setBusy:NO];
@@ -1545,16 +1527,15 @@ static void TestCopyPresentation(NSString *root) {
     app.dryRunDone = YES;
     [app updateStatusForCount];
     Check([app.statusLabel.stringValue isEqual:@"1 file. 1 unable to boost"], @"whole-list summary omits zero groups and avoids a safety claim");
-    app.activeTaskIsDryRun = YES;
+    UseRequest(app, @"analyze", @[entry.path]);
     [app handleProgressLine:@{@"current": @1, @"total": @2, @"file": @"completed.mp3"}];
     Check([app.statusLabel.stringValue isEqual:@"Analyzed 1 of 2: completed.mp3"], @"analysis progress reports completed work");
-    app.activeTaskIsDryRun = NO;
+    UseRequest(app, @"normalize", @[entry.path]);
     [app handleProgressLine:@{@"current": @1, @"total": @2, @"file": @"completed.mp3"}];
     Check([app.statusLabel.stringValue hasPrefix:@"Processed 1 of 2:"], @"normalization progress reports completed work");
-    app.unprocessedRequestPaths = [NSSet setWithObject:entry.path];
+    app.worker.unprocessedPaths = [NSSet setWithObject:entry.path];
     Check([[app unprocessedBatchSummary] hasPrefix:@"1 file was not processed."], @"unprocessed summary uses singular grammar");
-    app.activeRequestPaths = @[entry.path];
-    app.batchResultStatuses = [NSMutableDictionary dictionaryWithObject:@"FAILED" forKey:entry.path];
+    app.worker.statuses[entry.path] = @"FAILED";
     UNNotificationContent *notice = [app analysisCompletionNotificationContent];
     Check([notice.title isEqual:@"Analysis finished with errors"] && [notice.body isEqual:@"1 file: 1 failed"],
         @"analysis notification names failures and uses contextual counts");
@@ -1631,7 +1612,7 @@ static void TestCopyPresentation(NSString *root) {
 
 static NSDictionary *TestRestore(NSString *root) {
     TestDelegate *app = [TestDelegate new];
-    NSString *suite = [@"LUFSpotRestoreTests." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *suite = [root stringByAppendingPathComponent:@"LUFSpotRestoreTests"];
     app.targetDefaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
     [app buildWindow];
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
@@ -1681,7 +1662,7 @@ static NSDictionary *TestRestore(NSString *root) {
     Check(!app.window.attachedSheet && [app validateMenuItem:restore], @"Restore Original returns when the sheet closes");
     [NSApp sendAction:restore.action to:restore.target ?: app from:restore];
     Check([app.capturedRequest[@"operation"] isEqual:@"restore"] && !app.capturedRequest[@"target_lufs"] &&
-        [app.capturedRequest[@"paths"] isEqual:@[paths[0], paths[2]]] && !app.activeTaskIsDryRun,
+        [app.capturedRequest[@"paths"] isEqual:@[paths[0], paths[2]]] && !app.worker.analyzing,
         @"restore requests only restorable selected files and no target");
     Check(![app validateMenuItem:restore] && [app.statusLabel.stringValue isEqual:@"Restoring files…"],
         @"a running restore blocks another one");
@@ -1726,7 +1707,7 @@ static NSDictionary *TestRestore(NSString *root) {
         !app.fileList[3].status.length && !app.fileList[3].nothingToRestore &&
         [app.fileList[3].reason isEqual:@"Try restoring this track again."],
         @"cancelling a restore reports finished files and invalidates the rest");
-    app.unprocessedRequestPaths = [NSMutableSet setWithObject:paths[3]];
+    app.worker.unprocessedPaths = [NSSet setWithObject:paths[3]];
     Check([[app unprocessedBatchSummary] isEqual:@"1 file was not processed. Try restoring again."],
         @"an incomplete restore does not ask for analysis");
     [app.targetDefaults removePersistentDomainForName:suite];
@@ -1919,7 +1900,7 @@ int main(int argc, const char *argv[]) {
         DelayedLaunchDelegate *delayed = [DelayedLaunchDelegate new];
         delayed.lookupStarted = dispatch_semaphore_create(0);
         delayed.releaseLookup = dispatch_semaphore_create(0);
-        [delayed launchWorkerWithRequest:LUFSpotDependencyRequest() isDryRun:YES];
+        [delayed launchWorkerWithRequest:LUFSpotDependencyRequest()];
         Check(dispatch_semaphore_wait(delayed.lookupStarted, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0,
               @"Python discovery runs off the main thread");
         Check(delayed.operationInProgress, @"discovery reserves the operation");
@@ -1934,7 +1915,7 @@ int main(int argc, const char *argv[]) {
         DelayedLaunchDelegate *quitting = [DelayedLaunchDelegate new];
         quitting.lookupStarted = dispatch_semaphore_create(0);
         quitting.releaseLookup = dispatch_semaphore_create(0);
-        [quitting launchWorkerWithRequest:LUFSpotDependencyRequest() isDryRun:YES];
+        [quitting launchWorkerWithRequest:LUFSpotDependencyRequest()];
         Check(dispatch_semaphore_wait(quitting.lookupStarted, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0,
               @"quit test reaches Python discovery");
         Check([quitting applicationShouldTerminate:NSApp] == NSTerminateNow,
@@ -2015,18 +1996,16 @@ int main(int argc, const char *argv[]) {
         [app performDryRun:nil];
         Check([app.capturedRequest[@"paths"] containsObject:path], @"Analyze revalidates successful input");
 
-        app.activeTask = [NSTask new];
+        [app setBusy:YES];
         NSUInteger oldCount = app.fileList.count;
         [app addFiles:@[[root stringByAppendingPathComponent:@"rejected.mp3"]]];
         Check(app.fileList.count == oldCount, @"busy import rejected");
         NSMenuItem *addItem = [[NSMenuItem alloc] initWithTitle:@"Add" action:@selector(addMoreFiles:) keyEquivalent:@""];
         Check(![app validateMenuItem:addItem], @"busy File menu disabled");
-        [app setBusy:YES];
         Check(!app.reviewModeView.acceptsImports, @"busy drag disabled");
         NSString *late = [root stringByAppendingPathComponent:@"late.mp3"];
         [app commitImportedPaths:@[late]];
         Check(app.fileList.count == oldCount && app.deferredImports.count == 1, @"late import deferred");
-        app.activeTask = nil;
         [app setBusy:NO];
         [app drainDeferredImports];
         Check(app.fileList.count == oldCount + 1 && app.deferredImports.count == 0, @"late import applied after finalization");
@@ -2042,7 +2021,7 @@ int main(int argc, const char *argv[]) {
         [app performApply:nil];
         Check(app.launchCount == launches, @"request preparation blocks duplicate Normalize");
         [app setBusy:NO];
-        app.activeTaskIsDryRun = NO;
+        UseRequest(app, @"normalize", @[path]);
         [app handleFileDone:@{@"row": @{@"input_path": path, @"status": @"NORMALIZED",
             @"actual_mp3_gain_db": @"-3.00",
             @"original_lufs": @"-11.00", @"original_tp": @"-0.50",

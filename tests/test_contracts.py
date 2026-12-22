@@ -271,7 +271,6 @@ def test_closing_decode_generator_terminates_child(tmp_path):
 def test_verify_verdict_includes_every_structural_check():
     original_probe = {
         "codec": "mp3", "sample_rate": 44100, "bit_rate": 192000,
-        "tags": {}, "has_artwork": False,
     }
     result_probe = dict(original_probe, sample_rate=48000)
     analyzed = {
@@ -616,7 +615,7 @@ def test_appkit_uses_private_worker_protocol_without_temp_cache_bridge():
 def test_appkit_quit_and_nonblocking_finalizer_contracts():
     source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
     quit_handler = source.split("- (NSApplicationTerminateReply)applicationShouldTerminate:", 1)[1].split("#pragma mark", 1)[0]
-    finalizer = source.split("- (void)taskDidTerminate:", 1)[1].split("\n- (void)", 1)[0]
+    finalizer = source.split("- (void)workerDidFinish:(LUFSpotWorker *)worker {", 1)[1].split("\n- (void)", 1)[0]
     assert "return NSTerminateLater;" in quit_handler
     assert "self.terminationPending = YES;" in quit_handler
     assert "replyToApplicationShouldTerminate:YES" in finalizer
