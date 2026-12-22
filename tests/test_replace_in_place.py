@@ -512,6 +512,45 @@ def test_a_clamped_change_is_not_reversible_despite_its_tag(generate_mp3, tools,
         C._require_reversible(str(louder), str(candidate), 30, str(temp_dir), tools)
 
 
+def write_tone(path, tools, volume, frequency=60, delay=""):
+    subprocess.run([tools["ffmpeg"], "-v", "error", "-f", "lavfi", "-i",
+                    f"aevalsrc=0.5*sin(2*PI*{frequency}*t)|0.5*sin(2*PI*{frequency}*t):s=44100:d=3",
+                    "-af", f"volume={volume}{delay}", "-c:a", "libmp3lame", "-b:a", "320k", str(path)], check=True)
+
+
+@pytest.mark.parametrize("volume,target,delay", [
+    (6, -5, ""), (6, -5, ",adelay=1000:all=1"), (0.003, -14, ""),
+], ids=["loud", "loud-after-silence", "quiet"])
+def test_decoder_rounding_does_not_block_a_correct_change(tools, temp_dir, volume, target, delay):
+    path, changed = temp_dir / "song.mp3", temp_dir / "changed.mp3"
+    write_tone(path, tools, volume, delay=delay)
+    original = path.read_bytes()
+    row = C.process_file(str(path), tools, target_lufs=target)
+    assert row["status"] in NORMALIZED, row
+    changed.write_bytes(path.read_bytes())
+    assert C.restore_file(str(path), tools)["status"] == "RESTORED"
+    assert path.read_bytes() == original
+    # The strict comparison alone would have refused this change.
+    assert C.no_reencode_detected(str(path), str(changed), float(row["actual_mp3_gain_db"]), tools) is False
+
+
+def test_normalize_refuses_a_quiet_reencode_that_sounds_the_same(tools, temp_dir):
+    path = temp_dir / "song.mp3"
+    write_tone(path, tools, 0.003)
+    before = path.read_bytes()
+    gain_tool = C._run_gain_tool
+
+    def reencode(src, dst, arguments, tools):
+        if arguments[0] == "-g":
+            subprocess.run([tools["ffmpeg"], "-v", "error", "-y", "-i", src, "-c:a", "libmp3lame",
+                            "-b:a", "320k", dst + ".new.mp3"], check=True)
+            src = dst + ".new.mp3"
+        gain_tool(src, dst, arguments, tools)
+
+    with patch.object(C, "_run_gain_tool", side_effect=reencode):
+        assert_untouched(path, before, C.process_file(str(path), tools, target_lufs=-30), "could not be undone later")
+
+
 def test_normalize_keeps_an_earlier_gain_history(generate_mp3, tools, temp_dir):
     original = generate_mp3("original.mp3", src_filter="volume=2", duration=1)
     path = temp_dir / "song.mp3"
@@ -565,3 +604,16 @@ def test_preview_reports_whether_a_file_can_be_restored(generate_mp3, tools, tem
     C.apply_lossless_gain(str(path), str(changed), 1, tools)
     shutil.move(changed, path)
     assert C.preview_file(str(path), tools)["can_restore"] is True
+
+
+def test_exact_comparison_scales_its_deadline_with_the_track(tools):
+    """A fixed deadline would refuse long tracks on a slow Mac."""
+    durations = []
+
+    def decode(path, tools, duration=None):
+        durations.append(duration)
+        yield b"\0" * 4
+
+    with patch.object(C, "_get_sample_rate", return_value=44100), patch.object(C, "_decode_raw_stream", side_effect=decode):
+        assert C._decodes_identically("a", "b", tools, 7200)
+    assert durations == [7200, 7200]

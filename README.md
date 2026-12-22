@@ -205,7 +205,8 @@ safe to delete when LUFSpot is not running. Imports skip these folders.
   checks the original's size, modified date, and SHA-256 hash again.
 - Failed tool exits, decoding errors, and empty or non-finite decoded signals
   fail verification. Sample correspondence uses the exact MP3 multiplier with
-  a small absolute and relative numerical tolerance.
+  a small absolute and relative numerical tolerance. The undo check above rules out
+  re-encoding, so this tolerance allows for decoder rounding on loud audio.
 - Restore Original compares exactly. It applies the undone change again to the
   restored version and requires the current file's decoded audio back.
 - Metadata verification includes ID3 frames, unknown ID3 frame data, ID3v1,

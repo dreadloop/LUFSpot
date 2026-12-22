@@ -103,6 +103,10 @@ TP_TOL_DB = 0.30             # tolerance for the expected peak reduction on atte
 # Absolute tolerance for per-sample difference after gain scaling.
 REENCODE_ABS_TOL = 1e-6
 REENCODE_REL_TOL = 1e-4
+# Decoder rounding grows with the level, so REENCODE_ABS_TOL refuses correct changes
+# to loud tracks and large boosts. This limit also accepts some re-encoded audio. Use
+# it only where _require_reversible() must also pass, which rules out a re-encode.
+REVERSIBLE_ABS_TOL = 1e-5
 REENCODE_CHUNK_SAMPLES = 65536
 
 # Bitrate verification: gain changes must preserve bitrate and frame count.
@@ -1033,7 +1037,7 @@ def can_restore(path):
     return undo is not None and undo[0] == undo[1] != 0
 
 
-def _require_reversible(real, candidate, steps, folder, tools):
+def _require_reversible(real, candidate, steps, folder, tools, duration=None):
     """Refuse a candidate unless undoing it brings back the input's audio.
 
     A valid tag is not enough. mp3rgain clamps the MP3 gain field at its limits,
@@ -1058,8 +1062,8 @@ def _require_reversible(real, candidate, steps, folder, tools):
         reference = os.path.join(folder, "reference.mp3")
         undo_lossless_gain(real, reference, tools)
     # The bytes can differ while the audio matches, for example where silent
-    # frames sit at the gain field's lower limit.
-    if _sha256(undone) != _sha256(reference) and not _decodes_identically(reference, undone, tools):
+    # frames sit at the gain field's lower limit. Re-encoded audio matches neither.
+    if _sha256(undone) != _sha256(reference) and not _decodes_identically(reference, undone, tools, duration):
         raise ToolError("This gain change could not be undone later. The file was not changed.")
 
 
@@ -1282,12 +1286,12 @@ def _get_sample_rate(path, tools):
     return int(out.splitlines()[0])
 
 
-def _decodes_identically(first, second, tools):
+def _decodes_identically(first, second, tools, duration=None):
     """Whether two files decode to exactly the same samples at the same rate."""
     if _get_sample_rate(first, tools) != _get_sample_rate(second, tools):
         return False
-    with contextlib.closing(_decode_raw_stream(first, tools)) as first_stream, \
-            contextlib.closing(_decode_raw_stream(second, tools)) as second_stream:
+    with contextlib.closing(_decode_raw_stream(first, tools, duration)) as first_stream, \
+            contextlib.closing(_decode_raw_stream(second, tools, duration)) as second_stream:
         decoded = False
         for a_chunk, b_chunk in itertools.zip_longest(first_stream, second_stream):
             if a_chunk != b_chunk:
@@ -1296,7 +1300,8 @@ def _decodes_identically(first, second, tools):
     return decoded
 
 
-def no_reencode_detected(original, result, expected_gain_db, tools, duration=None, *, sample_rates=None):
+def no_reencode_detected(original, result, expected_gain_db, tools, duration=None, *, sample_rates=None,
+                         reversible=False):
     """Confirm the change is pure multiplicative gain, i.e. no re-encode.
 
     Returns True if no re-encode detected, False if re-encode detected,
@@ -1304,6 +1309,9 @@ def no_reencode_detected(original, result, expected_gain_db, tools, duration=Non
 
     Uses streaming chunked comparison to avoid loading full decoded audio
     into memory. Compares at native sample rate (no resampling).
+
+    Pass *reversible* only when _require_reversible() must also accept *result*
+    before it is used. The comparison then allows for decoder rounding.
     """
     try:
         orig_sr, result_sr = sample_rates if sample_rates is not None else (
@@ -1314,6 +1322,7 @@ def no_reencode_detected(original, result, expected_gain_db, tools, duration=Non
         # This API accepts the nominal gain shown in results. Recover the
         # integer step count to compare the exact MP3 multiplier.
         g = 2 ** (expected_gain_db / STEP_DB / 4.0)
+        abs_tol = REVERSIBLE_ABS_TOL * max(1, g) if reversible else REENCODE_ABS_TOL
         sample_count = 0
         orig_stream = _decode_raw_stream(original, tools, duration=duration)
         result_stream = _decode_raw_stream(result, tools, duration=duration)
@@ -1337,7 +1346,7 @@ def no_reencode_detected(original, result, expected_gain_db, tools, duration=Non
                     if not math.isfinite(a) or not math.isfinite(b):
                         return False
                     expected = a * g
-                    if abs(b - expected) > REENCODE_ABS_TOL + REENCODE_REL_TOL * abs(expected):
+                    if abs(b - expected) > abs_tol + REENCODE_REL_TOL * abs(expected):
                         return False
                     sample_count += 1
         finally:
@@ -1472,7 +1481,8 @@ def verify(original, result, plan, tools, original_probe=None):
 
     Boosts must stay below the peak ceiling. Restoring sets ``plan["reapplied"]`` to
     a copy of *result* with the undone change applied again. The original may exceed
-    the ceiling, so restoring checks the peak shift instead.
+    the ceiling, so restoring checks the peak shift instead. Normalizing sets
+    ``plan["reversible"]`` because _require_reversible() must also accept *result*.
     """
     checks = {}
 
@@ -1533,17 +1543,19 @@ def verify(original, result, plan, tools, original_probe=None):
         checks["metadata_ok"] = False
         checks["metadata_missing_frames"] = ["metadata verifier unavailable"]
 
-    # Decoder rounding on loud audio can exceed the sample tolerance. With no backup,
-    # that must not block an undo, so restoring compares equal gains exactly instead.
-    # The tolerant check still runs then, because it rejects non-finite samples.
+    # Decoder rounding can exceed the strict sample tolerance. Restoring compares equal
+    # gains instead, and normalizing must also prove that the change can be undone.
+    # Restoring still runs the tolerant check, because it rejects non-finite samples.
     reapplied = plan.get("reapplied")
+    duration = _max_audio_duration(o_probe.get("duration"), r_probe.get("duration"))
     reencode = no_reencode_detected(
         original, reapplied or result, 0 if reapplied else plan["steps"] * STEP_DB, tools,
-        duration=_max_audio_duration(o_probe.get("duration"), r_probe.get("duration")),
+        duration=duration,
         sample_rates=(o_probe.get("sample_rate"), r_probe.get("sample_rate")),
+        reversible=plan.get("reversible", False),
     )
     checks["no_reencode"] = reencode is True and (
-        not reapplied or _decodes_identically(original, reapplied, tools))
+        not reapplied or _decodes_identically(original, reapplied, tools, duration))
 
     ok = all([
         checks["codec_mp3"],
@@ -1658,11 +1670,11 @@ def _validate_and_plan(src, tools, analysis_cache=None, target_lufs=TARGET_LUFS)
     return row, a, plan, warn
 
 
-def _require_verified(real, candidate, a, steps, tools, *, reapplied=None):
+def _require_verified(real, candidate, a, steps, tools, *, reapplied=None, reversible=False):
     ok, checks = verify(
         real, candidate,
         {"steps": steps, "orig_lufs": a["integrated_lufs"], "orig_tp": a["true_peak_dbtp"],
-         "reapplied": reapplied},
+         "reapplied": reapplied, "reversible": reversible},
         tools, original_probe=a.get("probe_info"),
     )
     if not ok:
@@ -1717,8 +1729,9 @@ def process_file(src, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
         with _work_folder(real, warn) as folder:
             candidate = os.path.join(folder, "candidate.mp3")
             apply_lossless_gain(real, candidate, plan.steps, tools)
-            checks = _require_verified(real, candidate, a, plan.steps, tools)
-            _require_reversible(real, candidate, plan.steps, folder, tools)
+            checks = _require_verified(real, candidate, a, plan.steps, tools, reversible=True)
+            _require_reversible(real, candidate, plan.steps, folder, tools,
+                                a["probe_info"].get("duration"))
             _swap_into_place(candidate, src, a["_fingerprint"])
         row["actual_mp3_gain_db"] = "%+.2f" % (plan.steps * STEP_DB)
         row["resulting_lufs"] = "%.2f" % checks["resulting_lufs"]

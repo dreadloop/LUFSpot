@@ -23,6 +23,11 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 - Each track shows **Processing** while it is being analyzed, normalized, or restored.
 - VoiceOver announces the drop area when files are dragged over the list.
 
+### Fixed
+
+- Normalizing no longer refuses some very loud or very quiet tracks because of rounding in
+  the decoded audio.
+
 ### Removed
 
 - The save folder settings, **Open Output Folder**, and **Reveal Last Output** are gone.
