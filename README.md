@@ -213,6 +213,10 @@ safe to delete when LUFSpot is not running. Imports skip these folders.
   and APEv2 text/binary values. It compares complete ID3 frame payloads, including
   artwork MIME/type and synchronized-lyrics fields. A gain tool that changes
   artwork metadata causes rejection of the candidate.
+- Existing ReplayGain track and album values in ID3 and APEv2 tags change by the exact
+  gain applied, so ReplayGain players keep the same playback level. The reference
+  loudness stays the same, and no ReplayGain tags are added. Verification checks each
+  value. Values that cannot be read stay unchanged and add a warning to the track.
 - Cancelling stops tool process groups before removing owned temporary files.
 - Failed or cancelled candidates are deleted. A verified candidate replaces the
   original in one atomic rename. Startup never deletes files by filename suffix.
@@ -258,6 +262,7 @@ Development installs allow compatible Mutagen updates. App builds pin its versio
 - LUFSpot normalizes each track independently; it does not preserve album-wide
   loudness relationships.
 - Already-clipped source audio is not repaired.
+- ID3 `RVA2` and Sound Check (`iTunNORM`) values do not change with the gain.
 - Public binary distribution is not yet supported. The release process still needs a
   signing, notarization, and installation plan.
 

@@ -62,8 +62,11 @@ if os.path.isdir(_VENDOR_DIR):
 
 try:
     from mutagen import MutagenError
-    from mutagen.apev2 import APENoHeaderError, APEv2
-    from mutagen.id3 import ID3, ID3NoHeaderError
+    from mutagen._util import delete_bytes, resize_bytes
+    from mutagen.apev2 import TEXT, APENoHeaderError, APEv2, _APEv2Data
+    from mutagen.id3 import ID3, Frames, ID3NoHeaderError
+    from mutagen.id3._tags import ID3Header, determine_bpi
+    from mutagen.id3._util import BitPaddedInt, unsynch
     MUTAGEN_AVAILABLE = True
 except Exception:
     MUTAGEN_AVAILABLE = False
@@ -136,8 +139,19 @@ IGNORE_TAGS = {
     "replaygain_track_peak",
     "replaygain_album_gain",
     "replaygain_album_peak",
-    "replaygain_reference_loudness",
 }
+
+# These describe the audio level, so they must follow a gain change. The
+# reference loudness does not depend on the audio and must stay the same.
+REPLAYGAIN_TAGS = {
+    "replaygain_track_gain",
+    "replaygain_track_peak",
+    "replaygain_album_gain",
+    "replaygain_album_peak",
+}
+
+# What mp3rgain records about its own changes.
+GAIN_HISTORY_TAGS = ("mp3gain_undo", "mp3gain_minmax", "mp3gain_album_minmax")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1005,11 +1019,21 @@ def _run_gain_tool(src, dst, arguments, tools):
 def apply_lossless_gain(src, dst, steps, tools):
     """Write a gain-adjusted copy of *src* to the caller-owned path *dst*."""
     _run_gain_tool(src, dst, ["-g", str(int(steps))], tools)
+    if MUTAGEN_AVAILABLE:
+        adjust_replaygain_tags(src, dst, steps)
 
 
 def undo_lossless_gain(src, dst, tools):
-    """Write a copy of *src* with its recorded gain changes undone to *dst*."""
-    _run_gain_tool(src, dst, ["-u"], tools)
+    """Write a copy of *src* with its recorded gain changes undone to *dst*.
+
+    `mp3rgain -u` would also delete the ReplayGain tags. Apply the recorded steps
+    instead, so those tags change back, and then remove the gain history.
+    """
+    undo = read_undo_steps(src)
+    if undo is None or undo[0] != undo[1]:
+        raise ToolError("The file has no usable undo information.")
+    apply_lossless_gain(src, dst, undo[0], tools)
+    _edit_ape_items(dst, dict.fromkeys(GAIN_HISTORY_TAGS))
 
 
 def read_undo_steps(path):
@@ -1177,6 +1201,291 @@ def _swap_into_place(candidate, src, fingerprint):
         raise ToolError(INPUT_CHANGED)
     _check_cancelled()
     os.replace(candidate, real)
+
+
+# ---------------------------------------------------------------------------
+# ReplayGain tags
+# ---------------------------------------------------------------------------
+
+
+def _parse_replaygain(name, text):
+    """Match (space, sign, number, suffix), or return None if unreadable."""
+    suffix = r"\s*(?:dB)?\s*" if name.lower().endswith("_gain") else r"\s*"
+    match = re.fullmatch(
+        r"(\s*)([+-]?)([0-9]{1,6}(?:\.[0-9]*)?|\.[0-9]+)(" + suffix + ")", text, re.IGNORECASE)
+    if match and match[2] == "-" and name.lower().endswith("_peak"):
+        return None
+    return match
+
+
+def _adjust_replaygain_text(name, text, steps):
+    """Offset one gain or peak by a signed step count, keeping its style.
+
+    Return unreadable text unchanged. The opposite step count restores the usual
+    two-decimal gains and six-decimal peaks exactly.
+    """
+    match = _parse_replaygain(name, text)
+    if match is None or not steps:
+        return text
+    space, sign, number, suffix = match.groups()
+    places = min(len(number.partition(".")[2]), 9)
+    if name.lower().endswith("_gain"):
+        # One decimal at least, or rounding alone could move playback by 0.5 dB.
+        places = max(places, 1)
+        value = f"{float(sign + number) - steps * EXACT_STEP_DB:+.{places}f}"
+        if float(value) == 0:
+            value = "+" + value[1:]
+        if not sign:
+            value = value.lstrip("+")
+        return space + value + suffix
+    factor = 2 ** (steps / 4)
+    # Lowering a peak can merge neighboring values at the same precision. Use the
+    # fewest decimals that still lead back to the current text.
+    for digits in range(max(min(places, 6), 2), places + 6):
+        value = f"{float(number) * factor:.{digits}f}"
+        if f"{float(value) / factor:.{places}f}" == f"{float(number):.{places}f}":
+            break
+    return space + sign + value + suffix
+
+
+def _adjust_txxx(data, steps):
+    """Adjust a decoded TXXX payload, or return it unchanged."""
+    codec = {0: "latin-1", 1: "utf-16-be" if data[1:3] == b"\xfe\xff" else "utf-16-le",
+             2: "utf-16-be", 3: "utf-8"}.get(data[0] if data else -1)
+    if codec is None:
+        return data
+    # Some writers end UTF-16 text with a single NUL byte.
+    end = len(data) - (len(data) - 1) % 2 if data[0] in (1, 2) else len(data)
+    try:
+        desc, *values = data[1:end].decode(codec).split("\0")
+    except UnicodeDecodeError:
+        return data
+    mark = "\ufeff" if data[0] == 1 else ""
+    name = desc.removeprefix(mark)
+    if name.lower() not in REPLAYGAIN_TAGS:
+        return data
+    for index, value in enumerate(values):
+        text = value.removeprefix(mark)
+        values[index] = value[:len(value) - len(text)] + _adjust_replaygain_text(name, text, steps)
+    return data[:1] + "\0".join([desc, *values]).encode(codec) + data[end:]
+
+
+def _adjust_id3_frame(frame, header, bpi, steps):
+    """Adjust one raw TXXX frame, keeping its flags and unsynchronisation."""
+    header_size = 6 if header.version < (2, 3, 0) else 10
+    data = frame[header_size:]
+    flags = frame[9] if header_size == 10 else 0
+    v24 = header.version >= (2, 4, 0)
+    if flags & (0x4C if v24 else 0xE0):
+        # Compressed, encrypted or grouped. Verification rejects a stale value
+        # in a compressed frame. Mutagen cannot read the other two kinds, so
+        # they stay unchanged like any unknown frame.
+        return frame
+    has_length = v24 and flags & 0x01
+    if has_length:
+        data = data[4:]
+    unsynced = v24 and (flags & 0x02 or header.f_unsynch)
+    if unsynced:
+        try:
+            data = unsynch.decode(data)
+        except ValueError:  # Some writers set the flag without encoding.
+            unsynced = False
+    adjusted = _adjust_txxx(data, steps)
+    if adjusted == data:
+        return frame
+    length = BitPaddedInt.to_str(len(adjusted)) if has_length else b""
+    data = length + (unsynch.encode(adjusted) if unsynced else adjusted)
+    if header_size == 6:
+        return frame[:3] + len(data).to_bytes(3, "big") + data
+    size = BitPaddedInt.to_str(len(data)) if bpi is BitPaddedInt else len(data).to_bytes(4, "big")
+    return frame[:4] + size + frame[8:10] + data
+
+
+def _read_id3_region(stream):
+    """Return the ID3 header, its frame offset, and the tag with trailing zeros.
+
+    mp3rgain counts zero bytes after the tag as padding, so they belong to the
+    region it may have rewritten.
+    """
+    header = ID3Header(stream)
+    start = stream.tell()
+    stream.seek(0)
+    region = stream.read(header.size)
+    if len(region) != header.size:
+        raise ToolError("The ID3 tag is incomplete.")
+    while chunk := stream.read(65536):
+        audio = chunk.lstrip(b"\0")
+        region += bytes(len(chunk) - len(audio))
+        if audio:
+            break
+    return header, start, region
+
+
+def _adjust_id3_replaygain(original, candidate, steps):
+    """Give *candidate* the source's ID3 tag with adjusted ReplayGain frames.
+
+    Every other tag byte is copied. Mutagen's save would convert the version,
+    reorder frames and drop data, and mp3rgain does the same when it can read the
+    values. Starting from the source also prevents a second adjustment.
+    """
+    with open(original, "rb") as stream:
+        header, start, region = _read_id3_region(stream)
+    body = region[start:header.size]
+    old_size = len(body)
+    unsynced = header.version < (2, 4, 0) and header.f_unsynch
+    if unsynced:
+        try:
+            body = unsynch.decode(body)
+        except ValueError:
+            unsynced = False
+    name_size, header_size = (3, 6) if header.version < (2, 3, 0) else (4, 10)
+    bpi = determine_bpi(body, Frames) if header.version >= (2, 4, 0) else int
+    frames = bytearray()
+    offset = 0
+    while offset + header_size <= len(body):
+        name = body[offset:offset + name_size]
+        if not name.strip(b"\0"):
+            break
+        size = bpi(int.from_bytes(body[offset + name_size:offset + 2 * name_size], "big"))
+        frame = body[offset:offset + header_size + size]
+        offset += header_size + size
+        if name.rstrip(b"\0") in (b"TXX", b"TXXX"):
+            frame = _adjust_id3_frame(frame, header, bpi, steps)
+        frames += frame
+    if frames != body[:offset]:
+        extended = header._extdata if header.f_extended else b""
+        has_crc = (extended[:1] >= b"\x80" if header.version < (2, 4, 0)
+                   else len(extended) > 1 and extended[1] & 0x20)
+        if has_crc or (header.version >= (2, 4, 0) and header.f_footer):
+            raise ToolError("The ReplayGain tags use an unsupported ID3 layout.")
+        tail = body[offset:]
+        if tail.strip(b"\0"):
+            frames += tail
+        # Padding absorbs the change, so the audio moves only when it runs out.
+        new_body = (unsynch.encode(bytes(frames)) if unsynced else bytes(frames)).ljust(old_size, b"\0")
+        region = (region[:6] + BitPaddedInt.to_str(start - 10 + len(new_body)) + region[10:start]
+                  + new_body + region[header.size:])
+    with open(candidate, "r+b") as stream:
+        current = _read_id3_region(stream)[2]
+        if current != region:
+            resize_bytes(stream, len(current), len(region), 0)
+            stream.seek(0)
+            stream.write(region)
+
+
+def _edit_ape_items(path, values):
+    """Replace or, for None, remove existing items in an APEv2 tag at the end of a file.
+
+    Every other byte is kept. A tag left without items is removed.
+    """
+    with open(path, "r+b") as stream:
+        ape = _APEv2Data(stream)
+        if ape.tag is None or ape.footer is None or ape.is_at_start:
+            return
+        items = bytearray()
+        count = offset = 0
+        for _ in range(ape.items):
+            size = int.from_bytes(ape.tag[offset:offset + 4], "little")
+            value_start = ape.tag.index(b"\0", offset + 8) + 1
+            name = ape.tag[offset + 8:value_start - 1].decode("ascii")
+            value = values.get(name.lower(), ape.tag[value_start:value_start + size])
+            if value is not None:
+                items += len(value).to_bytes(4, "little") + ape.tag[offset + 4:value_start] + value
+                count += 1
+            offset = value_start + size
+        if not count:
+            delete_bytes(stream, ape.end - ape.start, ape.start)
+            return
+        items += ape.tag[offset:]
+        size_field = (len(items) + 32).to_bytes(4, "little") + count.to_bytes(4, "little")
+        stream.seek(ape.footer)
+        ending = bytearray(stream.read())
+        ending[12:20] = size_field
+        if ape.header != ape.data:
+            stream.seek(ape.header + 12)
+            stream.write(size_field)
+        stream.seek(ape.data)
+        stream.write(items + ending)
+        stream.truncate()
+
+
+def _read_replaygain(path):
+    """Return {(container, name, encoding): [text, ...]} for gains and peaks."""
+    values = {}
+    try:
+        for frame in ID3(path).getall("TXXX"):
+            if frame.desc.lower() in REPLAYGAIN_TAGS:
+                values["ID3", frame.desc, int(frame.encoding)] = list(frame.text)
+    except ID3NoHeaderError:
+        pass
+    try:
+        for name, value in APEv2(path).items():
+            if name.lower() in REPLAYGAIN_TAGS:
+                values["APE", name.lower(), value.kind] = (
+                    str(value).split("\0") if value.kind == TEXT else [repr(value)])
+    except APENoHeaderError:
+        pass
+    return values
+
+
+def adjust_replaygain_tags(original, candidate, steps):
+    """Make ReplayGain tags follow a gain change, so players keep their level.
+
+    *candidate* must be *original* after `mp3rgain -g steps`, with its tags still
+    present (`mp3rgain -u` deletes them). Only existing tags change, and files
+    without ReplayGain tags are left alone. Whether mp3rgain adjusts ID3 and
+    APE values depends on its version and on how they are stored, so every value
+    LUFSpot can read is computed from *original*.
+    """
+    before = _read_replaygain(original)
+    if not before:
+        return
+    ape = {}
+    for (container, name, kind), texts in before.items():
+        adjusted = [_adjust_replaygain_text(name, text, steps) for text in texts]
+        if container == "APE" and kind == TEXT and adjusted != texts:
+            ape[name] = "\0".join(adjusted).encode()
+    if ape:
+        _edit_ape_items(candidate, ape)
+    if any(key[0] == "ID3" for key in before):
+        _adjust_id3_replaygain(original, candidate, steps)
+
+
+def _replaygain_text_matches(name, before, after, steps):
+    """Check one value numerically, independently of how it was formatted."""
+    if before == after and _parse_replaygain(name, before) is None:
+        return True
+    # mp3rgain can also adjust APE values that LUFSpot does not, such as "1e1 dB".
+    try:
+        old, new = (float(re.sub(r"(?i)\s*dB\s*$", "", text)) for text in (before, after))
+    except ValueError:
+        return False
+    expected = (old - steps * EXACT_STEP_DB if name.lower().endswith("_gain")
+                else old * 2 ** (steps / 4))
+    decimals = re.search(r"\.([0-9]*)", after)
+    rounding = min(0.05, 0.5 * 10 ** -len(decimals[1] if decimals else "")) if steps else 0
+    return abs(new - expected) <= rounding + 1e-6
+
+
+def _compare_replaygain(original, result, steps):
+    """Return the names of ReplayGain values that did not change as expected."""
+    before, after = _read_replaygain(original), _read_replaygain(result)
+    changed = {key for key in before.keys() | after.keys()
+               if len(before.get(key, ())) != len(after.get(key, ()))}
+    for key in before.keys() - changed:
+        for old, new in zip(before[key], after[key], strict=True):
+            if not _replaygain_text_matches(key[1], old, new, steps):
+                changed.add(key)
+    return sorted(f"{key[0]} {key[1]}" for key in changed)
+
+
+def _replaygain_warnings(original, result):
+    """Warn when a verified output still has an unreadable, unadjusted value."""
+    before, after = _read_replaygain(original), _read_replaygain(result)
+    if any(old == new and _parse_replaygain(key[1], old) is None
+           for key in before for old, new in zip(before[key], after.get(key, ()))):
+        return ["Some ReplayGain values could not be adjusted and were left unchanged."]
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -1393,8 +1702,10 @@ def _compare_other_metadata(original, result):
     return read(original) == read(result)
 
 
-def _compare_id3_frames(original, result):
+def _compare_id3_frames(original, result, steps=0):
     """Compare ID3 frames between original and result using mutagen.
+
+    ReplayGain gains and peaks must reflect the signed gain *steps*.
 
     Returns (ok, missing_frames, changed_frames) where:
     - ok: True if all non-ignored frames match
@@ -1415,20 +1726,18 @@ def _compare_id3_frames(original, result):
 
     if not _compare_other_metadata(original, result):
         return False, [], ["APEv2 or ID3v1 metadata changed"]
+    wrong_replaygain = _compare_replaygain(original, result, steps)
+    if wrong_replaygain:
+        return False, [], wrong_replaygain
     if orig_id3 is None and result_id3 is None:
         return True, [], []
     if orig_id3 is None or result_id3 is None:
         return False, ["ID3 header missing"], []
 
-    # Frames that are allowed to change (gain/ReplayGain tags, encoder info)
+    # Frames that are allowed to change (gain undo tags, encoder info)
     ignore_frame_ids = {
         "TXXX:mp3gain_undo",
         "TXXX:mp3gain_minmax",
-        "TXXX:replaygain_track_gain",
-        "TXXX:replaygain_track_peak",
-        "TXXX:replaygain_album_gain",
-        "TXXX:replaygain_album_peak",
-        "TXXX:replaygain_reference_loudness",
         "TSSE",  # Software/Hardware and settings used for encoding
         "TENC",  # Encoded by
     }
@@ -1443,8 +1752,15 @@ def _compare_id3_frames(original, result):
         key = frame.HashKey
         result_frames[key] = frame
 
+    # _compare_replaygain has already checked these frames.
+    replaygain_ids = {frame_id for frame_id in orig_frames
+                      if frame_id.startswith("TXXX:") and frame_id[5:].lower() in REPLAYGAIN_TAGS}
+    ignore_frame_ids |= replaygain_ids
+
     missing = []
     changed = []
+    if replaygain_ids and orig_id3.version != result_id3.version:
+        changed.append("ID3 version")
     if orig_id3.unknown_frames != result_id3.unknown_frames:
         changed.append("unknown ID3 frames")
     for frame_id, orig_frame in orig_frames.items():
@@ -1535,7 +1851,8 @@ def verify(original, result, plan, tools, original_probe=None):
     # Full supported-tag comparison is mandatory; ffprobe cannot establish
     # preservation of binary artwork, unknown ID3 frames or APE values.
     if MUTAGEN_AVAILABLE:
-        meta_ok, missing_frames, changed_frames = _compare_id3_frames(original, result)
+        meta_ok, missing_frames, changed_frames = _compare_id3_frames(
+            original, result, plan["steps"])
         checks["metadata_ok"] = meta_ok
         checks["metadata_missing_frames"] = missing_frames
         checks["metadata_changed_frames"] = changed_frames
@@ -1732,6 +2049,7 @@ def process_file(src, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
             checks = _require_verified(real, candidate, a, plan.steps, tools, reversible=True)
             _require_reversible(real, candidate, plan.steps, folder, tools,
                                 a["probe_info"].get("duration"))
+            warn.extend(_replaygain_warnings(real, candidate))
             _swap_into_place(candidate, src, a["_fingerprint"])
         row["actual_mp3_gain_db"] = "%+.2f" % (plan.steps * STEP_DB)
         row["resulting_lufs"] = "%.2f" % checks["resulting_lufs"]
@@ -1780,6 +2098,7 @@ def restore_file(src, tools, analysis_cache=None):
             checks = _require_verified(real, candidate, a, steps, tools, reapplied=reapplied)
             if read_undo_steps(candidate) is not None:
                 raise ToolError("The gain tool did not finish undoing the change. The file was not changed.")
+            warn.extend(_replaygain_warnings(real, candidate))
             _swap_into_place(candidate, src, a["_fingerprint"])
         row["actual_mp3_gain_db"] = "%+.2f" % (steps * STEP_DB)
         row["resulting_lufs"] = "%.2f" % checks["resulting_lufs"]

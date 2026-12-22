@@ -27,6 +27,8 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 - Normalizing no longer refuses some very loud or very quiet tracks because of rounding in
   the decoded audio.
+- ReplayGain values in ID3 and APE tags now change with the gain, so ReplayGain players no
+  longer play normalized tracks at the wrong level. **Restore Original** changes them back.
 
 ### Removed
 
