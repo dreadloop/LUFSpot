@@ -116,6 +116,9 @@ def run(request: dict[str, Any]) -> int:
     cache_document = request.get("analysis_cache")
     analysis_cache = cache_document["entries"] if cache_document else None
 
+    def emit_file_start(path):
+        _emit(operation, "file_start", path=path)
+
     def emit_progress(current, total, path, status):
         _emit(
             operation,
@@ -142,6 +145,7 @@ def run(request: dict[str, Any]) -> int:
         rows, output_root = C.preview_paths(
             paths,
             tools,
+            on_start=emit_file_start,
             on_progress=emit_progress,
             on_result=emit_file_done,
             output_root=output_dir,
@@ -164,6 +168,7 @@ def run(request: dict[str, Any]) -> int:
     rows, output_root = C.process_paths(
         paths,
         tools,
+        on_start=emit_file_start,
         on_progress=emit_progress,
         analysis_cache=analysis_cache,
         on_result=emit_file_done,

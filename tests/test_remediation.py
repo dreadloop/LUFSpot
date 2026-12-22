@@ -325,7 +325,8 @@ def test_progress_observer_failure_preserves_completed_results(max_workers):
         return {"input_path": src, "status": "NORMAL"}
 
     rows = C._run_batch(
-        [(str(i), "out") for i in range(3)], {}, worker, max_workers, observer, on_result=observer
+        [(str(i), "out") for i in range(3)], {}, worker, max_workers, observer, on_result=observer,
+        on_start=observer,
     )
     assert rows == [{"input_path": str(i), "status": "NORMAL"} for i in range(3)]
 
@@ -467,6 +468,8 @@ sys.exit(W.main())
         assert not stdout or not any(
             json.loads(line)["type"] in {"result", "fatal_error"} for line in stdout.splitlines()
         )
+        if not disconnect:
+            assert [json.loads(line)["type"] for line in stdout.splitlines()] == ["file_start"]
         assert source.read_bytes() == b"original"
         assert not list(tmp_path.rglob("*.lufspot*_tmp"))
         assert not list((tmp_path / "out").glob("*.mp3"))

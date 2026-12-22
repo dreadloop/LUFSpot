@@ -8,6 +8,8 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 - Normalizing no longer writes a CSV report, and **Open Report** is gone from
   notifications. Existing reports stay where they are. **Open Output Folder** appears
   only when there are copies to show.
+- Each track shows **Processing** while it is being analyzed or normalized.
+- VoiceOver announces the drop area when files are dragged over the list.
 
 ## 1.1.0
 

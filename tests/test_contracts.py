@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -542,6 +543,72 @@ def test_worker_analyze_streams_ordered_events_and_terminal_result(tmp_path, cap
     assert events[1]["analysis_cache_entry"] == cache_entry
     assert "files" not in events[-1]
     assert "analysis_cache" not in events[-1]
+
+
+@pytest.mark.parametrize("operation", ["analyze", "normalize"])
+def test_worker_reports_each_start_before_its_result(tmp_path, capsys, operation):
+    paths = [str(tmp_path / f"{index}.mp3") for index in range(6)]
+    for path in paths:
+        Path(path).write_bytes(b"fixture")
+    first_four = threading.Barrier(4, timeout=5)
+
+    def work(src, dst, tools, **kwargs):
+        if src in paths[:4]:
+            first_four.wait()  # Passes only while four tracks run at once.
+        if src == paths[1]:
+            raise RuntimeError("fixture failure")
+        return {**C._blank_row(src, ""), "status": "NORMAL" if operation == "analyze" else "ALREADY_NORMAL"}
+
+    with (
+        patch.object(W.C, "install_signal_handlers"),
+        patch.object(W.C, "find_tools", return_value={}),
+        patch.object(C.os, "cpu_count", return_value=8),
+        patch.object(W.C, "preview_file" if operation == "analyze" else "process_file", side_effect=work),
+    ):
+        assert W.run({"protocol_version": 4, "operation": operation, "paths": paths}) == 2
+
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [event["type"] for event in events[:4]] == ["file_start"] * 4
+    assert {event["path"] for event in events[:4]} == set(paths[:4])
+    assert all("current" not in event for event in events if event["type"] == "file_start")
+    active, finished = set(), []
+    for index, event in enumerate(events[:-1]):
+        if event["type"] == "file_start":
+            assert event["path"] not in active and event["path"] not in finished
+            active.add(event["path"])
+            assert len(active) <= 4
+        elif event["type"] == "progress":
+            assert events[index + 1]["type"] == "file_done"
+            assert events[index + 1]["row"]["input_path"] == event["path"]
+        else:
+            active.remove(event["row"]["input_path"])
+            finished.append(event["row"]["input_path"])
+            assert event["current"] == len(finished)
+    assert not active and sorted(finished) == paths
+    assert events[-1]["type"] == "result"
+    failed = [event["row"] for event in events if event["type"] == "file_done" and event["row"]["status"] == "FAILED"]
+    assert [row["input_path"] for row in failed] == [paths[1]]
+
+
+@pytest.mark.parametrize("max_workers", [1, 4])
+def test_cancel_starts_no_waiting_track(max_workers):
+    started = []
+    results = []
+
+    def work(src, dst, tools, **kwargs):
+        C._cancelled.set()
+        C._check_cancelled()
+
+    try:
+        with pytest.raises(C.CancelledError):
+            C._run_batch(
+                [(str(index), "out") for index in range(12)], {}, work, max_workers, None,
+                on_result=lambda *args: results.append(args), on_start=started.append,
+            )
+    finally:
+        C._cancelled.clear()
+    assert 1 <= len(started) <= max_workers
+    assert not results
 
 
 def test_worker_normalize_returns_result_and_exit_two_for_file_failure(tmp_path, capsys):

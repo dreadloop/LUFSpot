@@ -434,10 +434,10 @@ static NSColor *LUFSpotListBorderColor(void) {
         self.dropOverlay.hidden = NO;
         self.dropOverlay.highlighted = YES;
         // Announce drop zone activation for VoiceOver
-        NSDictionary *announcement = @{NSAccessibilityAnnouncementKey: @"Drop MP3 files or folders here"};
-        [[NSNotificationCenter defaultCenter] postNotificationName:NSAccessibilityAnnouncementRequestedNotification
-                                                            object:self.dropOverlay
-                                                          userInfo:announcement];
+        NSAccessibilityPostNotificationWithUserInfo(self.dropOverlay,
+            NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey: @"Drop MP3 files or folders here",
+              NSAccessibilityPriorityKey: @(NSAccessibilityPriorityHigh)});
         return NSDragOperationCopy;
     }
     self.cachedDragResult = NO;
@@ -489,6 +489,9 @@ static NSColor *LUFSpotListBorderColor(void) {
 @property (nonatomic, copy) NSString *resultingLufs;
 @property (nonatomic, copy) NSString *resultingTruePeak;
 @property (nonatomic, assign) BOOL analyzed;
+// Shown in place of the status while the worker handles this track. The status
+// stays as it was, so filters, counts and eligibility ignore a run's progress.
+@property (nonatomic, assign) BOOL processing;
 @end
 
 @implementation FileEntry
@@ -566,7 +569,13 @@ static NSString *LUFSpotErrorWithDiagnostics(NSString *message, NSString *diagno
     return details.count ? [message stringByAppendingFormat:@"\n\n%@", [details componentsJoinedByString:@"\n"]] : message;
 }
 
+static NSString *LUFSpotShownStatus(FileEntry *entry) {
+    return entry.processing ? @"processing" : entry.status ?: @"";
+}
+
 static NSString *LUFSpotStatusMessage(FileEntry *entry) {
+    // A reason from an earlier run does not describe the track being processed.
+    if (entry.processing) return LUFSpotStatusLabel(@"processing");
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     NSString *label = LUFSpotStatusLabel(entry.status);
     if (label.length) [parts addObject:label];
@@ -578,6 +587,7 @@ static NSString *LUFSpotStatusMessage(FileEntry *entry) {
 }
 
 static NSString *LUFSpotDetailMessage(FileEntry *entry) {
+    if (entry.processing) return @"";
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if (entry.reason.length) [parts addObject:entry.reason];
     if (entry.warnings.length && ![entry.warnings isEqualToString:entry.reason]) [parts addObject:entry.warnings];
@@ -660,6 +670,9 @@ static const CGFloat LUFSpotStatusSymbolSlot = 24;
     }
     BOOL emphasized = self.backgroundStyle == NSBackgroundStyleEmphasized;
     NSColor *color = LUFSpotStatusColor(parts[0]);
+    // The neutral gray is too dark on the selection color in light mode.
+    if (emphasized && [color isEqual:NSColor.secondaryLabelColor])
+        color = [NSColor.alternateSelectedControlTextColor colorWithAlphaComponent:0.75];
     if (color) {
         // Round to the pixel grid so the ring and dot stay crisp.
         CGFloat scale = view.window.backingScaleFactor ?: 2;
@@ -818,6 +831,7 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
     @property (nonatomic, copy) NSString *activeOperation;
     @property (nonatomic, copy) NSArray<NSString *> *activeRequestPaths;
     @property (nonatomic, copy) NSSet<NSString *> *activeRequestPathSet;
+    @property (nonatomic, strong) NSMutableSet<NSString *> *startedRequestPaths;
     @property (nonatomic, strong) NSMutableSet<NSString *> *completedRequestPaths;
     @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *batchResultStatuses;
     @property (nonatomic, copy) NSSet<NSString *> *unprocessedRequestPaths;
@@ -2259,6 +2273,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.activeOperation = request[@"operation"];
     self.activeRequestPaths = [request[@"paths"] isKindOfClass:[NSArray class]] ? request[@"paths"] : @[];
     self.activeRequestPathSet = [NSSet setWithArray:self.activeRequestPaths];
+    self.startedRequestPaths = [NSMutableSet set];
     self.completedRequestPaths = [NSMutableSet set];
     self.batchResultStatuses = [NSMutableDictionary dictionary];
     self.unprocessedRequestPaths = nil;
@@ -2350,6 +2365,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.activeOperation = nil;
         self.activeRequestPaths = nil;
         self.activeRequestPathSet = nil;
+        self.startedRequestPaths = nil;
         self.completedRequestPaths = nil;
         self.batchResultStatuses = nil;
         self.unprocessedRequestPaths = nil;
@@ -2489,7 +2505,15 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         }
 
         NSString *type = [obj[@"type"] isKindOfClass:[NSString class]] ? obj[@"type"] : nil;
-        if ([type isEqualToString:@"progress"]) {
+        if ([type isEqualToString:@"file_start"]) {
+            NSString *path = [obj[@"path"] isKindOfClass:NSString.class] ? obj[@"path"] : nil;
+            if (self.terminalEventReceived) self.workerProtocolError = @"Worker started a file after its terminal event.";
+            else if (!path || ![self.activeRequestPathSet containsObject:path])
+                self.workerProtocolError = @"Worker started a file outside the request.";
+            else if ([self.startedRequestPaths containsObject:path] || [self.completedRequestPaths containsObject:path])
+                self.workerProtocolError = @"Worker started a file more than once.";
+            else [self handleFileStart:path];
+        } else if ([type isEqualToString:@"progress"]) {
             if (self.terminalEventReceived) self.workerProtocolError = @"Worker emitted progress after its terminal event.";
             else if (![obj[@"path"] isKindOfClass:NSString.class] ||
                      ![self.activeRequestPathSet containsObject:obj[@"path"]])
@@ -2550,6 +2574,18 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
 }
 
+- (void)handleFileStart:(NSString *)path {
+    [self.startedRequestPaths addObject:path];
+    NSNumber *index = self.pathIndex[path];
+    if (!index || index.unsignedIntegerValue >= self.fileList.count) return;
+    self.fileList[index.unsignedIntegerValue].processing = YES;
+    NSNumber *filteredIndex = self.filteredPathIndex[path];
+    NSInteger column = [self.tableView columnWithIdentifier:@"status"];
+    if (filteredIndex && column >= 0)
+        [self.tableView reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:filteredIndex.unsignedIntegerValue]
+            columnIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)column]];
+}
+
 - (void)handleProgressLine:(NSDictionary *)dict {
     NSNumber *current = dict[@"current"];
     NSNumber *total = dict[@"total"];
@@ -2559,24 +2595,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
     unsigned long shownCurrent = current.unsignedIntegerValue;
     unsigned long shownTotal = total.unsignedIntegerValue;
-
-    if (self.activeTaskIsDryRun) {
-        // Match the progress event to a FileEntry by its canonical full path.
-        NSString *filePath = dict[@"path"];
-        NSNumber *rowNum = filePath ? self.pathIndex[filePath] : nil;
-        if (rowNum) {
-            NSUInteger i = rowNum.unsignedIntegerValue;
-            self.fileList[i].status = @"processing";
-            NSNumber *filteredIndex = self.filteredPathIndex[self.fileList[i].path];
-            if (filteredIndex) {
-                NSUInteger fi = filteredIndex.unsignedIntegerValue;
-                NSIndexSet *rows = [NSIndexSet indexSetWithIndex:fi];
-                NSIndexSet *cols = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, self.tableView.numberOfColumns)];
-                [self.tableView reloadDataForRowIndexes:rows columnIndexes:cols];
-                [self updateStatusWidthForEntry:self.fileList[i]];
-            }
-        }
-    }
 
     // Update the progress label.
     self.statusLabel.stringValue = [NSString stringWithFormat:@"%@ %lu of %lu: %@",
@@ -2607,6 +2625,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     NSUInteger i = rowNum.unsignedIntegerValue;
     if (i >= self.fileList.count) return;
     FileEntry *e = self.fileList[i];
+    e.processing = NO;
 
     if (self.activeTaskIsDryRun) {
         // Keep completed previews usable after a later failure or cancellation.
@@ -2734,6 +2753,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.activeOperation = nil;
     self.activeRequestPaths = nil;
     self.activeRequestPathSet = nil;
+    self.startedRequestPaths = nil;
     self.completedRequestPaths = nil;
     self.batchResultStatuses = nil;
     self.unprocessedRequestPaths = nil;
@@ -2789,6 +2809,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     entry.lufs = lufs ? [NSString stringWithFormat:@"%.2f", lufs.doubleValue] : @"";
     entry.truePeak = peak ? [NSString stringWithFormat:@"%.2f", peak.doubleValue] : @"";
     entry.analyzed = NO;
+    entry.processing = NO;
     entry.status = @"";
     entry.gain = @"";
     entry.reason = reason;
@@ -2831,9 +2852,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (void)resetInFlightStatus {
-    for (FileEntry *entry in self.fileList) {
-        if ([entry.status isEqualToString:@"processing"]) entry.status = @"";
-    }
+    for (FileEntry *entry in self.fileList) entry.processing = NO;
     [self updateFilteredFileList];
     [self updateStatusForCount];
 }
@@ -2918,7 +2937,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (CGFloat)statusWidthForEntry:(FileEntry *)entry {
-    NSString *label = entry.status.length ? LUFSpotStatusLabel(entry.status) : @"";
+    NSString *status = LUFSpotShownStatus(entry);
+    NSString *label = status.length ? LUFSpotStatusLabel(status) : @"";
     NSString *detail = LUFSpotDetailMessage(entry);
     return [self statusWidthForText:label.length && detail.length ?
         [NSString stringWithFormat:@"%@   %@", label, detail] : [label stringByAppendingString:detail]];
@@ -2978,8 +2998,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     FileEntry *entry = self.filteredFileList[(NSUInteger)row];
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if ([tableColumn.identifier isEqualToString:@"status"]) {
-        [parts addObject:LUFSpotStatusLabel(entry.status)];
+        [parts addObject:LUFSpotStatusLabel(LUFSpotShownStatus(entry))];
     }
+    if (entry.processing) return parts.firstObject;
     if (entry.reason.length && ![parts containsObject:entry.reason]) [parts addObject:entry.reason];
     if (entry.warnings.length && ![parts containsObject:entry.warnings]) [parts addObject:entry.warnings];
     NSString *tooltip = [parts componentsJoinedByString:@"\n"];
@@ -3002,7 +3023,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     c.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", colTitle, cellValue];
     
     if (![tableColumn.identifier isEqualToString:@"status"]) return;
-    c.representedObject = @[e.status ?: @"", e.status.length ? LUFSpotStatusLabel(e.status) : @"",
+    NSString *status = LUFSpotShownStatus(e);
+    c.representedObject = @[status, status.length ? LUFSpotStatusLabel(status) : @"",
         LUFSpotDetailMessage(e)];
 }
 

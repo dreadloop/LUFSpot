@@ -755,6 +755,145 @@ static void TestRunWithoutCopies(NSString *root) {
         @"a run without copies finishes without offering an output folder");
 }
 
+static NSString *ShownStatus(AppDelegate *app, NSUInteger row) {
+    return [app tableView:app.tableView
+        objectValueForTableColumn:[app.tableView tableColumnWithIdentifier:@"status"] row:(NSInteger)row];
+}
+
+static NSData *StartData(NSString *operation, id path) {
+    return EventData(@{@"type": @"file_start", @"operation": operation, @"path": path});
+}
+
+static StreamDelegate *ProcessingApp(NSString *operation, NSArray<NSString *> *paths) {
+    StreamDelegate *app = StreamApp();
+    [app buildWindow];
+    app.activeOperation = operation;
+    app.activeTaskIsDryRun = [operation isEqual:@"analyze"];
+    app.activeRequestPaths = paths;
+    app.activeRequestPathSet = [NSSet setWithArray:paths];
+    app.startedRequestPaths = [NSMutableSet set];
+    app.completedRequestPaths = [NSMutableSet set];
+    for (NSString *path in paths) {
+        FileEntry *entry = [FileEntry withPath:path];
+        entry.status = @"READY";
+        entry.analyzed = YES;
+        entry.lufs = @"-20.00";
+        entry.truePeak = @"-6.00";
+        entry.gain = @"+6.02";
+        entry.reason = @"Earlier reason.";
+        [app.fileList addObject:entry];
+    }
+    app.dryRunDone = YES;
+    [app rebuildPathIndex];
+    [app updateFilteredFileList];
+    return app;
+}
+
+static void TestProcessingRows(NSString *root) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSString *name in @[@"one.mp3", @"two.mp3", @"three.mp3", @"four.mp3"])
+        [paths addObject:[root stringByAppendingPathComponent:name]];
+    NSString *waiting = @"Ready — Earlier reason.";
+    for (NSString *operation in @[@"analyze", @"normalize"]) {
+        BOOL analyze = [operation isEqual:@"analyze"];
+        StreamDelegate *app = ProcessingApp(operation, paths);
+        app.filterMode = 2;
+        [app updateFilteredFileList];
+        [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
+        NSArray *order = [app.filteredFileList copy];
+        for (NSUInteger i = 0; i < 2; i++) [app.taskOutputBuffer appendData:StartData(operation, paths[i])];
+        [app processBufferedOutput];
+        Check(!app.workerProtocolError && [ShownStatus(app, 0) isEqual:@"Processing"] &&
+            [ShownStatus(app, 1) isEqual:@"Processing"] && [ShownStatus(app, 2) isEqual:waiting],
+            @"every started row shows Processing and waiting rows keep their appearance");
+        NSTableColumn *status = [app.tableView tableColumnWithIdentifier:@"status"];
+        NSCell *cell = [status.dataCell copy];
+        cell.stringValue = ShownStatus(app, 0);
+        [app tableView:app.tableView willDisplayCell:cell forTableColumn:status row:0];
+        NSRect rect = NSZeroRect;
+        Check([cell.representedObject isEqual:@[@"processing", @"Processing", @""]] &&
+            [cell.accessibilityLabel isEqual:@"Status, Processing"] &&
+            [[app tableView:app.tableView toolTipForCell:cell rect:&rect tableColumn:status row:0
+                mouseLocation:NSZeroPoint] isEqual:@"Processing"],
+            @"the drawn, spoken and tooltip status agree without an earlier reason");
+        FileEntry *entry = app.fileList[0];
+        Check([entry.lufs isEqual:@"-20.00"] && [entry.truePeak isEqual:@"-6.00"] && [entry.gain isEqual:@"+6.02"],
+            @"a started row keeps its measurements and planned gain");
+        Check(app.progressBar.doubleValue == 0 && !app.statusLabel.stringValue.length,
+            @"a start does not count as finished work");
+        [app updateFilteredFileList];
+        Check([app.filteredFileList isEqual:order] &&
+            [app.tableView.selectedRowIndexes isEqual:[NSIndexSet indexSetWithIndex:1]],
+            @"started rows stay in the Ready filter with their order and selection");
+
+        NSString *output = [root stringByAppendingPathComponent:@"one-out.mp3"];
+        [app.taskOutputBuffer appendData:EventData(@{@"type": @"file_done", @"operation": operation,
+            @"current": @1, @"total": @4, @"row": @{@"input_path": paths[0], @"output_path": output,
+                @"status": analyze ? @"CAP_READY" : @"NORMALIZED"}})];
+        [app processBufferedOutput];
+        NSString *finished = analyze ? @"Ready (peak-limited)" : @"Normalized";
+        Check(!app.workerProtocolError && [ShownStatus(app, 0) isEqual:finished] &&
+            [ShownStatus(app, 1) isEqual:@"Processing"] && app.progressBar.doubleValue == 0.25 &&
+            [app.filteredFileList isEqual:order] &&
+            [app.tableView.selectedRowIndexes isEqual:[NSIndexSet indexSetWithIndex:1]],
+            @"a finished row shows its result in place while another continues");
+
+        app.filterMode = 0;
+        [app cancelCompleted];
+        Check([ShownStatus(app, 0) isEqual:finished], @"cancel keeps a finished result");
+        for (NSUInteger i = 1; i < 4; i++)
+            Check(!app.fileList[i].processing && !app.fileList[i].status.length,
+                @"cancel leaves no unfinished row on Processing");
+
+        NSData *result = EventData(@{@"type": @"result", @"operation": operation});
+        NSData *done = EventData(@{@"type": @"file_done", @"operation": operation,
+            @"row": @{@"input_path": paths[0], @"status": @"FAILED"}});
+        NSData *start = StartData(operation, paths[0]);
+        for (NSArray<NSData *> *events in @[
+            @[start, start], @[start, done, start], @[done, start], @[result, start],
+            @[StartData(operation, [root stringByAppendingPathComponent:@"unknown.mp3"])],
+            @[StartData(operation, NSNull.null)]]) {
+            StreamDelegate *bad = ProcessingApp(operation, paths);
+            for (NSData *event in events) {
+                Check(!bad.workerProtocolError, @"only the last event of each sequence is invalid");
+                [bad.taskOutputBuffer appendData:event];
+                [bad processBufferedOutput];
+            }
+            Check(bad.workerProtocolError.length > 0,
+                @"duplicate, late, unknown and malformed starts are protocol errors");
+        }
+
+        // End a real worker after a start by crash, fatal error, omission and Cancel.
+        NSString *script = [root stringByAppendingPathComponent:@"processing-worker.sh"];
+        NSString *started = [[NSString alloc] initWithData:start encoding:NSUTF8StringEncoding];
+        NSString *fatal = [[NSString alloc] initWithData:EventData(@{@"type": @"fatal_error",
+            @"operation": operation, @"error": @"fixture"}) encoding:NSUTF8StringEncoding];
+        NSString *omitted = [[NSString alloc] initWithData:result encoding:NSUTF8StringEncoding];
+        for (NSArray<NSString *> *ending in @[@[@"", @"kill -KILL $$"], @[fatal, @"exit 1"],
+                                             @[omitted, @"exit 0"], @[@"", @"exec sleep 30"]]) {
+            StreamDelegate *run = ProcessingApp(operation, paths);
+            run.script = script;
+            [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@EVENT\nsleep 0.2\ncat <<'EVENT'\n%@EVENT\n%@\n",
+                started, ending[0], ending[1]] writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [run setBusy:YES];
+            [run launchWorkerWithRequest:@{@"operation": operation, @"paths": paths} isDryRun:analyze python:@"/bin/sh"];
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+            while (!run.fileList[0].processing && run.operationInProgress && deadline.timeIntervalSinceNow > 0)
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                    beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            Check([ShownStatus(run, 0) isEqual:@"Processing"], @"a live worker's start reaches its row");
+            if ([ending[1] hasPrefix:@"exec"]) [run cancelTask:nil];
+            WaitForWorker(run);
+            for (FileEntry *row in run.fileList)
+                Check(!row.processing && !row.status.length, @"no ending leaves a row on Processing");
+            Check([ShownStatus(run, 0) hasSuffix:@"Analyze this track before retrying."],
+                @"an unfinished row explains how to retry");
+            [run.window close];
+        }
+        [app.window close];
+    }
+}
+
 static void TestTargets(NSString *root) {
     NSString *suite = [@"LUFSpotTargetTests." stringByAppendingString:NSUUID.UUID.UUIDString];
     NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
@@ -1799,6 +1938,7 @@ int main(int argc, const char *argv[]) {
         TestStreams(root);
         TestOmittedRequests(root);
         TestRunWithoutCopies(root);
+        TestProcessingRows(root);
         TestTargets(root);
         TestMeasurementColumns(root);
         TestCopyPresentation(root);
@@ -1941,6 +2081,7 @@ int main(int argc, const char *argv[]) {
         app.widthMeasurements = 0;
         CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
         for (FileEntry *entry in app.fileList) {
+            [app handleFileStart:entry.path];
             [app handleFileDone:@{@"row": @{@"input_path": entry.path, @"status": @"NORMALIZED",
                 @"reason": @"attenuate -3.0 dB to approach -14 LUFS"}}];
         }

@@ -1700,7 +1700,7 @@ def _collect_items(paths, output_root_override=None):
 
 
 def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
-               analysis_cache=None, on_result=None, target_lufs=TARGET_LUFS):
+               analysis_cache=None, on_result=None, target_lufs=TARGET_LUFS, on_start=None):
     """Run *worker_fn* over *destinations* with optional parallelism.
 
     *destinations* is a list of ``(src, dst)`` tuples.  Returns a list of
@@ -1711,6 +1711,9 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
     returns (or fails), carrying the completed row.  This lets callers
     stream per-file results live instead of waiting for the whole batch
     to finish — so a cancelled run still preserves whatever was done.
+
+    *on_start* is invoked as ``on_start(path)`` once per file, before its
+    worker runs. All callbacks share one lock, so they never overlap.
     """
     target_lufs = validate_target_lufs(target_lufs)
     total = len(destinations)
@@ -1727,6 +1730,12 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
     def _run_one(item):
         fp, dst = item
         _check_cancelled()
+        if on_start:
+            with _lock:
+                try:
+                    on_start(fp)
+                except Exception:  # noqa: BLE001 - observers cannot change a file's outcome
+                    pass
         try:
             row = worker_fn(fp, dst, tools, analysis_cache=analysis_cache, target_lufs=target_lufs)
         except Exception as exc:  # noqa: BLE001
@@ -1805,7 +1814,7 @@ def _build_destinations(paths, output_root=None, content_roots=None):
 
 def preview_paths(paths, tools, max_workers=None, on_progress=None,
                    on_result=None, analysis_cache=None, output_root=None, content_roots=None,
-                   target_lufs=TARGET_LUFS):
+                   target_lufs=TARGET_LUFS, on_start=None):
     """Analyze a list of dropped files/folders without applying changes.
 
     Returns (preview_rows, output_root) -- same layout as process_paths()
@@ -1822,13 +1831,13 @@ def preview_paths(paths, tools, max_workers=None, on_progress=None,
     destinations, output_root = _build_destinations(paths, output_root, content_roots)
     rows = _run_batch(destinations, tools, preview_file, max_workers,
                       on_progress, analysis_cache=analysis_cache,
-                      on_result=on_result, target_lufs=target_lufs)
+                      on_result=on_result, target_lufs=target_lufs, on_start=on_start)
     return rows, output_root
 
 
 def process_paths(paths, tools, max_workers=None, on_progress=None,
                    analysis_cache=None, on_result=None, output_root=None, content_roots=None,
-                   target_lufs=TARGET_LUFS):
+                   target_lufs=TARGET_LUFS, on_start=None):
     """Process a list of dropped files/folders.
 
     Returns (rows, output_root).
@@ -1851,7 +1860,7 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
     destinations, output_root = _build_destinations(paths, output_root, content_roots)
     rows = _run_batch(destinations, tools, process_file, max_workers,
                       on_progress, analysis_cache=analysis_cache,
-                      on_result=on_result, target_lufs=target_lufs)
+                      on_result=on_result, target_lufs=target_lufs, on_start=on_start)
     return rows, output_root
 
 

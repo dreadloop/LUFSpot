@@ -22,7 +22,12 @@
   canonical path, size, nanosecond mtime, SHA-256, complete analysis, and probe
   data. Never reuse it without revalidating the fingerprint.
 - `backend/lufspot_worker.py`, the private worker, accepts one versioned JSON
-  request on stdin and emits versioned JSON Lines on stdout. Normal completion
+  request on stdin and emits versioned JSON Lines on stdout. Each file
+  emits `file_start` (with `path`) when work begins, then `progress` and
+  `file_done` together when it finishes; `current` counts finished files only.
+  Files run in parallel, so their events interleave. AppKit rejects a
+  `file_start` for a path outside the request, for one already started or
+  finished, and after the terminal event. Normal completion
   ends with exactly one `result` or `fatal_error`; signal cancellation cleans up
   and terminates by that signal without a terminal event. Stderr is
   diagnostic-only. AppKit must use returned `input_path`/`output_path` mappings
