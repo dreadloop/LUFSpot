@@ -18,8 +18,9 @@ Hard requirements honoured here:
 
 Performance notes:
   * File analysis and processing use concurrent.futures.ThreadPoolExecutor
-    for parallelism. Audio tools run outside the GIL; decoded sample comparison
-    still runs in Python. Worker count is bounded to limit resource contention.
+    for parallelism. Audio tools run outside the GIL, and the decoded sample
+    comparison releases it inside Accelerate. Worker count is bounded to limit
+    resource contention.
   * _probe_all() consolidates format and metadata probes. Frame counts require
     separate probes during verification.
   * The re-encode check decodes full files at native sample rate using chunked
@@ -29,7 +30,6 @@ Performance notes:
 
 from __future__ import annotations
 
-import array
 import atexit
 import concurrent.futures
 import contextlib
@@ -46,7 +46,6 @@ import selectors
 import shutil
 import signal
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -111,6 +110,11 @@ REENCODE_REL_TOL = 1e-4
 # it only where _require_reversible() must also pass, which rules out a re-encode.
 REVERSIBLE_ABS_TOL = 1e-5
 REENCODE_CHUNK_SAMPLES = 65536
+
+# ebur128 discards blocks below -70 LUFS and reports exactly -70 when none
+# remain. It counts blocks above +10 LUFS as +10. Neither limit is a measurement.
+EBUR128_MIN_LUFS = -70.0
+EBUR128_MAX_LUFS = 10.0
 
 # Bitrate verification: gain changes must preserve bitrate and frame count.
 # Use 0 tolerance + frame count check for robustness against ffprobe variance.
@@ -242,6 +246,37 @@ def _filesystem_tool_error(action, exc, *, access="unknown"):
     return ToolError(message)
 
 
+def _load_vdsp():
+    """Load the Accelerate functions that compare decoded audio.
+
+    Accelerate is part of macOS. If it cannot load, tool discovery reports an
+    error, because no output could be verified.
+    """
+    pointer, stride, count = ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong
+    scalar = ctypes.POINTER(ctypes.c_double)
+    signatures = {
+        "vDSP_vspdp": (pointer, stride, pointer, stride, count),
+        "vDSP_vsmulD": (pointer, stride, scalar, pointer, stride, count),
+        "vDSP_vsaddD": (pointer, stride, scalar, pointer, stride, count),
+        "vDSP_vsubD": (pointer, stride, pointer, stride, pointer, stride, count),
+        "vDSP_vabsD": (pointer, stride, pointer, stride, count),
+        "vDSP_svemgD": (pointer, stride, scalar, count),
+        "vDSP_maxvD": (pointer, stride, scalar, count),
+    }
+    try:
+        library = ctypes.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+        for name, argtypes in signatures.items():
+            function = getattr(library, name)
+            function.argtypes = argtypes
+            function.restype = None
+    except (OSError, AttributeError):
+        return None
+    return library
+
+
+_VDSP = _load_vdsp()
+
+
 # ---------------------------------------------------------------------------
 # Tool discovery
 # ---------------------------------------------------------------------------
@@ -261,6 +296,11 @@ def find_tools() -> dict[str, str | dict[str, str]]:
                   else "Run ./setup.sh to rebuild the development app.")
         raise ToolError(
             "Metadata verification is unavailable. " + remedy
+        )
+    if _VDSP is None:
+        raise ToolError(
+            "Audio verification is unavailable because the macOS Accelerate framework "
+            "did not load. Restart your Mac, then try again."
         )
     if env.get("LUFSPOT_BUNDLED_RUNTIME") == "1":
         tool_dir = os.path.abspath(os.path.join(_MODULE_DIR, "..", "..", "MacOS", "tools"))
@@ -364,11 +404,26 @@ def _stop_process(proc):
         _active_processes.discard(proc)
 
 
-def _run(tools, cmd, timeout=SHORT_TOOL_TIMEOUT_SECONDS, operation="tool", **kw):
+def _run(tools, cmd, timeout=SHORT_TOOL_TIMEOUT_SECONDS, operation="tool", *,
+         stdout_tail=None, **kw):
+    """Run a tool. With *stdout_tail*, keep only that many final stdout bytes."""
     proc = _start_process(cmd, env=tools["env"], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, **kw)
     deadline = time.monotonic() + timeout
+    reader = None
+    tail = bytearray()
+
+    def keep_tail(pipe):
+        with pipe:
+            while data := pipe.read1(65536):
+                tail.extend(data)
+                del tail[:-stdout_tail]
+
     try:
+        if stdout_tail is not None:
+            reader = threading.Thread(target=keep_tail, args=(proc.stdout,), daemon=True)
+            reader.start()
+            proc.stdout = None  # The reader owns the pipe, so communicate() must not.
         while True:
             _check_cancelled()
             remaining = deadline - time.monotonic()
@@ -377,11 +432,18 @@ def _run(tools, cmd, timeout=SHORT_TOOL_TIMEOUT_SECONDS, operation="tool", **kw)
             try:
                 stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
                 _check_cancelled()
+                if reader is not None:
+                    reader.join(timeout=1)
+                    if reader.is_alive():
+                        raise ToolError(f"{operation} did not finish its output")
+                    stdout = bytes(tail)
                 return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
             except subprocess.TimeoutExpired:
                 continue
     finally:
         _stop_process(proc)
+        if reader is not None:
+            reader.join(timeout=1)
 
 
 # ffmpeg tags messages with a component and memory address, such as
@@ -483,37 +545,49 @@ def _probe_all(path, tools):
 # ---------------------------------------------------------------------------
 
 def measure_integrated_lufs(path, tools, duration=None):
-    """Integrated loudness (LUFS) via ffmpeg's BS.1770 loudnorm (analysis)."""
+    """Integrated loudness (LUFS) via ffmpeg's BS.1770 ebur128 filter.
+
+    The filter's summary rounds to 0.1 LU, so read the running value it attaches
+    to every 100 ms of audio. The last one covers the whole file.
+
+    BS.1770 defines its weighting filter at 48 kHz. Resample to that rate, because
+    the filter's own adaptation reads up to 0.25 LU high at low sample rates.
+    """
     cmd = [
         tools["ffmpeg"], "-hide_banner", "-nostats", "-i", path,
-        "-af", "loudnorm=print_format=json", "-f", "null", "-",
+        "-af", "aresample=48000,ebur128=metadata=1:framelog=quiet,"
+               "ametadata=mode=print:key=lavfi.r128.I:file=-",
+        "-f", "null", "-",
     ]
+    # A long file prints megabytes of running values. Only the last one matters.
     proc = _run(
         tools, cmd, timeout=_duration_timeout(duration),
-        operation="Loudness analysis",
+        operation="Loudness analysis", stdout_tail=4096,
     )
     if proc.returncode != 0:
         snippet = _tool_diagnostic(proc.stderr, cmd)
         raise ToolError(
             "Loudness analysis failed (exit code %d): %s" % (proc.returncode, snippet)
         )
-    text = proc.stderr.decode("utf-8", "replace")
-    m = re.search(r'"input_i"\s*:\s*"([-\d.eE+inf]+)"', text, re.IGNORECASE)
+    unmeasurable = "Loudness could not be measured. The file may be silent."
+    if not proc.stdout:
+        # Audio shorter than one 100 ms step produces no values.
+        raise ToolError(unmeasurable)
+    m = re.search(rb"(?:^|\n)lavfi\.r128\.I=(-?\d+\.\d+|-?inf|-?nan)\n\Z", proc.stdout)
     if not m:
         raise ToolError("Loudness analysis returned no measurement.")
-    value = m.group(1).lower()
-    if value in ("inf", "-inf", "nan"):
-        raise ToolError("Loudness could not be measured. The file may be silent.")
-    measured = float(value)
-    if not math.isfinite(measured):
-        raise ToolError("Loudness analysis returned an invalid measurement.")
+    measured = float(m.group(1))
+    if not math.isfinite(measured) or measured <= EBUR128_MIN_LUFS:
+        raise ToolError(unmeasurable)
+    if measured >= EBUR128_MAX_LUFS:
+        raise ToolError("Loudness could not be measured. The audio is too loud.")
     return measured
 
 
 def measure_true_peak(path, tools, mult=4, sr=None, duration=None):
     """Independent true-peak estimate: oversample then measure peak.
 
-    This is intentionally a *different* ffmpeg code path from the loudnorm
+    This is intentionally a *different* ffmpeg code path from the ebur128
     integrated-loudness measurement, so the two numbers are independent.
 
     *mult* is the oversampling factor (default 4 for ITU-R BS.1770 compliance).
@@ -1609,6 +1683,42 @@ def _decodes_identically(first, second, tools, duration=None):
     return decoded
 
 
+def _chunk_matches_gain(a_chunk, b_chunk, gain, abs_tol=REENCODE_ABS_TOL):
+    """Return whether every float32 sample of *b_chunk* is *a_chunk* times *gain*.
+
+    Double precision and one rounding per step match the scalar expression
+    ``abs(b - a * gain) <= abs_tol + REENCODE_REL_TOL * abs(a * gain)`` exactly.
+    """
+    # The C calls trust this count, so unequal buffers would be read out of bounds.
+    if len(a_chunk) != len(b_chunk) or len(a_chunk) % 4:
+        return False
+    count = len(a_chunk) // 4
+    expected = (ctypes.c_double * count)()
+    difference = (ctypes.c_double * count)()
+    result = ctypes.c_double()
+
+    _VDSP.vDSP_vspdp(a_chunk, 1, expected, 1, count)
+    _VDSP.vDSP_vspdp(b_chunk, 1, difference, 1, count)
+    _VDSP.vDSP_vsmulD(expected, 1, ctypes.c_double(gain), expected, 1, count)
+    _VDSP.vDSP_vsubD(expected, 1, difference, 1, difference, 1, count)
+
+    # vDSP_maxvD can skip NaN, so it must not be the check for it. A NaN or
+    # infinity in either stream makes its difference, and so this sum,
+    # non-finite. Finite float32 samples cannot overflow the double sum.
+    _VDSP.vDSP_svemgD(difference, 1, result, count)
+    if not math.isfinite(result.value):
+        return False
+
+    # Subtract each sample's tolerance; anything left above zero exceeds it.
+    _VDSP.vDSP_vabsD(difference, 1, difference, 1, count)
+    _VDSP.vDSP_vabsD(expected, 1, expected, 1, count)
+    _VDSP.vDSP_vsmulD(expected, 1, ctypes.c_double(REENCODE_REL_TOL), expected, 1, count)
+    _VDSP.vDSP_vsaddD(expected, 1, ctypes.c_double(abs_tol), expected, 1, count)
+    _VDSP.vDSP_vsubD(expected, 1, difference, 1, difference, 1, count)
+    _VDSP.vDSP_maxvD(difference, 1, result, count)
+    return result.value <= 0
+
+
 def no_reencode_detected(original, result, expected_gain_db, tools, duration=None, *, sample_rates=None,
                          reversible=False):
     """Confirm the change is pure multiplicative gain, i.e. no re-encode.
@@ -1641,23 +1751,9 @@ def no_reencode_detected(original, result, expected_gain_db, tools, duration=Non
             ):
                 if a_chunk is None or b_chunk is None:
                     return False
-                if len(a_chunk) != len(b_chunk) or len(a_chunk) % 4:
+                if not _chunk_matches_gain(a_chunk, b_chunk, g, abs_tol):
                     return False
-                if g == 1 and a_chunk == b_chunk:
-                    samples = array.array("f", a_chunk)
-                    if not math.isfinite(sum(samples)):
-                        return False
-                    sample_count += len(samples)
-                    continue
-                a_floats = struct.iter_unpack("<f", a_chunk)
-                b_floats = struct.iter_unpack("<f", b_chunk)
-                for (a,), (b,) in zip(a_floats, b_floats, strict=True):
-                    if not math.isfinite(a) or not math.isfinite(b):
-                        return False
-                    expected = a * g
-                    if abs(b - expected) > abs_tol + REENCODE_REL_TOL * abs(expected):
-                        return False
-                    sample_count += 1
+                sample_count += len(a_chunk) // 4
         finally:
             for stream in (orig_stream, result_stream):
                 close = getattr(stream, "close", None)

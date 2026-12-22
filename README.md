@@ -188,7 +188,8 @@ safe to delete when LUFSpot is not running. Imports skip these folders.
 
 ## Audio policy and safety
 
-- Integrated loudness is measured with ffmpeg's BS.1770 `loudnorm` analysis.
+- Integrated loudness is measured with ffmpeg's BS.1770 `ebur128` filter
+  after resampling to 48 kHz, for both the source and the result.
 - True peak is independently estimated with 4x floating-point oversampling and
   `astats`, retaining peaks above 0 dBTP.
 - MP3 gain is quantized in approximately 1.5 dB steps and applied by `mp3rgain`.
@@ -207,6 +208,7 @@ safe to delete when LUFSpot is not running. Imports skip these folders.
   fail verification. Sample correspondence uses the exact MP3 multiplier with
   a small absolute and relative numerical tolerance. The undo check above rules out
   re-encoding, so this tolerance allows for decoder rounding on loud audio.
+  The macOS Accelerate framework checks every sample.
 - Restore Original compares exactly. It applies the undone change again to the
   restored version and requires the current file's decoded audio back.
 - Metadata verification includes ID3 frames, unknown ID3 frame data, ID3v1,

@@ -49,7 +49,7 @@ FFMPEG_FLAGS = [
     "--enable-parser=mpegaudio,png,mjpeg",
     "--enable-demuxer=mp3",
     "--enable-protocol=file,pipe",
-    "--enable-filter=loudnorm,aresample,aformat,astats,anull,abuffer,abuffersink",
+    "--enable-filter=ebur128,ametadata,aresample,aformat,astats,anull,abuffer,abuffersink",
     "--enable-muxer=null,pcm_f32le",
     "--enable-encoder=pcm_s16le,pcm_f32le,wrapped_avframe",
     "--disable-gpl",

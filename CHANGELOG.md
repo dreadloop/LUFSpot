@@ -22,6 +22,10 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
   folders, so imports no longer skip them. Existing copies stay where they are.
 - Each track shows **Processing** while it is being analyzed, normalized, or restored.
 - VoiceOver announces the drop area when files are dragged over the list.
+- Analyzing and normalizing are faster. In tests with four generated tracks, analyzing was
+  at least 2 times faster and normalizing at least 2.8 times faster.
+- Loudness readings are closer to the BS.1770 standard, mostly for tracks of a few
+  seconds. A track near a rounding boundary may get a gain one step different from before.
 
 ### Fixed
 
