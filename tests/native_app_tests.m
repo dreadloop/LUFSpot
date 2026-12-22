@@ -230,8 +230,7 @@ static void TestStreams(NSString *root) {
         [gate finalizeTaskIfReady];
         Check(gate.finalizations <= 1, @"finalization runs exactly once");
     }
-    NSDictionary *result = @{@"type": @"result", @"summary": @"Report unavailable",
-        @"output_path": root, @"report_path": NSNull.null};
+    NSDictionary *result = @{@"type": @"result", @"summary": @"1 file processed", @"output_path": root};
     NSData *data = EventData(result);
     StreamDelegate *parser = StreamApp();
     [parser.taskOutputBuffer appendData:[data subdataWithRange:NSMakeRange(0, data.length - 1)]];
@@ -240,9 +239,9 @@ static void TestStreams(NSString *root) {
     [parser.taskOutputBuffer appendData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
     [parser processBufferedOutput];
     Check(parser.terminalEventReceived && !parser.workerProtocolError, @"complete event accepted");
-    Check(parser.applyReportPath == nil && [parser.applyOutputPath isEqual:root], @"nullable report becomes nil without losing output");
+    Check([parser.applyOutputPath isEqual:root], @"result keeps the output folder");
     Check([NSPropertyListSerialization propertyList:[parser completionNotificationContent:@"done"].userInfo
-        isValidForFormat:NSPropertyListBinaryFormat_v1_0], @"null report notification is a valid property list");
+        isValidForFormat:NSPropertyListBinaryFormat_v1_0], @"completion notification is a valid property list");
     for (NSDictionary *extra in @[@{@"type": @"result"}, @{@"type": @"progress"}, @{@"type": @"fatal_error"}]) {
         StreamDelegate *duplicate = StreamApp();
         [duplicate.taskOutputBuffer appendData:data];
@@ -375,9 +374,9 @@ static void TestStreams(NSString *root) {
     Check(malformed.workerProtocolError.length > 0, @"malformed JSON rejected");
     StreamDelegate *nullable = StreamApp();
     [nullable.taskOutputBuffer appendData:EventData(@{@"type": @"result", @"summary": NSNull.null,
-        @"output_path": NSNull.null, @"report_path": @7})];
+        @"output_path": NSNull.null})];
     [nullable processBufferedOutput];
-    Check(!nullable.applySummary && !nullable.applyOutputPath && !nullable.applyReportPath,
+    Check(!nullable.applySummary && !nullable.applyOutputPath,
         @"non-string result values never reach string properties");
     StreamDelegate *invalid = StreamApp();
     const unsigned char invalidBytes[] = {0xff, '\n'};
@@ -437,7 +436,7 @@ static void TestStreams(NSString *root) {
             Check((app.presentedError != nil) == !success, @"failure is surfaced");
             if ([type isEqual:@"fatal_error"])
                 Check([app.presentedError containsString:@"fixture failure"], @"fatal diagnostic retained");
-            if (success) Check(![app.presentedResult containsString:@"<null>"], @"report failure summary has no NSNull");
+            if (success) Check(![app.presentedResult containsString:@"<null>"], @"completion summary has no NSNull");
         }
     }
     for (NSString *body in @[@"cat >/dev/null\n", @"cat >/dev/null\nprintf '{'\n"]) {
@@ -472,7 +471,7 @@ static void TestStreams(NSString *root) {
                 @"status": published.boolValue ? @"NORMALIZED" : @"FAILED"};
             NSString *done = [[NSString alloc] initWithData:EventData(@{@"type": @"file_done", @"row": row}) encoding:NSUTF8StringEncoding];
             NSString *fatal = [ending hasPrefix:@"exit"] ? [[NSString alloc] initWithData:
-                EventData(@{@"type": @"fatal_error", @"error": @"report directory unavailable"}) encoding:NSUTF8StringEncoding] : @"";
+                EventData(@{@"type": @"fatal_error", @"error": @"output folder unavailable"}) encoding:NSUTF8StringEncoding] : @"";
             [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n%@", done, fatal, ending]
                 writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
             [partial setBusy:YES];
@@ -683,7 +682,6 @@ static void TestOmittedRequests(NSString *root) {
     NSString *missing = [root stringByAppendingPathComponent:@"omitted-second.mp3"];
     NSString *untouched = [root stringByAppendingPathComponent:@"omitted-untouched.mp3"];
     NSString *output = [root stringByAppendingPathComponent:@"published.mp3"];
-    NSString *report = [root stringByAppendingPathComponent:@"omitted-report.csv"];
     for (NSString *operation in @[@"analyze", @"normalize"]) {
         for (NSNumber *mixed in @[@NO, @YES]) {
             BOOL analyze = [operation isEqual:@"analyze"];
@@ -707,7 +705,7 @@ static void TestOmittedRequests(NSString *root) {
                 @{@"operation": operation, @"type": @"file_done", @"row": row, @"current": @1, @"total": @1})
                 encoding:NSUTF8StringEncoding] : @"";
             NSString *terminal = [[NSString alloc] initWithData:EventData(@{@"operation": operation,
-                @"type": @"result", @"summary": @"fixture completed", @"output_path": root, @"report_path": report})
+                @"type": @"result", @"summary": @"fixture completed", @"output_path": root})
                 encoding:NSUTF8StringEncoding];
             [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@%@EVENT\n", done, terminal]
                 writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -726,15 +724,35 @@ static void TestOmittedRequests(NSString *root) {
                     @"Analyze counts omitted requests without redirecting published output access");
             } else {
                 Check(app.presentedResult.length && [app.outputRoot isEqual:root] && !app.openOutputBtn.hidden &&
-                    [app.completionNotice.userInfo[@"reportPath"] isEqual:report] &&
                     [app.completionNotice.userInfo[@"outputPath"] isEqual:root] &&
                     [app.completionNotice.title containsString:@"not processed"],
-                    @"Normalize retains returned output root and report despite collector omissions");
+                    @"Normalize retains returned output root despite collector omissions");
                 if (mixed.boolValue)
                     Check([app.fileList[0].publishedOutputPath isEqual:output], @"mixed collection preserves a verified output");
             }
         }
     }
+}
+
+static void TestRunWithoutCopies(NSString *root) {
+    NSString *script = [root stringByAppendingPathComponent:@"no-copies-worker.sh"];
+    NSString *input = [root stringByAppendingPathComponent:@"near-target.mp3"];
+    NSDictionary *row = @{@"input_path": input, @"status": @"ALREADY_NORMAL", @"output_path": @""};
+    NSMutableData *events = [EventData(@{@"type": @"file_done", @"row": row, @"current": @1, @"total": @1}) mutableCopy];
+    [events appendData:EventData(@{@"type": @"result", @"summary": @"1 file processed", @"output_path": NSNull.null})];
+    [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@EVENT\n",
+        [[NSString alloc] initWithData:events encoding:NSUTF8StringEncoding]]
+        writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    StreamDelegate *app = StreamApp();
+    app.script = script;
+    [app.fileList addObject:[FileEntry withPath:input]];
+    [app rebuildPathIndex];
+    [app setBusy:YES];
+    [app launchWorkerWithRequest:@{@"operation": @"normalize", @"paths": @[input]} isDryRun:NO python:@"/bin/sh"];
+    WaitForWorker(app);
+    Check([app.presentedResult isEqual:@"1 file processed"] && !app.presentedError && !app.outputRoot &&
+        app.openOutputBtn.hidden && [app.completionNotice.categoryIdentifier isEqual:@"APPLY_COMPLETE_NO_OUTPUT"],
+        @"a run without copies finishes without offering an output folder");
 }
 
 static void TestTargets(NSString *root) {
@@ -1780,6 +1798,7 @@ int main(int argc, const char *argv[]) {
         TestWindowFrameGeometry();
         TestStreams(root);
         TestOmittedRequests(root);
+        TestRunWithoutCopies(root);
         TestTargets(root);
         TestMeasurementColumns(root);
         TestCopyPresentation(root);
@@ -1788,10 +1807,9 @@ int main(int argc, const char *argv[]) {
         NSDictionary *selectedRequest = TestSelected(root);
         TestDelegate *app = [TestDelegate new];
         app.applyOutputPath = [root stringByAppendingPathComponent:@"folder\nOutput: misleading"];
-        app.applyReportPath = [root stringByAppendingPathComponent:@"report\nReport: misleading.csv"];
-        UNNotificationContent *notice = [app completionNotificationContent:@"Output: wrong\nReport: wrong"];
+        UNNotificationContent *notice = [app completionNotificationContent:@"Output: wrong"];
         Check([notice.userInfo[@"outputPath"] isEqual:app.applyOutputPath], @"notification retains structured output path");
-        Check([notice.userInfo[@"reportPath"] isEqual:app.applyReportPath], @"notification retains structured report path");
+        Check([notice.categoryIdentifier isEqual:@"APPLY_COMPLETE"], @"a published run offers its output folder");
         TestNotificationObject *response = [TestNotificationObject new];
         response.notification = [TestNotificationObject new];
         [response.notification setRequest:[TestNotificationObject new]];

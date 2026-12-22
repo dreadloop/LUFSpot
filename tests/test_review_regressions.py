@@ -56,28 +56,6 @@ def test_empty_paths_do_not_touch_files_or_tools(tmp_path, operation):
     assert not output.exists()
 
 
-def test_report_publication_never_replaces_an_existing_file(tmp_path):
-    report = tmp_path / "report.csv"
-    report.write_bytes(b"unrelated content")
-    with pytest.raises(C.ToolError, match="Report already exists"):
-        C.write_csv(str(report), [{"input_path": "song.mp3"}])
-    assert report.read_bytes() == b"unrelated content"
-    assert not list(tmp_path.glob("*.lufspot_tmp"))
-
-
-def test_report_collision_during_write_preserves_other_writer(tmp_path):
-    report = tmp_path / "report.csv"
-
-    def rows():
-        yield {"input_path": "song.mp3"}
-        report.write_bytes(b"another writer")
-
-    with pytest.raises(C.ToolError, match="Report already exists"):
-        C.write_csv(str(report), rows())
-    assert report.read_bytes() == b"another writer"
-    assert not list(tmp_path.glob("*.lufspot_tmp"))
-
-
 @pytest.mark.parametrize("failure", ["no_copy", "verify", "publish", "missing", "unsupported"])
 def test_apply_returns_only_published_output_paths(tmp_path, failure):
     source, destination = tmp_path / "source.mp3", tmp_path / "out.mp3"

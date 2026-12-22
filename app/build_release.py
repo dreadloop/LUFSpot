@@ -263,7 +263,6 @@ def source_files(root: pathlib.Path) -> list[pathlib.Path]:
         "requirements-runtime.txt",
         "app/AppIcon.icon/Assets/Artwork.png",
         "setup.sh",
-        "sample_report.csv",
         ".gitignore",
         "docs/PERFORMANCE.md",
         ".github/workflows/ci.yml",

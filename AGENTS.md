@@ -14,10 +14,10 @@
 ## Contracts
 
 - `backend/lufspot_core.py` owns collection, analysis, gain selection,
-  verification, transactional publication, reporting, and the analysis-cache
+  verification, transactional publication, result summaries, and the analysis-cache
   schema.
 - Pass the validated target explicitly per operation; never mutate a global
-  target. Preview/report rows and CSV reports include `target_lufs`.
+  target. Preview and result rows include `target_lufs`.
 - Cache documents are `{version: 1, entries: {...}}`. Each entry contains the
   canonical path, size, nanosecond mtime, SHA-256, complete analysis, and probe
   data. Never reuse it without revalidating the fingerprint.
@@ -28,7 +28,7 @@
   diagnostic-only. AppKit must use returned `input_path`/`output_path` mappings
   rather than reconstructing destinations. Protocol version 4 audio requests accept `target_lufs`, defaulting
   to -14 when omitted. Measurements in the version 1 cache remain target-independent.
-- Internal CSV/JSON status codes are stable. Translate them only at the UI edge.
+- Internal JSON status codes are stable. Translate them only at the UI edge.
 
 ## Commands
 

@@ -5,6 +5,10 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 ## Unreleased
 
+- Normalizing no longer writes a CSV report, and **Open Report** is gone from
+  notifications. Existing reports stay where they are. **Open Output Folder** appears
+  only when there are copies to show.
+
 ## 1.1.0
 
 ### Added

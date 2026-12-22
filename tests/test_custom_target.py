@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from csv import DictReader
 from unittest.mock import patch
 
 import lufspot_core as C
@@ -74,16 +73,6 @@ def test_batch_worker_failure_retains_custom_target_and_original_error():
     assert rows[0]["warnings"] == "Could not process the file: original worker error"
 
 
-def test_csv_contains_the_target_value_for_each_row(tmp_path):
-    # CSV may combine rows from different runs, while the UI uses one target.
-    rows = [C._blank_row("first.mp3", None, -16.5), C._blank_row("second.mp3", None, -30)]
-    report = tmp_path / "report.csv"
-    C.write_csv(str(report), rows)
-    with report.open(newline="") as stream:
-        written = list(DictReader(stream))
-    assert [row["target_lufs"] for row in written] == ["-16.5", "-30"]
-
-
 @pytest.mark.parametrize("operation", ["analyze", "normalize"])
 @pytest.mark.parametrize("target", [None, -30, -16.5, -5])
 def test_worker_passes_target_to_core(tmp_path, capsys, operation, target):
@@ -94,8 +83,7 @@ def test_worker_passes_target_to_core(tmp_path, capsys, operation, target):
     function = "preview_paths" if operation == "analyze" else "process_paths"
     with (patch.object(W.C, "find_tools", return_value={}),
           patch.object(W.C, "install_signal_handlers"),
-          patch.object(W.C, function, return_value=([], str(tmp_path))) as process,
-          patch.object(W.C, "write_csv")):
+          patch.object(W.C, function, return_value=([], str(tmp_path))) as process):
         assert W.run(request) == 0
     assert process.call_args.kwargs["target_lufs"] == (-14 if target is None else target)
     assert json.loads(capsys.readouterr().out)["type"] == "result"

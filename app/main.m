@@ -810,7 +810,6 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
     @property (nonatomic, assign) BOOL activeTaskIsDryRun;
     @property (nonatomic, copy) NSString *applySummary;
     @property (nonatomic, copy) NSString *applyOutputPath;
-    @property (nonatomic, copy) NSString *applyReportPath;
     @property (nonatomic, strong) NSMutableDictionary *analysisCache;
     @property (nonatomic, assign) BOOL operationInProgress;
     @property (nonatomic, strong) NSMutableArray<NSDictionary *> *deferredImports;
@@ -1188,17 +1187,17 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }];
     UNNotificationAction *openFolderAction = [UNNotificationAction actionWithIdentifier:@"OPEN_FOLDER"
         title:@"Open Output Folder" options:UNNotificationActionOptionForeground];
-    UNNotificationAction *openReportAction = [UNNotificationAction actionWithIdentifier:@"OPEN_REPORT"
-        title:@"Open Report" options:UNNotificationActionOptionForeground];
     UNNotificationAction *showAppAction = [UNNotificationAction actionWithIdentifier:@"SHOW_APP"
         title:@"Show App" options:UNNotificationActionOptionForeground];
     UNNotificationAction *applyAction = [UNNotificationAction actionWithIdentifier:@"DO_APPLY"
         title:@"Normalize All" options:UNNotificationActionOptionForeground];
     UNNotificationCategory *applyCategory = [UNNotificationCategory categoryWithIdentifier:@"APPLY_COMPLETE"
-        actions:@[showAppAction, openFolderAction, openReportAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
+        actions:@[showAppAction, openFolderAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
+    UNNotificationCategory *applyNoOutputCategory = [UNNotificationCategory categoryWithIdentifier:@"APPLY_COMPLETE_NO_OUTPUT"
+        actions:@[showAppAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
     UNNotificationCategory *dryRunCategory = [UNNotificationCategory categoryWithIdentifier:@"DRY_RUN_COMPLETE"
         actions:@[showAppAction, applyAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
-    [center setNotificationCategories:[NSSet setWithObjects:applyCategory, dryRunCategory, nil]];
+    [center setNotificationCategories:[NSSet setWithObjects:applyCategory, applyNoOutputCategory, dryRunCategory, nil]];
 }
 
 - (void)buildMenu {
@@ -1672,7 +1671,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.openOutputBtn.imagePosition = NSImageLeading;
     self.openOutputBtn.controlSize = NSControlSizeSmall;
     self.openOutputBtn.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    self.openOutputBtn.toolTip = @"Open the completed run's output folder in Finder";
+    self.openOutputBtn.toolTip = @"Open the folder containing your copies in Finder";
     self.openOutputBtn.accessibilityHelp = self.openOutputBtn.toolTip;
     self.openOutputBtn.hidden = YES;
 
@@ -2528,8 +2527,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                     ? obj[@"summary"] : nil;
                 self.applyOutputPath = [obj[@"output_path"] isKindOfClass:[NSString class]]
                     ? obj[@"output_path"] : nil;
-                self.applyReportPath = [obj[@"report_path"] isKindOfClass:[NSString class]]
-                    ? obj[@"report_path"] : nil;
                 self.outputRoot = self.applyOutputPath;
                 if (self.unprocessedRequestPaths.count)
                     self.applySummary = LUFSpotJoinSentences(self.applySummary ?: @"Processing finished",
@@ -2719,12 +2716,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                      message:message style:NSAlertStyleCritical];
     } else if (!self.activeTaskIsDryRun) {
         // Build the completion message from the captured result line.
-        NSMutableArray<NSString *> *paths = [NSMutableArray array];
-        if (self.applyOutputPath.length) [paths addObject:[@"Output folder: " stringByAppendingString:self.applyOutputPath]];
-        if (self.applyReportPath.length) [paths addObject:[@"CSV report: " stringByAppendingString:self.applyReportPath]];
         NSString *outStr = self.applySummary.length ? self.applySummary :
             @"Processing finished, but no completion summary was returned.";
-        if (paths.count) outStr = [outStr stringByAppendingFormat:@"\n\n%@", [paths componentsJoinedByString:@"\n"]];
+        if (self.applyOutputPath.length) outStr = [outStr stringByAppendingFormat:@"\n\nOutput folder: %@", self.applyOutputPath];
         NSString *applySummaryCopy = [self.applySummary copy];
         self.lastApplySummary = applySummaryCopy;
         [self showResult:outStr];
@@ -2737,7 +2731,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.taskErrorBuffer = nil;
     self.applySummary = nil;
     self.applyOutputPath = nil;
-    self.applyReportPath = nil;
     self.activeOperation = nil;
     self.activeRequestPaths = nil;
     self.activeRequestPathSet = nil;
@@ -3372,8 +3365,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         (hasUnprocessed ? @"Some files were not processed" : @"Normalization finished");
     content.body = summary;
     content.sound = [UNNotificationSound defaultSound];
-    content.categoryIdentifier = @"APPLY_COMPLETE";
-    content.userInfo = @{@"outputPath": self.applyOutputPath ?: @"", @"reportPath": self.applyReportPath ?: @""};
+    content.categoryIdentifier = self.applyOutputPath.length ? @"APPLY_COMPLETE" : @"APPLY_COMPLETE_NO_OUTPUT";
+    content.userInfo = @{@"outputPath": self.applyOutputPath ?: @""};
     return content;
 }
 
@@ -3386,7 +3379,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
     // Batch completion does not invalidate previews for untouched inputs.
     self.applyDone = YES;
-    self.openOutputBtn.hidden = !self.outputRoot.length;
+    [self restorePublishedOutputAccess];
     [self updateFilteredFileList];
     [self updateStatusForCount];
 }
@@ -3430,8 +3423,6 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         NSDictionary *userInfo = response.notification.request.content.userInfo;
         NSString *outPath = [userInfo[@"outputPath"] isKindOfClass:[NSString class]]
             ? userInfo[@"outputPath"] : nil;
-        NSString *repPath = [userInfo[@"reportPath"] isKindOfClass:[NSString class]]
-            ? userInfo[@"reportPath"] : nil;
         NSString *action = response.actionIdentifier;
 
         if ([action isEqualToString:@"SHOW_APP"] || [action isEqualToString:UNNotificationDefaultActionIdentifier]) {
@@ -3442,8 +3433,6 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             [self performApply:nil];
         } else if ([action isEqualToString:@"OPEN_FOLDER"] && outPath.length) {
             [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
-        } else if ([action isEqualToString:@"OPEN_REPORT"] && repPath.length) {
-            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:repPath]];
         }
         completionHandler();
     });

@@ -3,11 +3,9 @@
 
 from __future__ import annotations
 
-import datetime
 import json
 import os
 import sys
-import uuid
 from typing import Any, TextIO
 
 sys.dont_write_bytecode = True
@@ -130,7 +128,7 @@ def run(request: dict[str, Any]) -> int:
         )
 
     def emit_file_done(row, current, total):
-        columns = C.PREVIEW_COLUMNS if operation == "analyze" else C.REPORT_COLUMNS
+        columns = C.PREVIEW_COLUMNS if operation == "analyze" else C.RESULT_COLUMNS
         fields = {
             "current": current,
             "total": total,
@@ -174,31 +172,15 @@ def run(request: dict[str, Any]) -> int:
         target_lufs=request.get("target_lufs", C.TARGET_LUFS),
     )
     C._check_cancelled()
-    try:
-        os.makedirs(output_root, exist_ok=True)
-    except OSError as exc:
-        raise C._filesystem_tool_error("Could not create the report folder", exc, access="output") from exc
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    report_candidate = os.path.join(
-        output_root, f"LUFSpot_report_{stamp}_{uuid.uuid4().hex[:8]}.csv"
-    )
-    report_path: str | None = report_candidate
     counts, summary = C.summarize(rows)
-    report_error = None
-    try:
-        C.write_csv(report_candidate, rows)
-    except C.ToolError as exc:
-        report_path = None
-        report_error = str(exc)
-        summary += ". Could not save the report: " + report_error
+    # The output folder may not exist when the run published nothing.
+    published = any(row["output_path"] for row in rows)
     _emit(
         operation,
         "result",
         summary=summary,
-        output_path=output_root,
-        report_path=report_path,
+        output_path=output_root if published else None,
         counts=counts,
-        report_error=report_error,
     )
     return 2 if counts.get("FAILED", 0) else 0
 

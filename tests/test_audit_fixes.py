@@ -1,6 +1,5 @@
 """Regressions for input stability, metadata preservation, and cleanup."""
 
-import errno
 import os
 import shutil
 import subprocess
@@ -119,23 +118,6 @@ def test_output_subdirectory_symlink_cannot_escape(tmp_path):
     with pytest.raises(C.ToolError, match="outside the output folder"):
         C._build_destinations([str(source)], str(output), {str(source): str(library)})
     assert not list(elsewhere.iterdir())
-
-
-def test_failed_report_write_preserves_previous_report(tmp_path):
-    report = tmp_path / "report.csv"
-    report.write_bytes(b"previous report")
-
-    def rows():
-        yield {"input_path": "song.mp3", "status": "NORMALIZED"}
-        raise OSError(errno.ENOSPC, "disk full")
-
-    with pytest.raises(C.ToolError, match="Disk full"):
-        C.write_csv(str(report), rows())
-    assert report.read_bytes() == b"previous report"
-    assert not list(tmp_path.glob("*.lufspot_tmp"))
-    new_report = tmp_path / "new-report.csv"
-    C.write_csv(str(new_report), [{"input_path": "song\nname.mp3", "status": "NORMALIZED"}])
-    assert '"song\nname.mp3"' in new_report.read_text()
 
 
 @pytest.mark.parametrize("metadata", ["ape_text", "ape_artwork", "id3v1"])

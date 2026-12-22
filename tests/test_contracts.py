@@ -9,8 +9,6 @@ import subprocess
 import sys
 import time
 import unicodedata
-from csv import DictReader
-from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -398,19 +396,11 @@ def test_batch_keeps_streamed_results_before_cancellation():
     assert [row["input_path"] for row in streamed] == ["first.mp3"]
 
 
-def test_reporting_helpers_preserve_schema_escaping_and_counts(tmp_path):
+def test_summary_counts_results():
     rows = [
         {**C._blank_row("a,track.mp3", "out/a.mp3"), "status": "NORMALIZED"},
         {**C._blank_row("b.mp3", ""), "status": "FAILED", "warnings": "bad, input"},
     ]
-    report = tmp_path / "report.csv"
-    C.write_csv(str(report), rows)
-    parsed = list(DictReader(StringIO(report.read_text())))
-    assert list(parsed[0]) == C.REPORT_COLUMNS
-    assert parsed[0]["input_path"] == "a,track.mp3"
-    assert parsed[1]["warnings"] == "bad, input"
-    assert parsed[1]["output_path"] == ""
-
     counts, summary = C.summarize(rows)
     assert counts["NORMALIZED"] == 1
     assert counts["FAILED"] == 1
@@ -571,26 +561,8 @@ def test_worker_normalize_returns_result_and_exit_two_for_file_failure(tmp_path,
     assert event["type"] == "result"
     assert event["counts"]["FAILED"] == 1
     assert "files" not in event
-    assert Path(event["report_path"]).is_file()
-
-
-def test_worker_report_failure_is_a_structured_result(tmp_path, capsys):
-    source = str(tmp_path / "song.mp3")
-    output = tmp_path / "out"
-    row = {**C._blank_row(source, str(output / "song.mp3")), "status": "NORMALIZED"}
-    with (
-        patch.object(W.C, "install_signal_handlers"),
-        patch.object(W.C, "find_tools", return_value={}),
-        patch.object(W.C, "process_paths", return_value=([row], str(output))),
-        patch.object(W.C, "write_csv", side_effect=C.ToolError("Disk full")),
-    ):
-        code = W.run({"protocol_version": 4, "operation": "normalize", "paths": [source]})
-    event = json.loads(capsys.readouterr().out)
-    assert code == 0
-    assert event["type"] == "result"
-    assert event["report_path"] is None
-    assert event["report_error"] == "Disk full"
-    assert "Could not save the report" in event["summary"]
+    assert event["output_path"] is None
+    assert not output.exists()
 
 
 def test_core_import_does_not_replace_signal_handlers():
@@ -720,7 +692,7 @@ def test_appkit_quit_and_nonblocking_finalizer_contracts():
 
 
 @pytest.mark.integration
-def test_worker_normalizes_only_requested_subset_and_reports_that_batch(
+def test_worker_normalizes_only_requested_subset(
     tools, temp_dir, generate_mp3,
 ):
     library = temp_dir / "Library"
@@ -777,9 +749,7 @@ def test_worker_normalizes_only_requested_subset_and_reports_that_batch(
         assert Path(row["output_path"]).is_file()
     assert not (published_root / "Artist" / "Album" / "untouched.mp3").exists()
     assert len(list(output.rglob("*.mp3"))) == 2
-    report = list(DictReader(StringIO(Path(events[-1]["report_path"]).read_text())))
-    assert {row["input_path"] for row in report} == set(selected)
-    assert all(float(row["target_lufs"]) == -18.5 for row in report)
+    assert {path.suffix for path in output.rglob("*") if path.is_file()} == {".mp3"}
     assert all(Path(path).read_bytes() == original for path, original in originals.items())
     assert not list(output.rglob("*.lufspot*_tmp"))
 
@@ -787,7 +757,7 @@ def test_worker_normalizes_only_requested_subset_and_reports_that_batch(
 @pytest.mark.integration
 @pytest.mark.parametrize("operation", ["analyze", "normalize"])
 @pytest.mark.parametrize("collection", ["excluded_only", "mixed", "duplicate_identity"])
-def test_worker_collection_omissions_keep_real_results_and_reports(
+def test_worker_collection_omissions_keep_real_results(
     tools, temp_dir, generate_mp3, operation, collection,
 ):
     output = temp_dir / "chosen-output"
@@ -820,12 +790,10 @@ def test_worker_collection_omissions_keep_real_results_and_reports(
     expected = [] if collection == "excluded_only" else [str(outside)]
     assert [event["row"]["input_path"] for event in done] == expected
     assert len(done) < len(paths)  # The app must accept this valid collector shortfall.
-    assert Path(events[-1]["output_path"]) == output / C.OUTPUT_FOLDER_NAME
+    published_nothing = operation == "normalize" and not expected
+    assert events[-1]["output_path"] == (
+        None if published_nothing else str(output / C.OUTPUT_FOLDER_NAME))
     if operation == "normalize":
-        report_path = Path(events[-1]["report_path"])
-        assert report_path.is_file()
-        report = list(DictReader(StringIO(report_path.read_text())))
-        assert [row["input_path"] for row in report] == expected
         for event in done:
             assert event["row"]["status"] in {"NORMALIZED", "CAP_NORMALIZED"}
             assert Path(event["row"]["output_path"]).is_file()

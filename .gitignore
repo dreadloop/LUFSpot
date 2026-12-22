@@ -31,11 +31,10 @@ venv/
 *.pem
 *.key
 
-# Generated audio and reports; tests create synthetic media in temporary folders
+# Generated audio; tests create synthetic media in temporary folders
 *.mp3
 *.wav
 sample_run/
-LUFSpot_report_*.csv
 
 # Logs
 *.log

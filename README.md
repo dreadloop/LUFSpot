@@ -106,8 +106,7 @@ Changing the target clears planned gains. Analyze tracks again before normalizin
 **Analyze Selected** refreshes only the selected tracks; other tracks need analysis at
 the new target too. Invalid entries show a validation message. Escape restores the last
 saved target. MP3 gain uses roughly 1.5 dB steps, and the peak ceiling can prevent a
-track from reaching the target. CSV reports record the target in `target_lufs`. Read
-columns by name rather than position.
+track from reaching the target.
 
 **Analyze Selected** analyzes all selected tracks, including failed and previously
 normalized tracks. **Analyze All** analyzes the whole list, including tracks hidden by
@@ -123,10 +122,10 @@ that need no copy stay unchanged.
 
 After a batch, ready tracks that were not processed can run immediately. Analyze
 completed, failed, or interrupted tracks before processing them again. At the same
-target, **Analyze Selected** preserves other tracks' plans. Each batch reports only the
-tracks it processes. Inputs inside that run's output folder and duplicate files are
+target, **Analyze Selected** preserves other tracks' plans. Each batch summary covers only
+the tracks it processes. Inputs inside that run's output folder and duplicate files are
 excluded. The completion notice identifies unprocessed inputs; analyze them before
-retrying. Completed outputs and reports remain accessible.
+retrying. Completed outputs remain accessible.
 
 Adding or removing inputs clears planned gains. Analyze the list again before
 normalizing.
@@ -190,20 +189,10 @@ termination can leave temporary files behind.
   while the worker retains ownership. Startup never deletes files by filename
   suffix; a forced termination can leave temporary files for manual review.
 
-Each completed normalization attempts to write a CSV report with a unique name. Reports
-contain full input and output paths; redact them before sharing reports or screenshots
-of file details. Reports appear only after writing finishes and never replace an
-existing report. Only published outputs have `output_path` and result measurements.
-Failed, skipped, and unchanged rows leave these fields empty. Failed and skipped rows
-leave `actual_mp3_gain_db` empty; unchanged rows record `+0.00`. That field uses the
-established reporting convention of 1.5 dB per MP3 step. Gain selection and safety
-checks use the exact step of approximately 1.50515 dB. Columns:
+The Gain column uses the established convention of 1.5 dB per MP3 step. Gain selection
+and safety checks use the exact step of approximately 1.50515 dB.
 
-`input_path`, `output_path`, `target_lufs`, `original_lufs`, `original_tp`, `ideal_gain_db`,
-`peak_limited_max_gain_db`, `actual_mp3_gain_db`, `resulting_lufs`,
-`resulting_tp`, `status`, `reason`, `warnings`.
-
-Internal/report statuses are `READY`, `CAP_READY`, `CAP_NORMAL`, `NORMAL`,
+Internal statuses are `READY`, `CAP_READY`, `CAP_NORMAL`, `NORMAL`,
 `NORMALIZED`, `CAP_NORMALIZED`, `ALREADY_CAP_NORMAL`, `ALREADY_NORMAL`,
 `FAILED`, `SKIPPED_NOT_MP3`, and `SKIPPED_NOT_FOUND`. The app translates these
 into concise user-facing labels.
@@ -230,10 +219,8 @@ LUFSpot supports its macOS app, not a normalization command-line interface. The 
 protocol is private. [AGENTS.md](AGENTS.md) records project rules. The
 [changelog](CHANGELOG.md) lists user-visible changes. [Performance
 notes](docs/PERFORMANCE.md) describe the synthetic benchmark.
-[sample_report.csv](sample_report.csv) uses fictitious paths and measurements; real
-`LUFSpot_report_*.csv` files stay out of Git. Development installs allow compatible
-Mutagen updates. App builds pin its version in `requirements-runtime.txt` and
-`app/release-dependencies.json`.
+Development installs allow compatible Mutagen updates. App builds pin its version in
+`requirements-runtime.txt` and `app/release-dependencies.json`.
 
 ## Limitations
 
@@ -249,7 +236,7 @@ Mutagen updates. App builds pin its version in `requirements-runtime.txt` and
 LUFSpot remembers the main window's size and position between launches and keeps it
 visible if the display arrangement changes. It stores settings in macOS user defaults.
 Its analysis cache stays in memory for the current session. Processing writes temporary
-files and saves requested outputs and reports. The app has no analytics or network
+files and saves requested outputs. The app has no analytics or network
 service. Setup and build commands may contact package repositories for declared
 dependencies.
 

@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures
-import csv
 import ctypes
 import errno
 import hashlib
@@ -362,8 +361,8 @@ def _run(tools, cmd, timeout=SHORT_TOOL_TIMEOUT_SECONDS, operation="tool", **kw)
 
 
 # ffmpeg tags messages with a component and memory address, such as
-# "[mp3 @ 0x6000012c8000]", and repeats full paths. Reasons appear in the app and
-# reports, so keep the message and show only file names.
+# "[mp3 @ 0x6000012c8000]", and repeats full paths. Reasons appear in the app, so
+# keep the message and show only file names.
 _TOOL_CONTEXT = re.compile(r"\[[^\[\]]* @ 0x[0-9a-fA-F]+\]\s*")
 
 
@@ -1123,7 +1122,7 @@ def no_reencode_detected(original, result, expected_gain_db, tools, duration=Non
         )
         if orig_sr != result_sr:
             return False  # Sample rate change = re-encode
-        # This API accepts the nominal gain shown in reports. Recover the
+        # This API accepts the nominal gain shown in results. Recover the
         # integer step count to compare the exact MP3 multiplier.
         g = 2 ** (expected_gain_db / STEP_DB / 4.0)
         sample_count = 0
@@ -1380,7 +1379,7 @@ def _blank_row(input_path, output_path, target_lufs=TARGET_LUFS):
 
 
 def _failed_row(src, error, target_lufs=TARGET_LUFS):
-    """Build a report row marking a file as failed with the given error."""
+    """Build a result row marking a file as failed with the given error."""
     row = _blank_row(src, None, target_lufs)
     row["status"] = "FAILED"
     row["warnings"] = str(error)
@@ -1444,7 +1443,7 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None, target_lufs=TARGET_
 
 
 def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
-    """Normalize a single file. Returns a report row dict."""
+    """Normalize a single file. Returns a result row dict."""
     row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache,
                                           target_lufs=target_lufs)
     # Apply rows name only verified, published outputs. Failures and no-copy
@@ -1565,7 +1564,7 @@ PREVIEW_COLUMNS = [
 def preview_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     """Analyze a single file and return a plan without applying changes.
 
-    Returns a report-row-style dict with analysis results and the planned
+    Returns a result-row-style dict with analysis results and the planned
     gain step, but never modifies any file.
     """
     row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache,
@@ -1705,7 +1704,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
     """Run *worker_fn* over *destinations* with optional parallelism.
 
     *destinations* is a list of ``(src, dst)`` tuples.  Returns a list of
-    report-row dicts in the same order.
+    result-row dicts in the same order.
 
     If *on_result* is provided it is invoked as
     ``on_result(row, current, total)`` once per file after the worker
@@ -1857,47 +1856,14 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
 
 
 # ---------------------------------------------------------------------------
-# Reporting helpers
+# Result helpers
 # ---------------------------------------------------------------------------
 
-REPORT_COLUMNS = [
+RESULT_COLUMNS = [
     "input_path", "output_path", "target_lufs", "original_lufs", "original_tp",
     "ideal_gain_db", "peak_limited_max_gain_db", "actual_mp3_gain_db",
     "resulting_lufs", "resulting_tp", "status", "reason", "warnings",
 ]
-
-
-def write_csv(report_path, rows):
-    """Publish a complete, synced report without replacing an existing file."""
-    temporary = None
-    try:
-        directory = os.path.dirname(report_path) or "."
-        os.makedirs(directory, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(suffix=".lufspot_tmp", dir=directory)
-        _register_tmp(temporary)
-        with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=REPORT_COLUMNS)
-            w.writeheader()
-            for row in rows:
-                w.writerow({key: row.get(key, "") for key in REPORT_COLUMNS})
-            f.flush()
-            os.fsync(f.fileno())
-        _check_cancelled()
-        _publish_exclusive(temporary, report_path)
-    except FileExistsError as exc:
-        raise ToolError("Report already exists; choose a different report path") from exc
-    except OSError as exc:
-        raise _filesystem_tool_error("Could not save the report", exc, access="output") from exc
-    finally:
-        if temporary is not None:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                _unregister_tmp(temporary)
-            except OSError:
-                pass
-            else:
-                _unregister_tmp(temporary)
 
 
 def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:
