@@ -17,7 +17,7 @@ How the README images were made, so they can be recaptured when the window chang
 
 ## Fixtures
 
-Twelve generated MP3s with invented titles: Clover, Ember Street, Escapement, Ferry at Dawn, Harbor Lights, Long Grass, Low Tide, Night Market, Paper Fire, Salt Air, Second Hand, and Winding Down. Make them from ffmpeg noise and sine sources (`anoisesrc` plus `sine`, encoded with `libmp3lame`) at different levels, so the list shows a spread of gains. Make one already at the target loudness and one limited by true peak, so both of those statuses appear. Confirm that every ready fixture normalizes before recording.
+Twelve generated MP3s with invented titles: Clover, Ember Street, Escapement, Ferry at Dawn, Harbor Lights, Long Grass, Low Tide, Night Market, Paper Fire, Salt Air, Second Hand, and Winding Down. Make them from ffmpeg noise and sine sources (`anoisesrc` plus `sine`, encoded with `libmp3lame`) at different levels, so the list shows a spread of gains. Make each about 2.5 minutes long, so Processing stays visible in the animation. Make one already at the target loudness and one limited by true peak, so both of those statuses appear. Confirm that every ready fixture normalizes before recording.
 
 ## App
 
