@@ -19,7 +19,7 @@ import pytest
 @pytest.mark.parametrize("method,args,stdout,stderr", [
     (C._probe_all, (), b'{"streams":[{"codec_type":"audio","codec_name":"mp3"}]}', b'partial probe'),
     (C._get_frame_count, (), b'417\n417\n', b'partial packets'),
-    (C._get_sample_rate, (), b'44100\n', b'partial rate'),
+    (C._get_sample_rate, (), b'{"streams":[{"codec_type":"audio","sample_rate":"44100"}]}', b'partial rate'),
     (C.measure_true_peak, (), b'', b'Peak level dB: -9.0\npartial measurement'),
 ])
 def test_failed_tool_output_cannot_pass_measurement(method, args, stdout, stderr):
@@ -30,6 +30,17 @@ def test_failed_tool_output_cannot_pass_measurement(method, args, stdout, stderr
                 method("input", tools, sr=44100)
             else:
                 method("input", tools, *args)
+
+
+def test_sample_rate_ignores_stream_side_data():
+    # ffprobe 9.0 lists ReplayGain side data that nobody asked for. Its CSV
+    # output then ends the rate with a comma.
+    def ffprobe(_tools, cmd, **_kwargs):
+        rate = b'44100,\n' if any("csv" in part for part in cmd) else (
+            b'{"streams":[{"codec_type":"audio","sample_rate":"44100","side_data_list":[{}]}]}')
+        return subprocess.CompletedProcess(cmd, 0, rate, b"")
+    with patch.object(C, "_run", side_effect=ffprobe):
+        assert C._get_sample_rate("input", {"ffprobe": "ffprobe"}) == 44100
 
 
 @pytest.mark.parametrize("samples", [[], [math.nan], [math.inf], [-math.inf]])

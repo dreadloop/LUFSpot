@@ -343,17 +343,23 @@ def verify(original: pathlib.Path, sources: pathlib.Path | None = None) -> None:
                 check=True,
             )
             shutil.copyfile(inputs / "stereo.mp3", inputs / f"cover-{extension}.mp3")
+        # ffprobe reports ReplayGain tags as extra stream data.
+        shutil.copyfile(inputs / "stereo.mp3", inputs / "replaygain.mp3")
         fixture_setup = """
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from mutagen.id3 import ID3, APIC, TIT2
+from mutagen.id3 import ID3, APIC, TIT2, TXXX
 folder = Path(sys.argv[2])
 for ext, mime in (("png", "image/png"), ("jpg", "image/jpeg")):
     tags = ID3(folder / f"cover-{ext}.mp3")
     tags.add(TIT2(encoding=3, text=["Synthetic test title"]))
     tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=(folder / f"cover.{ext}").read_bytes()))
     tags.save()
+tags = ID3(folder / "replaygain.mp3")
+tags.add(TXXX(encoding=3, desc="replaygain_track_gain", text=["-3.00 dB"]))
+tags.add(TXXX(encoding=3, desc="replaygain_track_peak", text=["0.500000"]))
+tags.save()
 """
         subprocess.run(
             [
@@ -400,13 +406,13 @@ for ext, mime in (("png", "image/png"), ("jpg", "image/jpeg")):
         originals = file_hashes()
         preview = result_rows("analyze", files)
         check(
-            len(preview) == 5 and all(row["status"] == "READY" for row in preview),
+            len(preview) == len(files) and all(row["status"] == "READY" for row in preview),
             f"Unexpected preview: {preview}",
         )
         check(file_hashes() == originals, "Analysis changed an input")
         rows = result_rows("normalize", files)
         check(
-            len(rows) == 5
+            len(rows) == len(files)
             and all(row["status"] == "NORMALIZED" and row["can_restore"] for row in rows),
             f"Normalization failed: {rows}",
         )
@@ -417,7 +423,7 @@ for ext, mime in (("png", "image/png"), ("jpg", "image/jpeg")):
         )
         repeat_rows = result_rows("normalize", files)
         check(
-            len(repeat_rows) == 5
+            len(repeat_rows) == len(files)
             and all(
                 row["status"] in ("ALREADY_NORMAL", "ALREADY_CAP_NORMAL") for row in repeat_rows
             )
@@ -426,7 +432,7 @@ for ext, mime in (("png", "image/png"), ("jpg", "image/jpeg")):
         )
         restored = result_rows("restore", files)
         check(
-            len(restored) == 5 and all(row["status"] == "RESTORED" for row in restored),
+            len(restored) == len(files) and all(row["status"] == "RESTORED" for row in restored),
             f"Restoring failed: {restored}",
         )
         check(file_hashes() == originals, "Restoring did not return the original files")
@@ -439,7 +445,7 @@ for ext, mime in (("png", "image/png"), ("jpg", "image/jpeg")):
         inspect_bundle(app)
         print(
             "Release verification passed: relocated startup, bundled-runtime isolation, "
-            "missing-component rejection, five MP3s normalized in place and restored to their "
+            "missing-component rejection, six MP3s normalized in place and restored to their "
             "original bytes, no repeated rewrites, and damaged-file rejection."
         )
 

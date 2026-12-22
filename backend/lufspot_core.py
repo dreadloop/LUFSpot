@@ -1665,17 +1665,10 @@ def _decode_raw_stream(path, tools, duration=None):
 
 def _get_sample_rate(path, tools):
     """Get the native sample rate of an audio file."""
-    cmd = [
-        tools["ffprobe"], "-v", "error",
-        "-show_entries", "stream=sample_rate",
-        "-select_streams", "a:0", "-of", "csv=p=0", path,
-    ]
-    proc = _run(tools, cmd, operation="Sample-rate probe")
-    _require_success(proc, "Sample-rate probe")
-    out = proc.stdout.decode().strip()
-    if not out:
+    rate = _probe_all(path, tools)["sample_rate"]
+    if not rate:
         raise ToolError("Could not read the sample rate.")
-    return int(out.splitlines()[0])
+    return rate
 
 
 def _decodes_identically(first, second, tools, duration=None):
