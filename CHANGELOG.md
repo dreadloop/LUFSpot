@@ -5,10 +5,13 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 ## Unreleased
 
+## 2.0.0
+
 ### Added
 
 - **Restore Original** in the row and File menus undoes the gain changes recorded in a
-  file. It verifies the result before replacing the file.
+  file, including any that MP3Gain or a similar tool made before LUFSpot. It verifies the
+  result before replacing the file.
 
 ### Changed
 
