@@ -33,14 +33,14 @@
     }
   },
   "mp3rgain": {
-    "version": "3.9.2",
+    "version": "3.20.1",
     "binary": {
-      "url": "https://github.com/M-Igashi/mp3rgain/releases/download/v3.9.2/mp3rgain-v3.9.2-macos-universal.tar.gz",
-      "sha256": "88376344fcdbefb5382910e62077186fb5f2684dc9f2a7ffe9286fc439a37ba9"
+      "url": "https://github.com/M-Igashi/mp3rgain/releases/download/v3.20.1/mp3rgain-v3.20.1-macos-universal.tar.gz",
+      "sha256": "870c693f1f994039b5749fa4fb71a4d3d57df69f2b6e6c2a7efbfd1b8e18259f"
     },
     "source": {
-      "url": "https://github.com/M-Igashi/mp3rgain/archive/refs/tags/v3.9.2.tar.gz",
-      "sha256": "882c2c7dda84d04189233764f74586721db46426f6724c67551e1987b7b4f81d"
+      "url": "https://github.com/M-Igashi/mp3rgain/archive/refs/tags/v3.20.1.tar.gz",
+      "sha256": "e17694202e64c5771ea62955dde44d4336282c836c89d9a489f958c419197a4d"
     }
   }
 }
