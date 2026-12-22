@@ -21,6 +21,7 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 - The **LUFSpot Normalized Audio** and **Normalized Audio** folders are now ordinary
   folders, so imports no longer skip them. Existing copies stay where they are.
 - Each track shows **Processing** while it is being analyzed, normalized, or restored.
+- Tracks from an added folder are listed by name, in the same order as Finder.
 - VoiceOver announces the drop area when files are dragged over the list.
 - Analyzing and normalizing are faster. In tests with four generated tracks, analyzing was
   at least 2 times faster and normalizing at least 2.8 times faster.

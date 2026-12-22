@@ -1927,9 +1927,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                 }
             }
 
-            // Enumerate folder contents in background (same as addFolderContents:).
+            // The file system returns folder contents in no useful order.
             NSMutableArray *folderMP3s = [NSMutableArray array];
             for (NSString *folderPath in dirPaths) {
+                NSMutableArray<NSString *> *found = [NSMutableArray array];
                 NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:folderPath];
                 NSString *fileName;
                 while ((fileName = [enumerator nextObject])) {
@@ -1946,9 +1947,11 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                                ![seenIdentities containsObject:identity]) {
                         [seenPaths addObject:canonical];
                         if (identity) [seenIdentities addObject:identity];
-                        [folderMP3s addObject:canonical];
+                        [found addObject:canonical];
                     }
                 }
+                [folderMP3s addObjectsFromArray:
+                    [found sortedArrayUsingSelector:@selector(localizedStandardCompare:)]];
             }
 
             dispatch_async(dispatch_get_main_queue(), ^{

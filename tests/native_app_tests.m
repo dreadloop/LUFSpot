@@ -1610,6 +1610,22 @@ static void TestCopyPresentation(NSString *root) {
             [NSSet setWithArray:[files subarrayWithRange:NSMakeRange(0, 2)]]],
             @"folder and file imports list old output folders and skip unfinished candidates");
     }
+    NSString *album = [root stringByAppendingPathComponent:@"Sorted Album"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[album stringByAppendingPathComponent:@"Disc 2"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray *names = @[@"2 Beta.mp3", @"10 alpha.mp3", @"11 Gamma.mp3", @"Disc 2/1 Delta.mp3", @"Echo.mp3"];
+    for (NSString *name in names.reverseObjectEnumerator)
+        [NSData.data writeToFile:[album stringByAppendingPathComponent:name] atomically:NO];
+    NSUInteger listed = app.fileList.count;
+    app.importCompletions = 0;
+    [app addFiles:@[album]];
+    NSDate *sortDeadline = [NSDate dateWithTimeIntervalSinceNow:2];
+    while (!app.importCompletions && sortDeadline.timeIntervalSinceNow > 0)
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    NSArray *added = [[app.fileList subarrayWithRange:NSMakeRange(listed, app.fileList.count - listed)] valueForKey:@"path"];
+    NSMutableArray *expected = [NSMutableArray array];
+    for (NSString *name in names) [expected addObject:[app canonicalInputPath:[album stringByAppendingPathComponent:name]]];
+    Check([added isEqual:expected], @"a folder's tracks are listed by name in Finder order");
     [app.window close];
 }
 
