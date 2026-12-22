@@ -2,22 +2,29 @@
 
 ## Product invariants
 
-- Never modify an input file.
+- Replace an input file only with a fully verified candidate, in one atomic step, and
+  only if the input is unchanged since analysis. On failure or cancellation, leave the
+  input untouched.
+- Keep no backup. Undo relies on the `MP3GAIN_UNDO` tag, so never replace a file unless a
+  trial undo of the candidate restores the original audio.
+- A replaced file gets a new modified date. Preserve its creation date, extended
+  attributes, permissions and ACL. Refuse locked files, read-only files and files with
+  more than one hard link. Replace a symlink's target, never the link.
+- Restore Original follows the same replacement rules as normalizing.
 - Never transcode. Only `mp3rgain` may change MP3 frame/global-gain data.
-- Publish changed output only after every verification check passes.
 - Treat missing/inconclusive verification as failure and remove the candidate.
 - Default to approximately -14 LUFS; custom targets range from -30 to -5 LUFS
   with up to one decimal place. Preserve the -1 dBTP boost peak ceiling.
   Do not add limiting, compression, or formats incidentally.
-- Already-normal or immutably peak-capped tracks produce no duplicate copy.
+- Never rewrite already-normal or immutably peak-capped tracks.
 
 ## Contracts
 
 - `backend/lufspot_core.py` owns collection, analysis, gain selection,
-  verification, transactional publication, result summaries, and the analysis-cache
+  verification, atomic replacement, restoring, result summaries, and the analysis-cache
   schema.
 - Pass the validated target explicitly per operation; never mutate a global
-  target. Preview and result rows include `target_lufs`.
+  target. Preview and result rows include `target_lufs`, which is empty when restoring.
 - Cache documents are `{version: 1, entries: {...}}`. Each entry contains the
   canonical path, size, nanosecond mtime, SHA-256, complete analysis, and probe
   data. Never reuse it without revalidating the fingerprint.
@@ -30,9 +37,12 @@
   finished, and after the terminal event. Normal completion
   ends with exactly one `result` or `fatal_error`; signal cancellation cleans up
   and terminates by that signal without a terminal event. Stderr is
-  diagnostic-only. AppKit must use returned `input_path`/`output_path` mappings
-  rather than reconstructing destinations. Protocol version 4 audio requests accept `target_lufs`, defaulting
-  to -14 when omitted. Measurements in the version 1 cache remain target-independent.
+  diagnostic-only. Protocol version 5 has the operations `check_dependencies`,
+  `analyze`, `normalize` and `restore`. Analyze and normalize requests accept
+  `target_lufs`, defaulting to -14 when omitted; restore rejects it. Rows carry the
+  boolean `can_restore`. Measurements in the version 1 cache remain target-independent.
+- Candidates live in a private `*.lufspot_tmp` folder beside the real file. Collection
+  and imports skip those folders.
 - Internal JSON status codes are stable. Translate them only at the UI edge.
 
 ## Commands
@@ -89,9 +99,9 @@ cases for safety changes.
   detail to the reasoning required, not the number of files.
 - Summarize meaningful secondary changes without listing every file or
   restating the diff. Use short paragraphs or bullets as appropriate.
-- Call out changes to transactional publication, verification checks, the
+- Call out changes to atomic replacement or restoring, verification checks, the
   analysis-cache schema, the worker protocol, status codes,
-  filename/destination behavior, the loudness target or peak ceiling, or macOS
+  preserved file attributes, the loudness target or peak ceiling, or macOS
   packaging and signing explicitly.
 
 ## Changelog

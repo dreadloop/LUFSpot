@@ -34,7 +34,6 @@ def test_native_app_requests_review_and_large_table(tmp_path):
     library = tmp_path / "Library/Artist/Album"
     library.mkdir(parents=True)
     (library / "track.mp3").write_bytes(b"fixture")
-    (tmp_path / "published.mp3").write_bytes(b"published fixture")
     result = subprocess.run([str(binary), str(tmp_path)], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     metrics = json.loads(result.stdout)
@@ -76,25 +75,18 @@ def test_native_app_requests_review_and_large_table(tmp_path):
     }
     assert W._validate_request(metrics["dependency_request"])["operation"] == "check_dependencies"
     request = W._validate_request(metrics["request"])
-    destinations, output = C._build_destinations(request["paths"], request["output_dir"], request["content_roots"])
-    assert len(destinations) == 1
-    assert Path(destinations[0][0]).resolve() == (library / "track.mp3").resolve()
-    assert Path(destinations[0][1]) == Path(output) / "Artist/Album/track.mp3"
+    collected = C._collect_items(request["paths"])
+    assert [Path(path).resolve() for path in collected] == [(library / "track.mp3").resolve()]
     selected = W._validate_request(metrics["selected_request"])
     assert selected["paths"] == request["paths"]
-    assert set(selected["content_roots"]) == set(selected["paths"])
     assert set(selected["analysis_cache"]["entries"]) == set(selected["paths"])
     assert selected["target_lufs"] == -18.5
-    selected_destinations, selected_output = C._build_destinations(
-        selected["paths"], selected["output_dir"], selected["content_roots"],
-    )
-    assert len(selected_destinations) == 1
-    assert Path(selected_destinations[0][0]).resolve() == (library / "track.mp3").resolve()
-    assert Path(selected_destinations[0][1]) == Path(selected_output) / "Artist/Album/track.mp3"
     analysis = W._validate_request(metrics["analysis_selected_request"])
     assert analysis["operation"] == "analyze"
     assert len(analysis["paths"]) == 3
-    assert set(analysis["content_roots"]) == set(analysis["paths"])
     assert analysis["target_lufs"] == -18.5
+    restore = W._validate_request(metrics["restore_request"])
+    assert restore["operation"] == "restore"
+    assert len(restore["paths"]) == 2
     assert metrics["status_measurements"] == 5000
     print(f"Native table: 5000 result updates in {metrics['large_table_seconds']:.3f}s")

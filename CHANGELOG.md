@@ -5,11 +5,29 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 ## Unreleased
 
-- Normalizing no longer writes a CSV report, and **Open Report** is gone from
-  notifications. Existing reports stay where they are. **Open Output Folder** appears
-  only when there are copies to show.
-- Each track shows **Processing** while it is being analyzed or normalized.
+### Added
+
+- **Restore Original** in the row and File menus undoes the gain changes recorded in a
+  file. It verifies the result before replacing the file.
+
+### Changed
+
+- **Normalizing now replaces your original files** instead of saving copies. Each new
+  version must pass every check and be undoable first, and LUFSpot keeps no backup. A
+  replaced file gets a new modified date and keeps its creation date, Finder tags, other
+  extended attributes, and permissions.
+- Locked files, read-only files, and files with more than one hard link are refused with
+  a reason. A symbolic link stays in place, and the file it points to is replaced.
+- The **LUFSpot Normalized Audio** and **Normalized Audio** folders are now ordinary
+  folders, so imports no longer skip them. Existing copies stay where they are.
+- Each track shows **Processing** while it is being analyzed, normalized, or restored.
 - VoiceOver announces the drop area when files are dragged over the list.
+
+### Removed
+
+- The save folder settings, **Open Output Folder**, and **Reveal Last Output** are gone.
+- Normalizing no longer writes a CSV report, and **Open Report** is gone from
+  notifications. Existing reports stay where they are.
 
 ## 1.1.0
 

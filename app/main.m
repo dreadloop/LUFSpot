@@ -6,10 +6,10 @@
 //    * accepts file/folder drops both on the app icon (NSApplication openFiles:)
 //      and inside the window (ReviewModeView),
 //    * offers an "Add Files\u2026" action for files and folders,
-//    * lets the user analyze to preview changes, then normalize them.
+//    * lets the user analyze to preview changes, then normalize or restore files in place.
 //
 //  The UI uses AppKit; the Python worker owns audio processing.
-//  Worker protocol v4 uses JSON stdin and JSON Lines stdout. Normal completion
+//  Worker protocol v5 uses JSON stdin and JSON Lines stdout. Normal completion
 //  requires one result or fatal_error; cancellation terminates by signal.
 //  Finalization waits for exit and pipe EOFs, with bounded drain/kill deadlines.
 //
@@ -27,13 +27,15 @@
 #import <UserNotifications/UserNotifications.h>
 #import <QuartzCore/QuartzCore.h>
 
-static const NSInteger LUFSpotWorkerProtocolVersion = 4;
+static const NSInteger LUFSpotWorkerProtocolVersion = 5;
 static const double LUFSpotDefaultTargetLUFS = -14.0;
 static const double LUFSpotMinTargetLUFS = -30.0;
 static const double LUFSpotMaxTargetLUFS = -5.0;
 static const NSInteger LUFSpotTargetDecimalPlaces = 1;
 static const NSUInteger LUFSpotMaxEventBytes = 64 * 1024 * 1024;
 static const NSUInteger LUFSpotMaxDiagnosticBytes = 64 * 1024;
+// The worker builds candidates in folders with this suffix. Never list their contents.
+static NSString * const LUFSpotWorkSuffix = @".lufspot_tmp";
 
 static BOOL LUFSpotValidWindowFrameRecord(id record) {
     if (![record isKindOfClass:NSString.class]) return NO;
@@ -475,20 +477,20 @@ static NSColor *LUFSpotListBorderColor(void) {
 
 @interface FileEntry : NSObject
 @property (nonatomic, copy) NSString *path;
-@property (nonatomic, copy) NSString *contentRoot;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, copy) NSString *lufs;
 @property (nonatomic, copy) NSString *truePeak;
 @property (nonatomic, copy) NSString *gain;
 @property (nonatomic, copy) NSString *status;
-@property (nonatomic, copy) NSString *outputPath;
-@property (nonatomic, copy) NSString *publishedOutputPath;
-@property (nonatomic, strong) NSNumber *publishedTargetLUFS;
 @property (nonatomic, copy) NSString *reason;
 @property (nonatomic, copy) NSString *warnings;
 @property (nonatomic, copy) NSString *resultingLufs;
 @property (nonatomic, copy) NSString *resultingTruePeak;
 @property (nonatomic, assign) BOOL analyzed;
+// Set only when the worker found nothing to undo. Unanalyzed files may be restorable.
+@property (nonatomic, assign) BOOL nothingToRestore;
+// The identity this row holds in the duplicate index. Replacing a file changes it.
+@property (nonatomic, strong) id fileIdentity;
 // Shown in place of the status while the worker handles this track. The status
 // stays as it was, so filters, counts and eligibility ignore a run's progress.
 @property (nonatomic, assign) BOOL processing;
@@ -498,14 +500,11 @@ static NSColor *LUFSpotListBorderColor(void) {
 + (instancetype)withPath:(NSString *)path {
     FileEntry *e = [[FileEntry alloc] init];
     e.path = path;
-    e.contentRoot = path.stringByDeletingLastPathComponent;
     e.name = [path lastPathComponent];
     e.lufs = @"";
     e.truePeak = @"";
     e.gain = @"";
     e.status = @"";
-    e.outputPath = @"";
-    e.publishedOutputPath = @"";
     e.reason = @"";
     e.warnings = @"";
     e.resultingLufs = @"";
@@ -522,10 +521,11 @@ static NSString *LUFSpotStatusLabel(NSString *status) {
     dispatch_once(&onceToken, ^{
         labels = @{
             @"READY": @"Ready", @"CAP_READY": @"Ready (peak-limited)",
-            @"CAP_NORMAL": @"Boost unavailable (no copy)", @"NORMAL": @"Already normal (no copy)",
+            @"CAP_NORMAL": @"Boost unavailable", @"NORMAL": @"Already normal",
             @"NORMALIZED": @"Normalized", @"CAP_NORMALIZED": @"Normalized (peak-limited)",
-            @"ALREADY_CAP_NORMAL": @"Boost unavailable (no copy)",
-            @"ALREADY_NORMAL": @"Already normal (no copy)",
+            @"RESTORED": @"Restored",
+            @"ALREADY_CAP_NORMAL": @"Boost unavailable",
+            @"ALREADY_NORMAL": @"Already normal",
             @"processing": @"Processing", @"FAILED": @"Failed", @"SKIPPED_NOT_MP3": @"Skipped (not MP3)",
             @"SKIPPED_NOT_FOUND": @"Skipped (missing)"
         };
@@ -619,6 +619,7 @@ static NSColor *LUFSpotStatusColor(NSString *status) {
         colors = @{
             @"READY": blue, @"CAP_READY": orange, @"CAP_NORMAL": orange, @"ALREADY_CAP_NORMAL": orange,
             @"NORMAL": green, @"ALREADY_NORMAL": green, @"NORMALIZED": green, @"CAP_NORMALIZED": green,
+            @"RESTORED": green,
             @"FAILED": red, @"processing": gray, @"SKIPPED_NOT_MP3": gray, @"SKIPPED_NOT_FOUND": gray,
         };
     });
@@ -702,7 +703,7 @@ static const CGFloat LUFSpotStatusSymbolSlot = 24;
 
 static NSArray<NSString *> *LUFSpotStatusOrder(void) {
     return @[@"READY", @"CAP_READY", @"CAP_NORMAL", @"NORMAL", @"NORMALIZED",
-             @"CAP_NORMALIZED", @"ALREADY_CAP_NORMAL", @"ALREADY_NORMAL",
+             @"CAP_NORMALIZED", @"ALREADY_CAP_NORMAL", @"ALREADY_NORMAL", @"RESTORED",
              @"SKIPPED_NOT_MP3", @"SKIPPED_NOT_FOUND", @"FAILED"];
 }
 
@@ -714,19 +715,32 @@ static BOOL LUFSpotValidResultRow(NSDictionary *row, NSString *operation) {
     } else if ([operation isEqualToString:@"normalize"]) {
         statuses = @[@"NORMALIZED", @"CAP_NORMALIZED", @"ALREADY_CAP_NORMAL", @"ALREADY_NORMAL",
                      @"SKIPPED_NOT_MP3", @"SKIPPED_NOT_FOUND", @"FAILED"];
+    } else if ([operation isEqualToString:@"restore"]) {
+        statuses = @[@"RESTORED", @"SKIPPED_NOT_MP3", @"SKIPPED_NOT_FOUND", @"FAILED"];
     } else {
         return NO;
     }
-    for (id value in row.allValues) {
-        if (![value isKindOfClass:NSString.class]) return NO;
+    for (NSString *key in row) {
+        id value = row[key];
+        if ([key isEqualToString:@"can_restore"]) {
+            if (![value isKindOfClass:NSNumber.class] ||
+                CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()) return NO;
+        } else if (![value isKindOfClass:NSString.class]) {
+            return NO;
+        }
     }
     NSString *status = row[@"status"];
-    if (!status.length || ![statuses containsObject:status]) return NO;
-    if ([status isEqualToString:@"NORMALIZED"] || [status isEqualToString:@"CAP_NORMALIZED"]) {
-        NSString *output = row[@"output_path"];
-        if (!output.length || !output.isAbsolutePath) return NO;
-    }
-    return YES;
+    return row[@"can_restore"] && status.length && [statuses containsObject:status];
+}
+
+// True when the worker replaced the file, so earlier measurements no longer apply.
+static BOOL LUFSpotFileWasReplaced(NSString *status) {
+    return [@[@"NORMALIZED", @"CAP_NORMALIZED", @"RESTORED"] containsObject:status ?: @""];
+}
+
+static NSString *LUFSpotOperationName(NSString *operation) {
+    if ([operation isEqualToString:@"analyze"]) return @"Analysis";
+    return [operation isEqualToString:@"restore"] ? @"Restore" : @"Normalization";
 }
 
 static BOOL LUFSpotValidCounts(NSDictionary *event) {
@@ -760,7 +774,7 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
 }
 @end
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSPathControlDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSMutableArray *pendingFiles;
 
@@ -777,7 +791,6 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
 @property (nonatomic, strong) NSButton *applyBtn;
 @property (nonatomic, strong) NSButton *applySelectedBtn;
 @property (nonatomic, strong) NSTextField *selectionLabel;
-@property (nonatomic, strong) NSButton *openOutputBtn;
 @property (nonatomic, strong) NSButton *cancelBtn;
 @property (nonatomic, strong) NSProgressIndicator *progressBar;
 @property (nonatomic, strong) NSTextField *statusLabel;
@@ -803,17 +816,13 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
     @property (nonatomic, assign) BOOL dryRunDone;
     @property (nonatomic, assign) BOOL applyDone;
     @property (nonatomic, copy) NSString *lastApplySummary;
-    @property (nonatomic, copy) NSString *outputRoot;
+    @property (nonatomic, copy) NSString *finishedOperation; // The change that set applyDone.
     @property (nonatomic, assign) NSInteger filterMode; // 0=All, 1=Failures, 2=Ready
 
     // Settings
-    @property (nonatomic, copy) NSString *defaultOutputDirectory;
-    @property (nonatomic, assign) BOOL askBeforeApply;
     @property (nonatomic, assign) BOOL showNotifications;
     @property (nonatomic, strong) NSWindow *settingsWindow;
-    @property (nonatomic, strong) NSPathControl *settingsPathControl;
     @property (nonatomic, strong) NSWindow *helpWindow;
-    @property (nonatomic, strong) NSButton *settingsAskCheckbox;
     @property (nonatomic, strong) NSButton *settingsNotificationsCheckbox;
 
     // Streaming task support
@@ -822,10 +831,9 @@ static BOOL LUFSpotValidProgress(NSDictionary *event) {
     @property (nonatomic, strong) NSMutableData *taskErrorBuffer;
     @property (nonatomic, assign) BOOL activeTaskIsDryRun;
     @property (nonatomic, copy) NSString *applySummary;
-    @property (nonatomic, copy) NSString *applyOutputPath;
     @property (nonatomic, strong) NSMutableDictionary *analysisCache;
     @property (nonatomic, assign) BOOL operationInProgress;
-    @property (nonatomic, strong) NSMutableArray<NSDictionary *> *deferredImports;
+    @property (nonatomic, strong) NSMutableArray<NSArray<NSString *> *> *deferredImports;
     @property (nonatomic, assign) CGFloat maximumStatusWidth;
     @property (nonatomic, assign) BOOL fittingStatusColumn;
     @property (nonatomic, copy) NSString *activeOperation;
@@ -1156,22 +1164,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 // ---------------------------------------------------------------------------
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    // Register default settings
-    NSString *defaultDesktop = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
-    NSDictionary *defaults = @{
-        @"LUFSpotDefaultOutputDirectory": defaultDesktop,
-        @"LUFSpotAskBeforeApply": @NO,
-        @"LUFSpotShowNotifications": @NO
-    };
-    [[NSUserDefaults standardUserDefaults] registerDefaults:defaults];
-    
-    // Load settings
-    self.defaultOutputDirectory = [[NSUserDefaults standardUserDefaults] stringForKey:@"LUFSpotDefaultOutputDirectory"];
-    if (!self.defaultOutputDirectory.length) {
-        self.defaultOutputDirectory = defaultDesktop;
-        [[NSUserDefaults standardUserDefaults] setObject:defaultDesktop forKey:@"LUFSpotDefaultOutputDirectory"];
-    }
-    self.askBeforeApply = [[NSUserDefaults standardUserDefaults] boolForKey:@"LUFSpotAskBeforeApply"];
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"LUFSpotShowNotifications": @NO}];
     self.showNotifications = [[NSUserDefaults standardUserDefaults] boolForKey:@"LUFSpotShowNotifications"];
     
     [self loadTargetPreference];
@@ -1199,19 +1192,15 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             NSLog(@"LUFSpot: Notification permission denied");
         }
     }];
-    UNNotificationAction *openFolderAction = [UNNotificationAction actionWithIdentifier:@"OPEN_FOLDER"
-        title:@"Open Output Folder" options:UNNotificationActionOptionForeground];
     UNNotificationAction *showAppAction = [UNNotificationAction actionWithIdentifier:@"SHOW_APP"
         title:@"Show App" options:UNNotificationActionOptionForeground];
     UNNotificationAction *applyAction = [UNNotificationAction actionWithIdentifier:@"DO_APPLY"
         title:@"Normalize All" options:UNNotificationActionOptionForeground];
     UNNotificationCategory *applyCategory = [UNNotificationCategory categoryWithIdentifier:@"APPLY_COMPLETE"
-        actions:@[showAppAction, openFolderAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
-    UNNotificationCategory *applyNoOutputCategory = [UNNotificationCategory categoryWithIdentifier:@"APPLY_COMPLETE_NO_OUTPUT"
         actions:@[showAppAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
     UNNotificationCategory *dryRunCategory = [UNNotificationCategory categoryWithIdentifier:@"DRY_RUN_COMPLETE"
         actions:@[showAppAction, applyAction] intentIdentifiers:@[] options:UNNotificationCategoryOptionCustomDismissAction];
-    [center setNotificationCategories:[NSSet setWithObjects:applyCategory, applyNoOutputCategory, dryRunCategory, nil]];
+    [center setNotificationCategories:[NSSet setWithObjects:applyCategory, dryRunCategory, nil]];
 }
 
 - (void)buildMenu {
@@ -1260,9 +1249,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     [fileMenu addItemWithTitle:@"Analyze All" action:@selector(performDryRun:) keyEquivalent:@"r"];
     [fileMenu addItemWithTitle:@"Normalize Selected" action:@selector(performApplySelected:) keyEquivalent:@""];
     [fileMenu addItemWithTitle:@"Normalize All" action:@selector(performApply:) keyEquivalent:@""];
+    [fileMenu addItemWithTitle:@"Restore Original" action:@selector(restoreSelected:) keyEquivalent:@""];
     [fileMenu addItemWithTitle:@"Cancel" action:@selector(cancelTask:) keyEquivalent:@"."];
-    [fileMenu addItem:[NSMenuItem separatorItem]];
-    [fileMenu addItemWithTitle:@"Open Output Folder" action:@selector(openOutputFolder:) keyEquivalent:@""];
     [fileMenu addItem:[NSMenuItem separatorItem]];
     [fileMenu addItemWithTitle:@"Close Window"
                          action:@selector(performClose:)
@@ -1332,7 +1320,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (self.terminationPending) return NSTerminateLater;
 
     NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = self.activeTaskIsDryRun ? @"Analysis is in progress" : @"Normalization is in progress";
+    alert.messageText = [LUFSpotOperationName(self.activeOperation) stringByAppendingString:@" is in progress"];
     alert.informativeText = @"Cancel the run and quit, or keep LUFSpot open until it finishes.";
     [alert addButtonWithTitle:@"Keep Working"];
     [alert addButtonWithTitle:@"Cancel Run and Quit"];
@@ -1403,8 +1391,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     NSArray<NSArray<NSString *> *> *steps = @[
         @[@"plus.circle", @"Add", @"Add MP3 files or folders."],
         @[@"waveform", @"Analyze", @"Analyze All or Analyze Selected previews the gain changes."],
-        @[@"checkmark.circle", @"Normalize", (@"Normalize All or Normalize Selected saves verified copies in a "
-            "LUFSpot Normalized Audio folder inside your chosen folder. Original files stay unchanged.")],
+        @[@"checkmark.circle", @"Normalize", (@"Normalize All or Normalize Selected replaces your original files "
+            "once their new versions pass verification. LUFSpot does not keep backup copies.")],
+        @[@"arrow.uturn.backward.circle", @"Restore", (@"To undo a change, select a track and choose "
+            "File > Restore Original. This also undoes earlier changes recorded by other MP3 gain tools.")],
     ];
     NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray array];
     for (NSArray<NSString *> *step in steps) {
@@ -1438,7 +1428,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             LUFSpotDisplayNumber([NSString stringWithFormat:@"%g", LUFSpotMinTargetLUFS]),
             LUFSpotDisplayNumber([NSString stringWithFormat:@"%g", LUFSpotMaxTargetLUFS])],
         LUFSpotDisplayNumber(@"MP3 gain changes in steps of about 1.5 dB. Boosted output must stay at or below -1 dBTP."),
-        @"Files that need no gain change produce no copy."]) {
+        @"Files that need no gain change are not modified."]) {
         [notes addObject:[self wrappingLabel:note size:11 width:370]];
     }
     NSStackView *noteStack = [NSStackView stackViewWithViews:notes];
@@ -1668,7 +1658,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [weakSelf addFiles:paths];
     };
 
-    // Status row: run summary, then output access or progress, then the selection.
+    // Status row: run summary, then progress, then the selection.
     self.statusLabel = [NSTextField labelWithString:@""];
     self.statusLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
     self.statusLabel.textColor = NSColor.secondaryLabelColor;
@@ -1678,16 +1668,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         forOrientation:NSLayoutConstraintOrientationHorizontal];
     [self.statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
         forOrientation:NSLayoutConstraintOrientationHorizontal];
-
-    self.openOutputBtn = [NSButton buttonWithTitle:@"Open Output Folder" target:self
-        action:@selector(openOutputFolder:)];
-    self.openOutputBtn.image = [NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
-    self.openOutputBtn.imagePosition = NSImageLeading;
-    self.openOutputBtn.controlSize = NSControlSizeSmall;
-    self.openOutputBtn.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    self.openOutputBtn.toolTip = @"Open the folder containing your copies in Finder";
-    self.openOutputBtn.accessibilityHelp = self.openOutputBtn.toolTip;
-    self.openOutputBtn.hidden = YES;
 
     self.progressBar = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
     self.progressBar.style = NSProgressIndicatorStyleBar;
@@ -1703,8 +1683,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.selectionLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
     self.selectionLabel.textColor = NSColor.secondaryLabelColor;
 
-    self.statusRow = [NSStackView stackViewWithViews:@[self.statusLabel, self.openOutputBtn,
-        self.progressBar, self.selectionLabel]];
+    self.statusRow = [NSStackView stackViewWithViews:@[self.statusLabel, self.progressBar, self.selectionLabel]];
     self.statusRow.distribution = NSStackViewDistributionFill;
     self.statusRow.spacing = 12;
     self.statusRow.edgeInsets = NSEdgeInsetsMake(0, 2, 0, 2);
@@ -1726,13 +1705,13 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.dryRunSelectedBtn = [self actionButton:@"Analyze Selected"
         help:@"Analyze selected tracks" action:@selector(performDryRunSelected:)];
     self.applySelectedBtn = [self actionButton:@"Normalize Selected"
-        help:@"Normalize only ready tracks in the selection" action:@selector(performApplySelected:)];
+        help:@"Replace the ready tracks in the selection with normalized versions" action:@selector(performApplySelected:)];
     self.dryRunBtn = [self actionButton:@"Analyze All"
         help:@"Analyze all tracks, including tracks hidden by the filter" action:@selector(performDryRun:)];
     self.dryRunBtn.keyEquivalent = @"r";
     self.dryRunBtn.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     self.applyBtn = [self actionButton:@"Normalize All"
-        help:@"Normalize all ready tracks, including tracks hidden by the filter" action:@selector(performApply:)];
+        help:@"Replace all ready tracks with normalized versions, including tracks hidden by the filter" action:@selector(performApply:)];
     self.applyBtn.keyEquivalent = @"\r";
 
     // Cancel takes Normalize All's place during either analysis or normalization.
@@ -1780,7 +1759,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         options:0 metrics:nil views:views]];
     [view addConstraints:[NSLayoutConstraint constraintsWithVisualFormat:@"H:|-20-[status]-20-|"
         options:0 metrics:nil views:views]];
-    // A fixed status row keeps the list still when the output button appears.
+    // A fixed status row keeps the list still when progress appears.
     [view addConstraints:[NSLayoutConstraint constraintsWithVisualFormat:
         @"V:|-16-[target(24)]-12-[scroll(>=120)]-8-[status(22)]-8-[apply]-16-|"
         options:0 metrics:nil views:views]];
@@ -1819,8 +1798,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.applySelectedBtn.nextKeyView = self.dryRunBtn;
     self.dryRunBtn.nextKeyView = self.applyBtn;
     self.applyBtn.nextKeyView = self.cancelBtn;
-    self.cancelBtn.nextKeyView = self.openOutputBtn;
-    self.openOutputBtn.nextKeyView = self.targetField;
+    self.cancelBtn.nextKeyView = self.targetField;
     self.targetField.nextKeyView = self.filterControl;
     self.filterControl.nextKeyView = self.tableView;
 }
@@ -1881,27 +1859,16 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     return [@"path:" stringByAppendingString:fallback];
 }
 
-- (BOOL)isPath:(NSString *)path insideOutputRoot:(NSString *)outputRoot {
-    NSURL *pathURL = [NSURL fileURLWithPath:[self canonicalInputPath:path]];
-    NSURL *rootURL = [NSURL fileURLWithPath:[self canonicalInputPath:outputRoot]];
-    NSURLRelationship relationship = NSURLRelationshipOther;
-    if ([[NSFileManager defaultManager] getRelationship:&relationship
-                                       ofDirectoryAtURL:rootURL
-                                              toItemAtURL:pathURL
-                                                   error:nil]) {
-        return relationship == NSURLRelationshipSame || relationship == NSURLRelationshipContains;
-    }
-    id pathIdentity = [self fileIdentityForPath:path];
-    id rootIdentity = [self fileIdentityForPath:outputRoot];
-    if ([pathIdentity isKindOfClass:[NSString class]] &&
-        [rootIdentity isKindOfClass:[NSString class]]) {
-        NSString *pathKey = pathIdentity;
-        NSString *rootKey = rootIdentity;
-        if (![pathKey hasPrefix:@"path:"] || ![rootKey hasPrefix:@"path:"]) return NO;
-        return [pathKey isEqualToString:rootKey] ||
-               [pathKey hasPrefix:[rootKey stringByAppendingString:@"/"]];
-    }
+- (BOOL)isWorkPath:(NSString *)path {
+    for (NSString *component in path.pathComponents) if ([component hasSuffix:LUFSpotWorkSuffix]) return YES;
     return NO;
+}
+
+// Call after the worker may have replaced a file, so duplicate checks follow the new one.
+- (void)refreshIdentityForEntry:(FileEntry *)entry {
+    if (entry.fileIdentity) [self.fileIdentitySet removeObject:entry.fileIdentity];
+    entry.fileIdentity = [self fileIdentityForPath:entry.path];
+    [self.fileIdentitySet addObject:entry.fileIdentity];
 }
 
 - (void)rebuildPathIndex {
@@ -1925,11 +1892,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (!self.fileIdentitySet) self.fileIdentitySet = [NSMutableSet set];
     NSSet<NSString *> *existingPaths = [self.pathSet copy];
     NSSet *existingIdentities = [self.fileIdentitySet copy];
-    NSString *configuredOutputRoot = [self canonicalInputPath:
-        [self.defaultOutputDirectory stringByAppendingPathComponent:@"LUFSpot Normalized Audio"]];
-    NSString *legacyOutputRoot = [self canonicalInputPath:
-        [self.defaultOutputDirectory stringByAppendingPathComponent:@"Normalized Audio"]];
-
     // Dispatch file validation to a background queue to avoid stalling the
     // main thread on large drops (each fileExistsAtPath: is a stat syscall).
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -1956,8 +1918,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                 NSString *canonical = [self canonicalInputPath:path];
                 id identity = [self fileIdentityForPath:canonical];
                 if ([[canonical pathExtension].lowercaseString isEqualToString:@"mp3"] &&
-                    ![self isPath:canonical insideOutputRoot:configuredOutputRoot] &&
-                    ![self isPath:canonical insideOutputRoot:legacyOutputRoot] &&
+                    ![self isWorkPath:canonical] &&
                     ![seenPaths containsObject:canonical] &&
                     ![seenIdentities containsObject:identity]) {
                     [seenPaths addObject:canonical];
@@ -1968,17 +1929,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
             // Enumerate folder contents in background (same as addFolderContents:).
             NSMutableArray *folderMP3s = [NSMutableArray array];
-            NSMutableDictionary *contentRoots = [NSMutableDictionary dictionary];
-            // A file selected alongside its folder keeps the folder's layout.
-            for (NSString *path in mp3Files) {
-                for (NSString *folder in dirPaths) {
-                    NSString *root = [self canonicalInputPath:folder];
-                    if ([self isPath:path insideOutputRoot:root]) {
-                        contentRoots[path] = root;
-                        break;
-                    }
-                }
-            }
             for (NSString *folderPath in dirPaths) {
                 NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:folderPath];
                 NSString *fileName;
@@ -1988,47 +1938,39 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                     [fm fileExistsAtPath:fullPath isDirectory:&isDir];
                     NSString *canonical = [self canonicalInputPath:fullPath];
                     id identity = [self fileIdentityForPath:canonical];
-                    BOOL insideOutput = [self isPath:canonical insideOutputRoot:configuredOutputRoot] ||
-                        [self isPath:canonical insideOutputRoot:legacyOutputRoot];
-                    if (isDir && insideOutput) {
+                    if (isDir && [self isWorkPath:fileName]) {
                         [enumerator skipDescendants];
                     } else if (!isDir && [[fileName pathExtension].lowercaseString isEqualToString:@"mp3"] &&
-                               !insideOutput &&
+                               ![self isWorkPath:canonical] &&
                                ![seenPaths containsObject:canonical] &&
                                ![seenIdentities containsObject:identity]) {
                         [seenPaths addObject:canonical];
                         if (identity) [seenIdentities addObject:identity];
                         [folderMP3s addObject:canonical];
-                        NSString *folderRoot = [self canonicalInputPath:folderPath];
-                        // A file symlink outside the imported folder is an individual input.
-                        contentRoots[canonical] = [self isPath:canonical insideOutputRoot:folderRoot]
-                            ? folderRoot : canonical.stringByDeletingLastPathComponent;
                     }
                 }
             }
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self commitImportedPaths:[mp3Files arrayByAddingObjectsFromArray:folderMP3s]
-                             contentRoots:contentRoots];
+                [self commitImportedPaths:[mp3Files arrayByAddingObjectsFromArray:folderMP3s]];
             });
         }
     });
 }
 
-- (void)commitImportedPaths:(NSArray<NSString *> *)paths contentRoots:(NSDictionary *)roots {
+- (void)commitImportedPaths:(NSArray<NSString *> *)paths {
     if (self.activeTask || self.operationInProgress) {
         if (!self.deferredImports) self.deferredImports = [NSMutableArray array];
-        [self.deferredImports addObject:@{@"paths": paths, @"roots": roots}];
+        [self.deferredImports addObject:paths];
         return;
     }
     BOOL added = NO;
     for (NSString *path in paths) {
         if ([self alreadyHasFile:path]) continue;
         FileEntry *entry = [FileEntry withPath:path];
-        entry.contentRoot = roots[path] ?: path.stringByDeletingLastPathComponent;
         [self.fileList addObject:entry];
         [self.pathSet addObject:path];
-        [self.fileIdentitySet addObject:[self fileIdentityForPath:path]];
+        [self refreshIdentityForEntry:entry];
         added = YES;
     }
     if (!added) return;
@@ -2046,9 +1988,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 - (void)drainDeferredImports {
     NSArray *pending = [self.deferredImports copy];
     [self.deferredImports removeAllObjects];
-    for (NSDictionary *item in pending) {
-        [self commitImportedPaths:item[@"paths"] contentRoots:item[@"roots"]];
-    }
+    for (NSArray<NSString *> *paths in pending) [self commitImportedPaths:paths];
     NSArray *files = [self.pendingFiles copy];
     self.pendingFiles = nil;
     if (files.count) [self addFiles:files];
@@ -2057,6 +1997,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(undo:)) return [self textEditingUndoManager].canUndo;
     if (item.action == @selector(redo:)) return [self textEditingUndoManager].canRedo;
+    if (item.action == @selector(restoreSelected:))
+        return !self.activeTask && !self.operationInProgress && !self.window.attachedSheet &&
+            [self restorableSelectedPaths].count > 0;
     if (item.action == @selector(addMoreFiles:)) return self.activeTask == nil && !self.operationInProgress;
     // List and batch commands mirror their buttons, and wait while a sheet is open.
     NSDictionary<NSString *, NSButton *> *buttons = @{
@@ -2066,7 +2009,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         NSStringFromSelector(@selector(performApplySelected:)): self.applySelectedBtn,
         NSStringFromSelector(@selector(performApply:)): self.applyBtn,
         NSStringFromSelector(@selector(cancelTask:)): self.cancelBtn,
-        NSStringFromSelector(@selector(openOutputFolder:)): self.openOutputBtn,
     };
     NSButton *button = buttons[NSStringFromSelector(item.action)];
     if (button) {
@@ -2113,7 +2055,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         (void)stop;
         [self.analysisCache[@"entries"] removeObjectForKey:self.fileList[idx].path];
         [self.pathSet removeObject:self.fileList[idx].path];
-        [self.fileIdentitySet removeObject:[self fileIdentityForPath:self.fileList[idx].path]];
+        if (self.fileList[idx].fileIdentity) [self.fileIdentitySet removeObject:self.fileList[idx].fileIdentity];
     }];
     [self.fileList removeObjectsAtIndexes:fileListIndices];
     [self rebuildPathIndex];
@@ -2122,8 +2064,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.dryRunDone = NO;
     self.applyDone = NO;
     self.lastApplySummary = nil;
-    self.outputRoot = nil;
-    [self restorePublishedOutputAccess];
     [self.applyBtn setEnabled:NO];
     [self updateFilteredFileList];
 
@@ -2145,11 +2085,11 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.statusLabel.stringValue = @"Target changed. Choose Analyze Selected or Analyze All to refresh.";
     } else if (self.applyDone) {
         NSUInteger ready = [self readyInputPathsSelectedOnly:NO].count;
-        NSString *finished = ready ? [NSString stringWithFormat:
-            @"Normalization finished. %lu ready remaining.", (unsigned long)ready] : @"Normalization finished.";
+        NSString *finished = [LUFSpotOperationName(self.finishedOperation) stringByAppendingString:@" finished."];
+        if (ready) finished = [finished stringByAppendingFormat:@" %lu ready remaining.", (unsigned long)ready];
         self.statusLabel.stringValue = LUFSpotJoinSentences(finished, self.lastApplySummary);
     } else if (self.dryRunDone) {
-        NSUInteger ready = 0, normal = 0, capped = 0, completed = 0, skipped = 0, pending = 0, failed = 0;
+        NSUInteger ready = 0, normal = 0, capped = 0, completed = 0, restored = 0, skipped = 0, pending = 0, failed = 0;
         for (FileEntry *entry in self.fileList) {
             NSString *status = entry.status;
             if (!status.length) pending++;
@@ -2157,12 +2097,13 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             else if ([status isEqual:@"NORMAL"] || [status isEqual:@"ALREADY_NORMAL"]) normal++;
             else if ([status isEqual:@"CAP_NORMAL"] || [status isEqual:@"ALREADY_CAP_NORMAL"]) capped++;
             else if ([status isEqual:@"NORMALIZED"] || [status isEqual:@"CAP_NORMALIZED"]) completed++;
+            else if ([status isEqual:@"RESTORED"]) restored++;
             else if ([status isEqual:@"SKIPPED_NOT_MP3"] || [status isEqual:@"SKIPPED_NOT_FOUND"]) skipped++;
             else if ([status isEqual:@"FAILED"]) failed++;
         }
         NSMutableArray<NSString *> *parts = [NSMutableArray array];
-        NSArray<NSNumber *> *counts = @[@(ready), @(pending), @(completed), @(normal), @(capped), @(skipped), @(failed)];
-        NSArray<NSString *> *labels = @[@"ready", @"pending", @"normalized", @"unchanged", @"unable to boost", @"skipped", @"failed"];
+        NSArray<NSNumber *> *counts = @[@(ready), @(pending), @(completed), @(restored), @(normal), @(capped), @(skipped), @(failed)];
+        NSArray<NSString *> *labels = @[@"ready", @"pending", @"normalized", @"restored", @"unchanged", @"unable to boost", @"skipped", @"failed"];
         for (NSUInteger i = 0; i < counts.count; i++) {
             if (counts[i].unsignedIntegerValue)
                 [parts addObject:[NSString stringWithFormat:@"%@ %@", counts[i], labels[i]]];
@@ -2538,9 +2479,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
                 [self terminateWorker:self.activeTask];
                 return;
             }
-            // Collection may exclude files inside the effective output root or
-            // duplicate inodes. Keep returned results and report any missing rows
-            // as unprocessed; they cannot normalize again without Analyze.
+            // Collection may exclude duplicate inodes. Keep returned results and
+            // report any missing rows as unprocessed; they cannot normalize again
+            // without Analyze.
             NSMutableSet *unprocessed = [self.activeRequestPathSet mutableCopy];
             [unprocessed minusSet:self.completedRequestPaths];
             self.unprocessedRequestPaths = unprocessed;
@@ -2549,9 +2490,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             if (!self.activeTaskIsDryRun) {
                 self.applySummary = [obj[@"summary"] isKindOfClass:[NSString class]]
                     ? obj[@"summary"] : nil;
-                self.applyOutputPath = [obj[@"output_path"] isKindOfClass:[NSString class]]
-                    ? obj[@"output_path"] : nil;
-                self.outputRoot = self.applyOutputPath;
                 if (self.unprocessedRequestPaths.count)
                     self.applySummary = LUFSpotJoinSentences(self.applySummary ?: @"Processing finished",
                         [self unprocessedBatchSummary]);
@@ -2651,21 +2589,23 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         }
     } else {
         NSString *st = row[@"status"] ?: @"";
-        BOOL published = [st isEqualToString:@"NORMALIZED"] || [st isEqualToString:@"CAP_NORMALIZED"];
-        if (st.length) e.status = st;
-        e.outputPath = published ? (row[@"output_path"] ?: @"") : @"";
-        if (published) {
-            e.publishedOutputPath = e.outputPath;
-            e.publishedTargetLUFS = @(self.targetLUFS);
+        BOOL replaced = LUFSpotFileWasReplaced(st);
+        if (replaced) {
+            [self.analysisCache[@"entries"] removeObjectForKey:inputPath];
+            [self refreshIdentityForEntry:e];
         }
+        if (st.length) e.status = st;
+        e.analyzed = NO;
         e.reason = row[@"reason"] ?: @"";
         e.warnings = row[@"warnings"] ?: @"";
-        e.resultingLufs = published ? (row[@"resulting_lufs"] ?: @"") : @"";
-        e.resultingTruePeak = published ? (row[@"resulting_tp"] ?: @"") : @"";
+        e.resultingLufs = replaced ? (row[@"resulting_lufs"] ?: @"") : @"";
+        e.resultingTruePeak = replaced ? (row[@"resulting_tp"] ?: @"") : @"";
         e.gain = row[@"actual_mp3_gain_db"] ?: @"";
         e.lufs = e.resultingLufs.length ? e.resultingLufs : (row[@"original_lufs"] ?: @"");
         e.truePeak = e.resultingTruePeak.length ? e.resultingTruePeak : (row[@"original_tp"] ?: @"");
     }
+    // A failed row reports no availability, so leave the command usable.
+    e.nothingToRestore = ![row[@"can_restore"] boolValue] && ![e.status isEqualToString:@"FAILED"];
 
     NSNumber *filteredIndex = self.filteredPathIndex[e.path];
     if (filteredIndex) {
@@ -2730,17 +2670,12 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         message = LUFSpotErrorWithDiagnostics(message, diagnostics);
         [self invalidateUnfinishedRequestPaths];
         [self resetInFlightStatus];
-        [self restorePublishedOutputAccess];
-        [self alertWithTitle:self.activeTaskIsDryRun ? @"Analysis couldn\u2019t finish" : @"Normalization couldn\u2019t finish"
+        [self alertWithTitle:[LUFSpotOperationName(self.activeOperation) stringByAppendingString:@" couldn\u2019t finish"]
                      message:message style:NSAlertStyleCritical];
     } else if (!self.activeTaskIsDryRun) {
-        // Build the completion message from the captured result line.
-        NSString *outStr = self.applySummary.length ? self.applySummary :
-            @"Processing finished, but no completion summary was returned.";
-        if (self.applyOutputPath.length) outStr = [outStr stringByAppendingFormat:@"\n\nOutput folder: %@", self.applyOutputPath];
-        NSString *applySummaryCopy = [self.applySummary copy];
-        self.lastApplySummary = applySummaryCopy;
-        [self showResult:outStr];
+        self.lastApplySummary = self.applySummary;
+        [self showResult:self.applySummary.length ? self.applySummary :
+            @"Processing finished, but no completion summary was returned."];
     } else {
         [self handleDryRunResult];
         [self resetInFlightStatus];
@@ -2749,7 +2684,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.taskOutputBuffer = nil;
     self.taskErrorBuffer = nil;
     self.applySummary = nil;
-    self.applyOutputPath = nil;
     self.activeOperation = nil;
     self.activeRequestPaths = nil;
     self.activeRequestPathSet = nil;
@@ -2766,41 +2700,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
 }
 
-- (void)restorePublishedOutputAccess {
-    BOOL hasPublishedOutput = NO;
-    for (FileEntry *entry in self.fileList) {
-        if ([entry.publishedOutputPath isAbsolutePath]) {
-            hasPublishedOutput = YES;
-            break;
-        }
-    }
-    // An interrupted worker may have no terminal output root. Use only directories
-    // containing outputs it actually returned, including nested album folders.
-    if (!self.outputRoot.length) {
-        NSString *commonDirectory = nil;
-        for (FileEntry *entry in self.fileList) {
-            if (![entry.publishedOutputPath isAbsolutePath]) continue;
-            NSString *directory = entry.publishedOutputPath.stringByDeletingLastPathComponent;
-            if (!commonDirectory) commonDirectory = directory;
-            while (![directory isEqualToString:commonDirectory] &&
-                   ![directory hasPrefix:[commonDirectory stringByAppendingString:@"/"]] &&
-                   ![commonDirectory isEqualToString:@"/"]) {
-                commonDirectory = commonDirectory.stringByDeletingLastPathComponent;
-            }
-        }
-        if ([commonDirectory isEqualToString:@"/"]) {
-            for (FileEntry *entry in self.fileList) {
-                if (entry.publishedOutputPath.isAbsolutePath) {
-                    commonDirectory = entry.publishedOutputPath.stringByDeletingLastPathComponent;
-                    break;
-                }
-            }
-        }
-        self.outputRoot = commonDirectory;
-    }
-    self.openOutputBtn.hidden = !(hasPublishedOutput && self.outputRoot.length);
-}
-
 - (void)clearPreviewForEntry:(FileEntry *)entry reason:(NSString *)reason {
     // Cached source measurements are target-independent. The worker must
     // revalidate their fingerprint before reuse, even after interruption.
@@ -2814,18 +2713,22 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     entry.gain = @"";
     entry.reason = reason;
     entry.warnings = @"";
-    entry.outputPath = @"";
     entry.resultingLufs = @"";
     entry.resultingTruePeak = @"";
 }
 
 - (void)invalidateUnfinishedRequestPaths {
+    NSString *reason = [self.activeOperation isEqualToString:@"restore"] ?
+        @"Try restoring this track again." : @"Analyze this track before retrying.";
     for (NSString *path in self.activeRequestPaths) {
         if ([self.completedRequestPaths containsObject:path]) continue;
         NSNumber *index = self.pathIndex[path];
         if (!index || index.unsignedIntegerValue >= self.fileList.count) continue;
-        [self clearPreviewForEntry:self.fileList[index.unsignedIntegerValue]
-            reason:@"Analyze this track before retrying."];
+        FileEntry *entry = self.fileList[index.unsignedIntegerValue];
+        [self clearPreviewForEntry:entry reason:reason];
+        // An interrupted worker may have replaced the file without reporting it.
+        entry.nothingToRestore = NO;
+        [self refreshIdentityForEntry:entry];
     }
 }
 
@@ -2834,20 +2737,19 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     for (NSString *path in self.completedRequestPaths) {
         NSNumber *index = self.pathIndex[path];
         if (index && index.unsignedIntegerValue < self.fileList.count) {
-            NSString *status = self.fileList[index.unsignedIntegerValue].status;
-            if ([status isEqualToString:@"NORMALIZED"] || [status isEqualToString:@"CAP_NORMALIZED"]) completed++;
+            if (LUFSpotFileWasReplaced(self.fileList[index.unsignedIntegerValue].status)) completed++;
         }
     }
     [self invalidateUnfinishedRequestPaths];
     self.applyDone = NO;
     self.lastApplySummary = nil;
-    [self restorePublishedOutputAccess];
     [self updateFilteredFileList];
-    self.statusLabel.stringValue = self.activeTaskIsDryRun ? [NSString stringWithFormat:
-        @"Analysis cancelled. %lu ready remaining.", (unsigned long)[self readyInputPathsSelectedOnly:NO].count] :
-        [NSString stringWithFormat:@"Normalization cancelled. %lu verified %@ kept. %lu ready remaining.",
-            (unsigned long)completed, completed == 1 ? @"copy" : @"copies",
-            (unsigned long)[self readyInputPathsSelectedOnly:NO].count];
+    NSString *cancelled = [LUFSpotOperationName(self.activeOperation) stringByAppendingString:@" cancelled."];
+    if (!self.activeTaskIsDryRun)
+        cancelled = [cancelled stringByAppendingFormat:@" %lu %@.", (unsigned long)completed,
+            [self.activeOperation isEqualToString:@"restore"] ? @"restored" : @"normalized"];
+    self.statusLabel.stringValue = [cancelled stringByAppendingFormat:@" %lu ready remaining.",
+        (unsigned long)[self readyInputPathsSelectedOnly:NO].count];
     self.statusLabel.toolTip = self.statusLabel.stringValue;
 }
 
@@ -3041,49 +2943,25 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Row Context Menu"];
     [menu addItemWithTitle:@"Analyze Selected" action:@selector(performDryRunSelected:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Normalize Selected" action:@selector(performApplySelected:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Restore Original" action:@selector(restoreSelected:) keyEquivalent:@""].target = self;
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *revealInputItem = [[NSMenuItem alloc] initWithTitle:@"Reveal Input in Finder"
-                                                               action:@selector(revealInputInFinder:)
+    NSMenuItem *revealItem = [[NSMenuItem alloc] initWithTitle:@"Reveal in Finder"
+                                                               action:@selector(revealInFinder:)
                                                         keyEquivalent:@""];
-    revealInputItem.target = self;
-    revealInputItem.representedObject = entry;
-    [menu addItem:revealInputItem];
-    
-    if (entry.publishedOutputPath.length &&
-        [[NSFileManager defaultManager] fileExistsAtPath:entry.publishedOutputPath]) {
-        NSString *title = entry.publishedTargetLUFS ? [NSString stringWithFormat:
-            @"Reveal Last Output (target %g LUFS) in Finder", entry.publishedTargetLUFS.doubleValue] :
-            @"Reveal Last Output in Finder";
-        NSMenuItem *revealOutputItem = [[NSMenuItem alloc] initWithTitle:title
-                                                                   action:@selector(revealOutputInFinder:)
-                                                            keyEquivalent:@""];
-        revealOutputItem.target = self;
-        revealOutputItem.representedObject = entry;
-        [menu addItem:revealOutputItem];
-    }
+    revealItem.target = self;
+    revealItem.representedObject = entry;
+    [menu addItem:revealItem];
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Remove from List" action:@selector(removeSelected:) keyEquivalent:@""].target = self;
     return menu;
 }
 
-- (void)revealInputInFinder:(id)sender {
+- (void)revealInFinder:(id)sender {
     NSMenuItem *item = (NSMenuItem *)sender;
     FileEntry *entry = item.representedObject;
     if (entry && entry.path.length) {
         [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:entry.path]]];
-    }
-}
-
-- (void)revealOutputInFinder:(id)sender {
-    NSMenuItem *item = (NSMenuItem *)sender;
-    FileEntry *entry = item.representedObject;
-    if (entry) {
-        if (entry.publishedOutputPath.length && [[NSFileManager defaultManager] fileExistsAtPath:entry.publishedOutputPath]) {
-            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:entry.publishedOutputPath]]];
-        } else if (self.outputRoot.length) {
-            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.outputRoot]];
-        }
     }
 }
 
@@ -3121,34 +2999,14 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         self.settingsWindow = nil;
         return;
     }
-    NSString *directory = self.defaultOutputDirectory ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
 
-    NSTextField *folderLabel = [NSTextField labelWithString:@"Save copies inside"];
-    self.settingsPathControl = [[NSPathControl alloc] initWithFrame:NSZeroRect];
-    self.settingsPathControl.pathStyle = NSPathStylePopUp;
-    self.settingsPathControl.URL = [NSURL fileURLWithPath:directory isDirectory:YES];
-    self.settingsPathControl.delegate = self;
-    self.settingsPathControl.target = self;
-    self.settingsPathControl.action = @selector(settingsPathChosen:);
-    self.settingsPathControl.accessibilityLabel = @"Save copies inside";
-    NSTextField *folderHint = [self wrappingLabel:@"Copies go in the LUFSpot Normalized Audio subfolder."
-        size:11 width:360];
-
-    self.settingsAskCheckbox = [NSButton checkboxWithTitle:@"Choose a save folder before normalizing"
-        target:nil action:nil];
-    self.settingsAskCheckbox.state = self.askBeforeApply ? NSControlStateValueOn : NSControlStateValueOff;
     self.settingsNotificationsCheckbox = [NSButton checkboxWithTitle:@"Show notifications on completion"
         target:nil action:nil];
     self.settingsNotificationsCheckbox.state = self.showNotifications ? NSControlStateValueOn : NSControlStateValueOff;
 
-    NSStackView *stack = [NSStackView stackViewWithViews:@[[self sheetHeading:@"Settings"], folderLabel,
-        self.settingsPathControl, folderHint, self.settingsAskCheckbox, self.settingsNotificationsCheckbox]];
-    stack.spacing = 8;
-    [stack setCustomSpacing:16 afterView:stack.arrangedSubviews[0]];
-    [stack setCustomSpacing:4 afterView:folderLabel];
-    [stack setCustomSpacing:4 afterView:self.settingsPathControl];
-    [stack setCustomSpacing:18 afterView:folderHint];
-    [self.settingsPathControl.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+    NSStackView *stack = [NSStackView stackViewWithViews:@[[self sheetHeading:@"Settings"],
+        self.settingsNotificationsCheckbox]];
+    stack.spacing = 16;
     [stack.widthAnchor constraintEqualToConstant:360].active = YES;
 
     NSButton *done = [NSButton buttonWithTitle:@"Done" target:self action:@selector(saveSettings:)];
@@ -3167,46 +3025,12 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (notification.object == self.settingsWindow) self.settingsWindow = nil;
 }
 
-// A pop-up path control reports a chosen ancestor through clickedPathItem
-// without changing its own URL; Choose sets the URL directly.
-- (void)settingsPathChosen:(NSPathControl *)sender {
-    NSURL *url = sender.clickedPathItem.URL ?: sender.URL;
-    if (url) sender.URL = url;
-}
-
-- (void)pathControl:(NSPathControl *)pathControl willDisplayOpenPanel:(NSOpenPanel *)panel {
-    (void)pathControl;
-    panel.canChooseDirectories = YES;
-    panel.canChooseFiles = NO;
-    panel.canCreateDirectories = YES;
-    panel.allowsMultipleSelection = NO;
-    panel.message = @"Choose a default save folder for normalized audio files";
-    panel.prompt = @"Choose";
-}
-
 - (void)saveSettings:(id)sender {
     (void)sender;
-    NSString *dirPath = self.settingsPathControl.URL.path;
-    if (!dirPath.length) dirPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
-    BOOL isDirectory = NO;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:dirPath isDirectory:&isDirectory] || !isDirectory) {
-        [self alertWithTitle:@"Invalid output location" message:@"Choose an existing folder."
-                       style:NSAlertStyleWarning];
-        return;
-    }
-    BOOL askBefore = [self.settingsAskCheckbox state] == NSControlStateValueOn;
-    BOOL showNotifications = [self.settingsNotificationsCheckbox state] == NSControlStateValueOn;
-    
-    [[NSUserDefaults standardUserDefaults] setObject:dirPath forKey:@"LUFSpotDefaultOutputDirectory"];
-    [[NSUserDefaults standardUserDefaults] setBool:askBefore forKey:@"LUFSpotAskBeforeApply"];
-    [[NSUserDefaults standardUserDefaults] setBool:showNotifications forKey:@"LUFSpotShowNotifications"];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    
-    self.defaultOutputDirectory = dirPath;
-    self.askBeforeApply = askBefore;
-    self.showNotifications = showNotifications;
-    if (showNotifications) [self setupNotifications];
-    
+    self.showNotifications = self.settingsNotificationsCheckbox.state == NSControlStateValueOn;
+    [[NSUserDefaults standardUserDefaults] setBool:self.showNotifications forKey:@"LUFSpotShowNotifications"];
+    if (self.showNotifications) [self setupNotifications];
+
     [self.window endSheet:self.settingsWindow];
     self.settingsWindow = nil;
 }
@@ -3215,23 +3039,17 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 #pragma mark - Dry run
 // ---------------------------------------------------------------------------
 
-- (NSMutableDictionary *)workerRequestForOperation:(NSString *)operation
-                                           paths:(NSArray<NSString *> *)paths
-                                 outputDirectory:(NSString *)directory {
-    NSMutableDictionary *roots = [NSMutableDictionary dictionary];
+- (NSDictionary *)workerRequestForOperation:(NSString *)operation paths:(NSArray<NSString *> *)paths {
     NSMutableDictionary *entries = [NSMutableDictionary dictionary];
-    NSSet *requested = [NSSet setWithArray:paths];
-    for (FileEntry *entry in self.fileList) {
-        if (![requested containsObject:entry.path]) continue;
-        roots[entry.path] = entry.contentRoot;
-        NSDictionary *cached = self.analysisCache[@"entries"][entry.path];
-        if (cached) entries[entry.path] = cached;
+    for (NSString *path in paths) {
+        NSDictionary *cached = self.analysisCache[@"entries"][path];
+        if (cached) entries[path] = cached;
     }
     NSMutableDictionary *request = [@{
-        @"protocol_version": @(LUFSpotWorkerProtocolVersion), @"operation": operation,
-        @"paths": paths, @"content_roots": roots, @"target_lufs": @(self.targetLUFS),
-        @"output_dir": directory.length ? directory : [NSNull null]
+        @"protocol_version": @(LUFSpotWorkerProtocolVersion), @"operation": operation, @"paths": paths,
     } mutableCopy];
+    // Restoring undoes recorded changes, so it has no target.
+    if (![operation isEqualToString:@"restore"]) request[@"target_lufs"] = @(self.targetLUFS);
     if (entries.count) request[@"analysis_cache"] = @{@"version": @1, @"entries": entries};
     return request;
 }
@@ -3258,12 +3076,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     // The worker revalidates fingerprints even when reusing measurements.
     [self setBusy:YES];
     self.statusLabel.stringValue = @"Analyzing files…";
-    [self launchWorkerWithRequest:[self workerRequestForOperation:@"analyze" paths:paths
-        outputDirectory:self.defaultOutputDirectory] isDryRun:YES];
+    [self launchWorkerWithRequest:[self workerRequestForOperation:@"analyze" paths:paths] isDryRun:YES];
 }
 
 - (void)handleDryRunResult {
-    // Analysis does not change the folder or links for previously published outputs.
     self.applyDone = NO;
     self.lastApplySummary = nil;
     self.dryRunDone = YES;
@@ -3279,8 +3095,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (NSString *)unprocessedBatchSummary {
-    return [NSString stringWithFormat:@"%@ %@ not processed. Analyze before retrying.",
-        LUFSpotFileCount(self.unprocessedRequestPaths.count), self.unprocessedRequestPaths.count == 1 ? @"was" : @"were"];
+    return [NSString stringWithFormat:@"%@ %@ not processed. %@",
+        LUFSpotFileCount(self.unprocessedRequestPaths.count), self.unprocessedRequestPaths.count == 1 ? @"was" : @"were",
+        [self.activeOperation isEqualToString:@"restore"] ? @"Try restoring again." : @"Analyze before retrying."];
 }
 
 - (NSDictionary<NSString *, NSNumber *> *)batchStatusCounts {
@@ -3338,44 +3155,31 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (![self commitTargetInput] || !self.dryRunDone || self.targetPreviewStale) return;
     NSArray *paths = [self readyInputPathsSelectedOnly:selectedOnly];
     if (!paths.count) return;
-    [self normalizePaths:paths];
+    [self changeFilesAtPaths:paths operation:@"normalize" progress:@"Normalizing files\u2026"];
 }
 
-- (BOOL)chooseNormalizationOutputDirectory:(NSString * __autoreleasing *)directory {
-    *directory = self.defaultOutputDirectory;
-    if (!self.askBeforeApply) return YES;
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.canChooseDirectories = YES;
-    panel.canChooseFiles = NO;
-    panel.canCreateDirectories = YES;
-    panel.allowsMultipleSelection = NO;
-    panel.message = @"Choose where to save normalized audio files";
-    panel.prompt = @"Choose";
-    if (self.defaultOutputDirectory.length)
-        panel.directoryURL = [NSURL fileURLWithPath:self.defaultOutputDirectory];
-    if ([panel runModal] != NSModalResponseOK) return NO;
-    *directory = panel.URL.path;
-    return YES;
-}
-
-- (void)normalizePaths:(NSArray<NSString *> *)paths {
-    [self setBusy:YES];
-    NSString *outputDir = nil;
-    if (![self chooseNormalizationOutputDirectory:&outputDir]) {
-        [self setBusy:NO];
-        [self drainDeferredImports];
-        return;
+- (NSArray<NSString *> *)restorableSelectedPaths {
+    NSSet *selected = [self selectedInputPaths];
+    NSMutableArray *paths = [NSMutableArray array];
+    for (FileEntry *entry in self.fileList) {
+        if ([selected containsObject:entry.path] && !entry.nothingToRestore) [paths addObject:entry.path];
     }
+    return paths;
+}
 
+- (void)restoreSelected:(id)sender {
+    (void)sender;
+    if (self.operationInProgress || self.activeTask) return;
+    NSArray *paths = [self restorableSelectedPaths];
+    if (paths.count) [self changeFilesAtPaths:paths operation:@"restore" progress:@"Restoring files\u2026"];
+}
+
+- (void)changeFilesAtPaths:(NSArray<NSString *> *)paths operation:(NSString *)operation progress:(NSString *)progress {
+    [self setBusy:YES];
     self.applyDone = NO;
     self.lastApplySummary = nil;
-    self.openOutputBtn.hidden = YES;
-    self.outputRoot = nil;
-    self.statusLabel.stringValue = @"Normalizing files\u2026";
-
-    NSMutableDictionary *request = [self workerRequestForOperation:@"normalize"
-        paths:paths outputDirectory:outputDir];
-    [self launchWorkerWithRequest:request isDryRun:NO];
+    self.statusLabel.stringValue = progress;
+    [self launchWorkerWithRequest:[self workerRequestForOperation:operation paths:paths] isDryRun:NO];
 }
 
 - (UNMutableNotificationContent *)completionNotificationContent:(NSString *)summary {
@@ -3383,12 +3187,12 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     BOOL hasFailures = [counts[@"FAILED"] unsignedIntegerValue] > 0;
     BOOL hasUnprocessed = [counts[@"unprocessed"] unsignedIntegerValue] > 0;
     UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-    content.title = hasFailures ? @"Normalization finished with errors" :
-        (hasUnprocessed ? @"Some files were not processed" : @"Normalization finished");
+    NSString *name = LUFSpotOperationName(self.activeOperation);
+    content.title = hasFailures ? [name stringByAppendingString:@" finished with errors"] :
+        (hasUnprocessed ? @"Some files were not processed" : [name stringByAppendingString:@" finished"]);
     content.body = summary;
     content.sound = [UNNotificationSound defaultSound];
-    content.categoryIdentifier = self.applyOutputPath.length ? @"APPLY_COMPLETE" : @"APPLY_COMPLETE_NO_OUTPUT";
-    content.userInfo = @{@"outputPath": self.applyOutputPath ?: @""};
+    content.categoryIdentifier = @"APPLY_COMPLETE";
     return content;
 }
 
@@ -3401,15 +3205,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
     // Batch completion does not invalidate previews for untouched inputs.
     self.applyDone = YES;
-    [self restorePublishedOutputAccess];
+    self.finishedOperation = self.activeOperation;
     [self updateFilteredFileList];
     [self updateStatusForCount];
-}
-
-- (void)openOutputFolder:(id)sender {
-    (void)sender;
-    if (!self.outputRoot.length) return;
-    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.outputRoot]];
 }
 
 // ---------------------------------------------------------------------------
@@ -3442,9 +3240,6 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 didReceiveNotificationResponse:(UNNotificationResponse *)response
          withCompletionHandler:(void (^)(void))completionHandler {
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSDictionary *userInfo = response.notification.request.content.userInfo;
-        NSString *outPath = [userInfo[@"outputPath"] isKindOfClass:[NSString class]]
-            ? userInfo[@"outputPath"] : nil;
         NSString *action = response.actionIdentifier;
 
         if ([action isEqualToString:@"SHOW_APP"] || [action isEqualToString:UNNotificationDefaultActionIdentifier]) {
@@ -3453,8 +3248,6 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         } else if ([action isEqualToString:@"DO_APPLY"]) {
             [NSApp activate];
             [self performApply:nil];
-        } else if ([action isEqualToString:@"OPEN_FOLDER"] && outPath.length) {
-            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
         }
         completionHandler();
     });

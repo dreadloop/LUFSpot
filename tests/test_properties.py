@@ -11,6 +11,7 @@ Only audio integration property tests use pytest's slow marker.
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -275,17 +276,10 @@ class TestIntegrationProperties:
             temp_dir = Path(temporary)
             paths = [self._gen_mp3(tools, temp_dir, f"test_{i}.mp3", volume=0.3 + i * 0.05) for i in range(count)]
 
-            # Serial processing
-            serial_rows = []
-            for src in paths:
-                dst = temp_dir / f"serial_{src.name}"
-                row = C.process_file(str(src), str(dst), tools)
-                serial_rows.append(row)
+            copies = [Path(shutil.copyfile(src, temp_dir / f"serial_{src.name}")) for src in paths]
 
-            parallel_rows, _ = C.process_paths(
-                [str(src) for src in paths], tools, max_workers=4,
-                output_root=str(temp_dir / "parallel"),
-            )
+            serial_rows = [C.process_file(str(src), tools) for src in copies]
+            parallel_rows = C.process_paths([str(src) for src in paths], tools, max_workers=4)
 
             # Results should match (status, gain, resulting loudness)
             assert len(serial_rows) == len(parallel_rows)
@@ -304,18 +298,12 @@ class TestIntegrationProperties:
             temp_dir = Path(temporary)
             src = self._gen_mp3(tools, temp_dir, f"idem_{iteration}.mp3", volume=0.5)
 
-            # First pass
-            dst1 = temp_dir / f"pass1_{iteration}.mp3"
-            C.process_file(str(src), str(dst1), tools)
+            assert C.process_file(str(src), tools)["status"] == "NORMALIZED"
+            normalized = src.read_bytes()
 
-            # Second pass on output
-            dst2 = temp_dir / f"pass2_{iteration}.mp3"
-            row2 = C.process_file(str(dst1), str(dst2), tools)
-
-            # Second pass should be ALREADY_NORMAL (no change needed)
+            row2 = C.process_file(str(src), tools)
             assert row2["status"] == "ALREADY_NORMAL"
-            # Output should not exist (idempotent: no rewrite)
-            assert not dst2.exists() or row2["actual_mp3_gain_db"] == "+0.00"
+            assert src.read_bytes() == normalized
 
 
 # ---------------------------------------------------------------------------
@@ -422,33 +410,33 @@ class TestBatchProcessingProperties:
 
     def test_empty_batch_returns_empty(self):
         """_run_batch with empty list returns empty list."""
-        results = C._run_batch([], {}, lambda *a, **k: None, 1, None)
+        results = C._run_batch([], lambda path: None, 1)
         assert results == []
 
     def test_batch_preserves_order(self):
-        """Results must be in same order as input destinations."""
-        dests = [(f"/src/{i}.mp3", f"/dst/{i}.mp3") for i in range(5)]
+        """Results must be in same order as input paths."""
+        paths = [f"/src/{i}.mp3" for i in range(5)]
         seen = []
 
-        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
+        def worker(fp):
             seen.append(fp)
-            return C._blank_row(fp, dst)
+            return C._blank_row(fp)
 
-        rows = C._run_batch(dests, {}, worker, 1, None)
+        rows = C._run_batch(paths, worker, 1)
         # Results order must match input order
         for i, row in enumerate(rows):
-            assert row["input_path"] == dests[i][0]
+            assert row["input_path"] == paths[i]
 
     def test_batch_worker_exception_caught(self):
         """Worker exceptions are caught and returned as FAILED rows."""
-        dests = [("/src/1.mp3", "/dst/1.mp3"), ("/src/2.mp3", "/dst/2.mp3")]
+        paths = ["/src/1.mp3", "/src/2.mp3"]
 
-        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
+        def worker(fp):
             if "1.mp3" in fp:
                 raise RuntimeError("worker crash")
-            return C._blank_row(fp, dst)
+            return C._blank_row(fp)
 
-        rows = C._run_batch(dests, {}, worker, 1, None)
+        rows = C._run_batch(paths, worker, 1)
         assert len(rows) == 2
         assert rows[0]["status"] == "FAILED"
         assert "worker crash" in rows[0]["warnings"]
@@ -456,14 +444,14 @@ class TestBatchProcessingProperties:
 
     def test_on_result_fires_for_each_file(self):
         """on_result callback fires exactly once per file."""
-        dests = [(f"/src/{i}.mp3", f"/dst/{i}.mp3") for i in range(3)]
+        paths = [f"/src/{i}.mp3" for i in range(3)]
         calls = []
 
-        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
-            return C._blank_row(fp, dst)
+        def worker(fp):
+            return C._blank_row(fp)
 
         C._run_batch(
-            dests, {}, worker, 1, None,
+            paths, worker, 1,
             on_result=lambda r, c, t: calls.append((r, c, t))
         )
         assert len(calls) == 3

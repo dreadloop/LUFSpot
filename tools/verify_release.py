@@ -369,17 +369,15 @@ for ext, mime in (("png", "image/png"), ("jpg", "image/jpeg")):
             check=True,
         )
         files = sorted(inputs.glob("*.mp3"))
-        hashes = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 
-        def request(
-            operation: str, paths: list[pathlib.Path], output: str = "Output"
-        ) -> list[dict]:
+        def file_hashes() -> dict[pathlib.Path, str]:
+            return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+
+        def request(operation: str, paths: list[pathlib.Path]) -> list[dict]:
             payload = {
-                "protocol_version": 4,
+                "protocol_version": 5,
                 "operation": operation,
                 "paths": [str(p) for p in paths],
-                "output_dir": str(root / output),
-                "target_lufs": -14,
             }
             result = subprocess.run(
                 [str(python), "-I", "-B", str(worker)],
@@ -395,48 +393,54 @@ for ext, mime in (("png", "image/png"), ("jpg", "image/jpeg")):
             check(bool(events) and events[-1]["type"] == "result", "Missing terminal worker result")
             return events
 
-        preview = request("analyze", files)
-        check(preview[-1]["summary"] == {"READY": 5}, f"Unexpected preview: {preview[-1]}")
-        events = request("normalize", files)
-        rows = [event["row"] for event in events if event["type"] == "file_done"]
+        def result_rows(operation: str, paths: list[pathlib.Path]) -> list[dict]:
+            events = request(operation, paths)
+            return [event["row"] for event in events if event["type"] == "file_done"]
+
+        originals = file_hashes()
+        preview = result_rows("analyze", files)
         check(
-            len(rows) == 5 and all(row["status"] == "NORMALIZED" for row in rows),
+            len(preview) == 5 and all(row["status"] == "READY" for row in preview),
+            f"Unexpected preview: {preview}",
+        )
+        check(file_hashes() == originals, "Analysis changed an input")
+        rows = result_rows("normalize", files)
+        check(
+            len(rows) == 5
+            and all(row["status"] == "NORMALIZED" and row["can_restore"] for row in rows),
             f"Normalization failed: {rows}",
         )
+        normalized = file_hashes()
         check(
-            all(pathlib.Path(row["output_path"]).is_file() for row in rows),
-            "Missing verified output",
+            all(normalized[path] != originals[path] for path in files),
+            "Normalization left an input unreplaced",
         )
-        check(
-            all(hashlib.sha256(p.read_bytes()).hexdigest() == sha for p, sha in hashes.items()),
-            "An input changed during normalization",
-        )
-        outputs = [pathlib.Path(row["output_path"]) for row in rows]
-        repeated = request("normalize", outputs, "Repeat output")
-        repeat_rows = [event["row"] for event in repeated if event["type"] == "file_done"]
+        repeat_rows = result_rows("normalize", files)
         check(
             len(repeat_rows) == 5
             and all(
-                not row["output_path"] and row["status"] in ("ALREADY_NORMAL", "ALREADY_CAP_NORMAL")
-                for row in repeat_rows
-            ),
-            "Already-normal tracks created duplicate copies",
+                row["status"] in ("ALREADY_NORMAL", "ALREADY_CAP_NORMAL") for row in repeat_rows
+            )
+            and file_hashes() == normalized,
+            "Already-normal tracks were rewritten",
         )
+        restored = result_rows("restore", files)
+        check(
+            len(restored) == 5 and all(row["status"] == "RESTORED" for row in restored),
+            f"Restoring failed: {restored}",
+        )
+        check(file_hashes() == originals, "Restoring did not return the original files")
         damaged = inputs / "damaged.mp3"
         damaged.write_bytes(b"not an MP3")
-        rejected = request("normalize", [damaged])
-        check(rejected[-1]["counts"].get("FAILED") == 1, "Damaged MP3 did not fail closed")
-        check(
-            not any(
-                event["row"]["output_path"] for event in rejected if event["type"] == "file_done"
-            ),
-            "Damaged MP3 published an output",
-        )
+        rejected = result_rows("normalize", [damaged])
+        check([row["status"] for row in rejected] == ["FAILED"], "Damaged MP3 did not fail closed")
+        check(damaged.read_bytes() == b"not an MP3", "A rejected MP3 was changed")
+        check(not list(inputs.glob("*.lufspot_tmp")), "Temporary files were left behind")
         inspect_bundle(app)
         print(
             "Release verification passed: relocated startup, bundled-runtime isolation, "
-            "missing-component rejection, five verified MP3 outputs, unchanged inputs, "
-            "no duplicate copies, and damaged-file rejection."
+            "missing-component rejection, five MP3s normalized in place and restored to their "
+            "original bytes, no repeated rewrites, and damaged-file rejection."
         )
 
 

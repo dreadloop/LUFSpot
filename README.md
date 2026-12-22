@@ -1,7 +1,9 @@
 # LUFSpot
 
 LUFSpot adjusts MP3 loudness on macOS without re-encoding. Drop files or folders, review
-the planned gain changes, and create verified copies. Originals stay unchanged.
+the planned gain changes, and normalize. **Normalizing replaces your original files**
+after their new versions pass verification. LUFSpot keeps no backup copies, but **Restore
+Original** can undo the change.
 
 LUFSpot defaults to approximately **-14 LUFS**. **Target loudness** accepts **-30 to -5
 LUFS** with up to one decimal place and remembers the last valid value. Boosted output
@@ -59,8 +61,8 @@ Silicon and macOS 14 or later; compatibility on macOS 14 still needs a clean-Mac
 test before public distribution. Intel builds are not provided.
 
 Run `make verify-release` to repeat the relocation and safety checks. Your installed
-ffmpeg generates test fixtures; the app's bundled tools analyze, normalize, and verify
-them. The command runs locally and does not upload or notarize the app.
+ffmpeg generates test fixtures; the app's bundled tools analyze, normalize, verify, and
+restore them. The command runs locally and does not upload or notarize the app.
 
 To rebuild and prepare the local download files, run:
 
@@ -97,10 +99,13 @@ compiler. Keep both resources in the bundle.
 3. Set **Target loudness** if needed. Enter `14` or `-14` for a target of -14 LUFS.
 4. Select rows and choose **Analyze Selected** to review their measured loudness,
    true peak, and planned gain, or choose **Analyze All** to measure the whole list.
-5. Choose **Normalize All** to create verified copies of every ready track, or
-   **Normalize Selected** to copy only the ready tracks in your selection.
+5. Choose **Normalize All** to replace every ready track with its normalized version, or
+   **Normalize Selected** to replace only the ready tracks in your selection. There is
+   no confirmation step.
+6. To undo a change, select the track and choose **Restore Original** from the File menu
+   or the right-click menu.
 
-![Analyzing twelve MP3s, then normalizing the eleven that need a copy](docs/images/analyze-and-normalize.gif)
+![Analyzing twelve MP3s, then normalizing the eleven that need a gain change](docs/images/analyze-and-normalize.gif)
 
 Changing the target clears planned gains. Analyze tracks again before normalizing.
 **Analyze Selected** refreshes only the selected tracks; other tracks need analysis at
@@ -118,49 +123,68 @@ verified cached measurements; changed files are measured again. The selection co
 includes the number of ready tracks, except during a run. **Normalize All** and
 **Normalize Selected** process only **Ready** and **Ready (peak-limited)** tracks.
 **Normalize All** includes ready tracks hidden by the filter. Failed tracks and tracks
-that need no copy stay unchanged.
+that need no gain change are not modified.
 
 After a batch, ready tracks that were not processed can run immediately. Analyze
 completed, failed, or interrupted tracks before processing them again. At the same
 target, **Analyze Selected** preserves other tracks' plans. Each batch summary covers only
-the tracks it processes. Inputs inside that run's output folder and duplicate files are
-excluded. The completion notice identifies unprocessed inputs; analyze them before
-retrying. Completed outputs remain accessible.
+the tracks it processes. Duplicate files are excluded. The completion notice identifies
+unprocessed inputs; analyze them before normalizing again.
 
 Adding or removing inputs clears planned gains. Analyze the list again before
 normalizing.
 
-Right-click a row to select it, analyze, normalize, or remove the selection, or reveal
-its input or last verified output in Finder. The output menu label shows the target used
-for that copy. The Status column widens to fit every reason; scroll the list sideways or
-hover over a status to read it in full. Changing the target preserves the earlier
-output. Imports are disabled during a run. Any import already in progress is added when
-the run finishes.
+Right-click a row to select it, then analyze, normalize, restore, or remove the
+selection, or reveal the file in Finder. The Status column widens to fit every reason;
+scroll the list sideways or hover over a status to read it in full. Imports are disabled
+during a run. Any import already in progress is added when the run finishes.
 
-Outputs go to `~/Desktop/LUFSpot Normalized Audio/` by default. In Settings, choose
-another parent folder or ask for a location before each run. LUFSpot preserves imported
-folder layouts and adds ` (2)`, ` (3)`, and so on to conflicting names. It never
-replaces an existing output, including a name that differs only by letter case. Input
-scans exclude the configured output folder. Processing the same source again creates
-another numbered copy if gain is needed, even at a different target. The row links to
-the newest verified copy.
+### What happens to your files
 
-Tracks within 0.8 dB of the target are not copied. Tracks that need a boost but cannot
-accept one safe MP3 gain step are not copied either. The table distinguishes tracks near
-the target from tracks blocked by the peak ceiling. Originals stay unchanged. The 0.8 dB
+LUFSpot builds and verifies the new version in a temporary folder beside the original,
+then swaps it in with one atomic rename. If a check fails, the file changed since
+analysis, or you cancel, the original stays as it was.
+
+- A replaced file gets a new modified date. It keeps its name, creation date, Finder
+  tags, other extended attributes, permissions, and access control list.
+- A symbolic link stays in place. LUFSpot replaces the file it points to.
+- LUFSpot refuses locked and read-only files, and files with more than one hard link. The
+  Status column gives the reason.
+- LUFSpot does not replace a file unless the gain change recorded in it can be undone.
+
+### Restore Original
+
+Each normalized file records its gain change in an `MP3GAIN_UNDO` tag. **Restore
+Original** reads that tag, undoes the change, verifies the result, and replaces the file
+under the same rules. One restore undoes every change recorded in the tag, including
+repeated normalizations and changes made by other MP3 gain tools before LUFSpot. It
+needs no analysis first and ignores the target.
+
+The command is unavailable when analysis finds nothing to undo. If another program
+removes the tag, LUFSpot cannot restore the file. Analyze a restored track before
+normalizing it again.
+
+### When a track is not changed
+
+Tracks within 0.8 dB of the target are not modified. Tracks that need a boost but cannot
+accept one safe MP3 gain step are not modified either. The table distinguishes tracks near
+the target from tracks blocked by the peak ceiling. The 0.8 dB
 threshold includes its boundary. Large gain changes use the exact MP3 multiplier to
 correct step rounding. The 30-step limit can leave a track short of the target; the peak
 ceiling can also prevent a further boost.
 
+### Notifications and cancelling
+
 Notifications are off on fresh installs. Enabling them in Settings triggers the
 standard macOS permission request.
 
-Cancelling stops unfinished work and attempts to remove temporary output files.
-Completed analysis and verified outputs remain available. Analyze unfinished tracks
-before retrying. Unchanged inputs can reuse cached measurements after validation. Ready
-tracks outside the cancelled run can still normalize immediately. Earlier outputs remain
-available through Open Output Folder and the row menu. A failed deletion or forced
-termination can leave temporary files behind.
+Cancelling stops unfinished work and attempts to remove temporary files. Tracks that
+finished before the cancel stay normalized or restored, and unfinished ones are not
+changed. Completed analysis remains available. Analyze unfinished tracks before
+retrying. Unchanged inputs can reuse cached measurements after validation. Ready tracks
+outside the cancelled run can still normalize immediately. A failed deletion or forced
+termination can leave a hidden folder ending in `.lufspot_tmp` beside the original. It is
+safe to delete when LUFSpot is not running. Imports skip these folders.
 
 ## Audio policy and safety
 
@@ -176,25 +200,28 @@ termination can leave temporary files behind.
 - Changed audio remains a temporary candidate until codec, sample rate, bitrate,
   MP3 frame count, metadata/artwork, loudness shift, true peak, and full decoded
   signal correspondence all pass. An inconclusive check is a failure.
+- Before replacing a file, LUFSpot undoes the change on a second temporary file and
+  confirms that the original audio comes back. It then writes the candidate to disk and
+  checks the original's size, modified date, and SHA-256 hash again.
 - Failed tool exits, decoding errors, and empty or non-finite decoded signals
   fail verification. Sample correspondence uses the exact MP3 multiplier with
   a small absolute and relative numerical tolerance.
+- Restore Original compares exactly. It applies the undone change again to the
+  restored version and requires the current file's decoded audio back.
 - Metadata verification includes ID3 frames, unknown ID3 frame data, ID3v1,
   and APEv2 text/binary values. It compares complete ID3 frame payloads, including
   artwork MIME/type and synchronized-lyrics fields. A gain tool that changes
   artwork metadata causes rejection of the candidate.
 - Cancelling stops tool process groups before removing owned temporary files.
-- Failed or cancelled candidates are deleted. Successfully verified candidates
-  are atomically published into the output tree. Failed deletion is retried
-  while the worker retains ownership. Startup never deletes files by filename
-  suffix; a forced termination can leave temporary files for manual review.
+- Failed or cancelled candidates are deleted. A verified candidate replaces the
+  original in one atomic rename. Startup never deletes files by filename suffix.
 
 The Gain column uses the established convention of 1.5 dB per MP3 step. Gain selection
 and safety checks use the exact step of approximately 1.50515 dB.
 
 Internal statuses are `READY`, `CAP_READY`, `CAP_NORMAL`, `NORMAL`,
 `NORMALIZED`, `CAP_NORMALIZED`, `ALREADY_CAP_NORMAL`, `ALREADY_NORMAL`,
-`FAILED`, `SKIPPED_NOT_MP3`, and `SKIPPED_NOT_FOUND`. The app translates these
+`RESTORED`, `FAILED`, `SKIPPED_NOT_MP3`, and `SKIPPED_NOT_FOUND`. The app translates these
 into concise user-facing labels.
 
 ## Development
@@ -236,7 +263,7 @@ Development installs allow compatible Mutagen updates. App builds pin its versio
 LUFSpot remembers the main window's size and position between launches and keeps it
 visible if the display arrangement changes. It stores settings in macOS user defaults.
 Its analysis cache stays in memory for the current session. Processing writes temporary
-files and saves requested outputs. The app has no analytics or network
+files beside the originals and replaces the originals with verified results. The app has no analytics or network
 service. Setup and build commands may contact package repositories for declared
 dependencies.
 

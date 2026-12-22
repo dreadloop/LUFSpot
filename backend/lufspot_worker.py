@@ -12,8 +12,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lufspot_core as C  # noqa: E402
 
-PROTOCOL_VERSION = 4
-OPERATIONS = {"check_dependencies", "analyze", "normalize"}
+PROTOCOL_VERSION = 5
+OPERATIONS = {"check_dependencies", "analyze", "normalize", "restore"}
 
 
 class RequestError(ValueError):
@@ -47,7 +47,7 @@ def _read_request(stream: TextIO) -> dict[str, Any]:
 
 
 def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"protocol_version", "operation", "paths", "output_dir", "analysis_cache", "content_roots", "target_lufs"}
+    allowed = {"protocol_version", "operation", "paths", "analysis_cache", "target_lufs"}
     unknown = set(request) - allowed
     if unknown:
         raise RequestError(f"Unknown worker request field: {sorted(unknown)[0]}")
@@ -57,8 +57,8 @@ def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
     if operation not in OPERATIONS:
         raise RequestError("Unknown worker operation.")
 
-    if "target_lufs" in request and operation == "check_dependencies":
-        raise RequestError("target_lufs is accepted only for audio operations")
+    if "target_lufs" in request and operation not in {"analyze", "normalize"}:
+        raise RequestError("target_lufs is accepted only for analyze and normalize")
     if operation in {"analyze", "normalize"}:
         try:
             C.validate_target_lufs(request.get("target_lufs", C.TARGET_LUFS))
@@ -74,32 +74,13 @@ def _validate_request(request: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(paths, list) or any(not isinstance(path, str) or not os.path.isabs(path) for path in paths):
         raise RequestError("Worker file paths must be absolute path strings.")
 
-    output_dir = request.get("output_dir")
-    if output_dir is not None and (not isinstance(output_dir, str) or not os.path.isabs(output_dir)):
-        raise RequestError("output_dir must be null or an absolute path")
-
     cache = request.get("analysis_cache")
     if cache is not None:
-        if operation not in {"analyze", "normalize"}:
+        if operation == "check_dependencies":
             raise RequestError("analysis_cache is accepted only for audio operations")
         if not C.validate_analysis_cache_document(cache):
             raise RequestError("The worker analysis_cache field has an invalid structure.")
-    roots = request.get("content_roots")
-    if roots is not None:
-        if not isinstance(roots, dict) or set(roots) != set(paths):
-            raise RequestError("content_roots must map exactly the selected paths")
-        for path, root in roots.items():
-            if (not isinstance(root, str) or not os.path.isabs(root)
-                    or os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) != os.path.realpath(root)
-                    or os.path.realpath(root) == os.path.realpath(path)
-                    or os.path.isdir(path)):
-                raise RequestError("A selected file has an invalid source-folder mapping.")
-    normalized_paths = [os.path.abspath(path) for path in paths]
-    if roots is not None and len(set(normalized_paths)) != len(set(paths)):
-        raise RequestError("The worker request contains duplicate file paths.")
-    return {**request, "paths": normalized_paths,
-            **({"content_roots": {os.path.abspath(path): root for path, root in roots.items()}}
-               if roots is not None else {})}
+    return {**request, "paths": [os.path.abspath(path) for path in paths]}
 
 
 def run(request: dict[str, Any]) -> int:
@@ -112,7 +93,6 @@ def run(request: dict[str, Any]) -> int:
         return 0
 
     paths = request["paths"]
-    output_dir = request.get("output_dir")
     cache_document = request.get("analysis_cache")
     analysis_cache = cache_document["entries"] if cache_document else None
 
@@ -141,52 +121,18 @@ def run(request: dict[str, Any]) -> int:
             fields["analysis_cache_entry"] = row["_analysis_cache_entry"]
         _emit(operation, "file_done", **fields)
 
-    if operation == "analyze":
-        rows, output_root = C.preview_paths(
-            paths,
-            tools,
-            on_start=emit_file_start,
-            on_progress=emit_progress,
-            on_result=emit_file_done,
-            output_root=output_dir,
-            analysis_cache=analysis_cache,
-            content_roots=request.get("content_roots"),
-            target_lufs=request.get("target_lufs", C.TARGET_LUFS),
-        )
-        C._check_cancelled()
-        counts: dict[str, int] = {}
-        for row in rows:
-            counts[row["status"]] = counts.get(row["status"], 0) + 1
-        _emit(
-            operation,
-            "result",
-            output_path=output_root,
-            summary=counts,
-        )
-        return 2 if counts.get("FAILED", 0) else 0
-
-    rows, output_root = C.process_paths(
-        paths,
-        tools,
-        on_start=emit_file_start,
-        on_progress=emit_progress,
-        analysis_cache=analysis_cache,
-        on_result=emit_file_done,
-        output_root=output_dir,
-        content_roots=request.get("content_roots"),
-        target_lufs=request.get("target_lufs", C.TARGET_LUFS),
-    )
+    callbacks: dict[str, Any] = {
+        "on_start": emit_file_start, "on_progress": emit_progress, "on_result": emit_file_done,
+        "analysis_cache": analysis_cache,
+    }
+    if operation == "restore":
+        rows = C.restore_paths(paths, tools, **callbacks)
+    else:
+        batch = C.preview_paths if operation == "analyze" else C.process_paths
+        rows = batch(paths, tools, target_lufs=request.get("target_lufs", C.TARGET_LUFS), **callbacks)
     C._check_cancelled()
     counts, summary = C.summarize(rows)
-    # The output folder may not exist when the run published nothing.
-    published = any(row["output_path"] for row in rows)
-    _emit(
-        operation,
-        "result",
-        summary=summary,
-        output_path=output_root if published else None,
-        counts=counts,
-    )
+    _emit(operation, "result", summary=summary, counts=counts)
     return 2 if counts.get("FAILED", 0) else 0
 
 

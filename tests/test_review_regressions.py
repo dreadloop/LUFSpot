@@ -1,6 +1,5 @@
-"""Regressions for gain convergence, metadata fields, and truthful publication."""
+"""Regressions for gain convergence, metadata fields, and truthful results."""
 
-import errno
 import shutil
 from unittest.mock import patch
 
@@ -47,44 +46,37 @@ def test_full_id3_fields_must_survive(tmp_path, kind):
     assert not C._compare_id3_frames(str(original), str(result))[0]
 
 
-@pytest.mark.parametrize("operation", [C.preview_paths, C.process_paths])
-def test_empty_paths_do_not_touch_files_or_tools(tmp_path, operation):
-    output = tmp_path / "output"
-    rows, root = operation([], {}, output_root=str(output))
-    assert rows == []
-    assert root == str(output / C.OUTPUT_FOLDER_NAME)
-    assert not output.exists()
+@pytest.mark.parametrize("operation", [C.preview_paths, C.process_paths, C.restore_paths])
+def test_empty_paths_need_no_tools(operation):
+    assert operation([], {}) == []
 
 
-@pytest.mark.parametrize("failure", ["no_copy", "verify", "publish", "missing", "unsupported"])
-def test_apply_returns_only_published_output_paths(tmp_path, failure):
-    source, destination = tmp_path / "source.mp3", tmp_path / "out.mp3"
+@pytest.mark.parametrize("failure", ["no_change", "verify", "missing", "unsupported"])
+def test_only_completed_changes_have_results(tmp_path, failure):
+    source = tmp_path / "source.mp3"
     source.write_bytes(b"source audio")
     if failure == "missing":
         source.unlink()
     elif failure == "unsupported":
         source = source.with_suffix(".wav")
         source.touch()
-    analysis = {"ok": True, "integrated_lufs": -14 if failure == "no_copy" else -20,
+    analysis = {"ok": True, "integrated_lufs": -14 if failure == "no_change" else -20,
                 "true_peak_dbtp": -10, "probe_info": {"codec": "mp3"}}
     checks = {"resulting_lufs": -14, "resulting_tp": -4}
     with (patch.object(C, "analyze", return_value=analysis),
           patch.object(C, "apply_lossless_gain", side_effect=lambda src, dst, *args: shutil.copyfile(src, dst)),
-          patch.object(C, "verify", return_value=(failure != "verify", checks)),
-          patch.object(C, "_publish_candidate", side_effect=OSError(errno.ENOSPC, "disk full"))):
-        row = C.process_file(str(source), str(destination), {})
+          patch.object(C, "verify", return_value=(failure != "verify", checks))):
+        row = C.process_file(str(source), {})
     assert row["status"] not in {"NORMALIZED", "CAP_NORMALIZED"}
-    assert row["output_path"] == ""
     assert row["resulting_lufs"] == row["resulting_tp"] == ""
-    assert row["actual_mp3_gain_db"] == ("+0.00" if failure == "no_copy" else "")
-    assert not destination.exists()
-    assert not list(tmp_path.glob("*.lufspot_verify_tmp"))
+    assert row["actual_mp3_gain_db"] == ("+0.00" if failure == "no_change" else "")
+    assert not list(tmp_path.glob("*.lufspot_tmp"))
     if source.exists() and failure != "unsupported":
         assert source.read_bytes() == b"source audio"
 
 
 @pytest.mark.integration
-def test_real_large_gain_is_idempotent(generate_mp3, tools, temp_dir):
+def test_real_large_gain_is_idempotent(generate_mp3, tools):
     baseline = generate_mp3("baseline.mp3", src_filter="volume=1", duration=2)
     loudness = C.analyze(str(baseline), tools)["integrated_lufs"]
     # Encoder/measurement builds can shift this narrow rounding case. Start
@@ -99,17 +91,13 @@ def test_real_large_gain_is_idempotent(generate_mp3, tools, temp_dir):
             break
     else:
         pytest.fail(f"could not generate the approximate-rounding miss: {measurements}")
-    before = source.read_bytes()
-    destination, repeat = temp_dir / "normalized.mp3", temp_dir / "repeat.mp3"
-    first = C.process_file(str(source), str(destination), tools)
+    first = C.process_file(str(source), tools)
     assert first["status"] == "NORMALIZED", first
     assert abs(float(first["resulting_lufs"]) - C.TARGET_LUFS) <= C.NO_CHANGE_BAND_DB
-    normalized = destination.read_bytes()
-    second = C.process_file(str(destination), str(repeat), tools)
+    normalized = source.read_bytes()
+    second = C.process_file(str(source), tools)
     assert second["status"] == "ALREADY_NORMAL", second
-    assert not repeat.exists()
-    assert source.read_bytes() == before
-    assert destination.read_bytes() == normalized
+    assert source.read_bytes() == normalized
 
 
 @pytest.mark.integration
@@ -127,14 +115,12 @@ def test_real_candidate_with_changed_lyrics_fields_is_rejected(generate_mp3, too
         tags.getall("SYLT")[0].format = 2
         tags.save(dst)
 
-    destination = temp_dir / "rejected.mp3"
     with patch.object(C, "apply_lossless_gain", side_effect=changed_gain):
-        row = C.process_file(str(source), str(destination), tools)
+        row = C.process_file(str(source), tools)
     assert row["status"] == "FAILED", row
     assert "metadata" in row["warnings"]
-    assert row["output_path"] == row["resulting_lufs"] == ""
-    assert not destination.exists()
-    assert not list(temp_dir.glob("*.lufspot*_tmp"))
+    assert row["resulting_lufs"] == ""
+    assert not list(temp_dir.glob("*.lufspot_tmp"))
     assert source.read_bytes() == before
 
 
@@ -150,7 +136,7 @@ def test_analysis_rejects_misnamed_non_mp3_before_measurement():
 
 
 @pytest.mark.integration
-def test_misnamed_wave_is_failed_without_output_or_changed_source(tools, tmp_path):
+def test_misnamed_wave_is_failed_and_unchanged(tools, tmp_path):
     import wave
 
     source = tmp_path / "misnamed.mp3"
@@ -160,19 +146,17 @@ def test_misnamed_wave_is_failed_without_output_or_changed_source(tools, tmp_pat
         wav.setframerate(44100)
         wav.writeframes(b"\0\0" * 44100)
     original = source.read_bytes()
-    destination = tmp_path / "out.mp3"
     legacy = C.make_analysis_cache_entry(str(source), {
         "ok": True, "integrated_lufs": -20, "true_peak_dbtp": -10,
         "error": None, "probe_info": {"codec": "pcm_s16le"},
     })
     for cache in (None, {str(source): legacy}):
         for operation in (C.preview_file, C.process_file):
-            row = operation(str(source), str(destination), tools, analysis_cache=cache)
+            row = operation(str(source), tools, analysis_cache=cache)
             assert row["status"] == "FAILED", row
         assert "does not contain MP3 audio" in row["warnings"]
     assert source.read_bytes() == original
-    assert not destination.exists()
-    assert not list(tmp_path.glob("*.lufspot*_tmp"))
+    assert not list(tmp_path.glob("*.lufspot_tmp"))
 
 
 @pytest.mark.parametrize("probe", [{"codec": "pcm_s16le"}, {}, {"codec": "mp3"}])
@@ -190,24 +174,22 @@ def test_cache_reuse_requires_mp3_codec(tmp_path, probe):
     assert (cached == analysis) == (probe.get("codec") == "mp3")
     fresh = {"ok": False, "error": "not MP3", "probe_info": probe}
     with patch.object(C, "analyze", return_value=fresh) as analyze:
-        row = C.preview_file(str(source), str(tmp_path / "out.mp3"), {}, analysis_cache=document["entries"])
+        row = C.preview_file(str(source), {}, analysis_cache=document["entries"])
     assert analyze.call_count == (0 if probe.get("codec") == "mp3" else 1)
     assert row["status"] == ("READY" if probe.get("codec") == "mp3" else "FAILED")
 
 
 @pytest.mark.parametrize("operation", [C.preview_file, C.process_file])
 @pytest.mark.parametrize("failure", ["fingerprint", "analyze"])
-def test_early_analysis_errors_keep_only_preview_destination(tmp_path, operation, failure):
-    source, destination = tmp_path / "source.mp3", tmp_path / "out.mp3"
+def test_early_analysis_errors_have_no_results(tmp_path, operation, failure):
+    source = tmp_path / "source.mp3"
     source.write_bytes(b"source")
     with patch.object(C, "input_fingerprint" if failure == "fingerprint" else "analyze",
                       side_effect=C.ToolError("inconclusive analysis")):
-        row = operation(str(source), str(destination), {})
+        row = operation(str(source), {})
     assert row["status"] == "FAILED"
-    assert row["output_path"] == (str(destination) if operation is C.preview_file else "")
     assert row["actual_mp3_gain_db"] == ""
     assert row["warnings"] == "inconclusive analysis"
-    assert not destination.exists()
 
 
 def test_degenerate_audio_attenuation_obeys_gain_cap():

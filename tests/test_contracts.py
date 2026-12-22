@@ -8,7 +8,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,10 +20,9 @@ import pytest
 
 def test_worker_request_accepts_absolute_unicode_and_flag_like_paths(tmp_path):
     request = W._validate_request({
-        "protocol_version": 4,
+        "protocol_version": 5,
         "operation": "analyze",
         "paths": [str(tmp_path / "--dry-run.mp3"), str(tmp_path / "canción.mp3")],
-        "output_dir": None,
     })
     assert request["paths"][0].endswith("--dry-run.mp3")
 
@@ -32,12 +30,15 @@ def test_worker_request_accepts_absolute_unicode_and_flag_like_paths(tmp_path):
 @pytest.mark.parametrize("worker_request, message", [
     ({}, "incompatible protocol versions"),
     ({"protocol_version": 1, "operation": "analyze", "paths": ["/a"]}, "incompatible protocol versions"),
-    ({"protocol_version": 4, "operation": "other"}, "Unknown worker operation"),
-    ({"protocol_version": 4, "operation": "analyze", "paths": []}, "requires at least one"),
-    ({"protocol_version": 4, "operation": "analyze", "paths": ["relative.mp3"]}, "absolute"),
-    ({"protocol_version": 4, "operation": "check_dependencies", "paths": ["/a"]}, "must not include file paths"),
-    ({"protocol_version": 4, "operation": "check_dependencies", "extra": True}, "Unknown worker request field"),
-    ({"protocol_version": 4, "operation": "check_dependencies", "target_lufs": -14}, "only for audio"),
+    ({"protocol_version": 5, "operation": "other"}, "Unknown worker operation"),
+    ({"protocol_version": 5, "operation": "analyze", "paths": []}, "requires at least one"),
+    ({"protocol_version": 5, "operation": "analyze", "paths": ["relative.mp3"]}, "absolute"),
+    ({"protocol_version": 5, "operation": "check_dependencies", "paths": ["/a"]}, "must not include file paths"),
+    ({"protocol_version": 5, "operation": "check_dependencies", "extra": True}, "Unknown worker request field"),
+    ({"protocol_version": 5, "operation": "check_dependencies", "target_lufs": -14}, "only for analyze and normalize"),
+    ({"protocol_version": 5, "operation": "restore", "paths": ["/a"], "target_lufs": -14}, "only for analyze and normalize"),
+    ({"protocol_version": 5, "operation": "restore", "paths": []}, "requires at least one"),
+    ({"protocol_version": 5, "operation": "normalize", "paths": ["/a"], "output_dir": "/out"}, "Unknown worker request field"),
 ])
 def test_worker_rejects_invalid_requests(worker_request, message):
     with pytest.raises(W.RequestError, match=message):
@@ -106,7 +107,7 @@ def test_invalid_analysis_becomes_failed_row(tmp_path):
     with (
         patch.object(C, "analyze", return_value=analysis),
     ):
-        row = C.preview_file(str(source), str(tmp_path / "out.mp3"), {})
+        row = C.preview_file(str(source), {})
     assert row["status"] == "FAILED"
     assert "Invalid audio measurement" in row["warnings"]
 
@@ -118,19 +119,6 @@ def test_cache_schema_validation():
     )
 
 
-def test_collection_excludes_existing_output_and_temp_files(tmp_path):
-    library = tmp_path / "Library"
-    output = tmp_path / C.OUTPUT_FOLDER_NAME
-    library.mkdir()
-    output.mkdir()
-    (library / "song.mp3").write_bytes(b"audio")
-    (library / "stale.lufspot_verify_tmp").write_bytes(b"temp")
-    (output / "old.mp3").write_bytes(b"old output")
-    items, output_root = C._collect_items([str(library)])
-    assert output_root == str(output)
-    assert [Path(path).name for path, _ in items] == ["song.mp3"]
-
-
 def test_collection_deduplicates_overlapping_and_symlinked_inputs(tmp_path):
     library = tmp_path / "Library"
     library.mkdir()
@@ -139,8 +127,8 @@ def test_collection_deduplicates_overlapping_and_symlinked_inputs(tmp_path):
     alias = tmp_path / "alias.mp3"
     alias.symlink_to(song)
 
-    items, _ = C._collect_items([str(library), str(song), str(alias)])
-    assert [os.path.realpath(path) for path, _ in items] == [os.path.realpath(song)]
+    items = C._collect_items([str(library), str(song), str(alias)])
+    assert [os.path.realpath(path) for path in items] == [os.path.realpath(song)]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS filesystem spelling contract")
@@ -152,7 +140,7 @@ def test_collection_deduplicates_unicode_and_case_spellings_of_same_file(tmp_pat
     alternate_case = tmp_path / decomposed.upper()
     if not alternate_unicode.exists() or not alternate_case.exists():
         pytest.skip("test volume is case- or normalization-sensitive")
-    items, _ = C._collect_items([str(source), str(alternate_unicode), str(alternate_case)])
+    items = C._collect_items([str(source), str(alternate_unicode), str(alternate_case)])
     assert len(items) == 1
 
 
@@ -161,8 +149,8 @@ def test_collection_keeps_distinct_files_with_distinct_identities(tmp_path):
     second = tmp_path / "second.mp3"
     first.write_bytes(b"same bytes")
     second.write_bytes(b"same bytes")
-    items, _ = C._collect_items([str(first), str(second)])
-    assert [Path(path).name for path, _ in items] == ["first.mp3", "second.mp3"]
+    items = C._collect_items([str(first), str(second)])
+    assert [Path(path).name for path in items] == ["first.mp3", "second.mp3"]
 
 
 def test_duration_timeout_policy():
@@ -305,166 +293,46 @@ def test_verify_verdict_includes_every_structural_check():
     assert ok is False
 
 
-def test_failed_verification_never_publishes_candidate(tmp_path):
+def test_mp3rgain_failure_keeps_the_input_and_removes_the_candidate(tmp_path):
     source = tmp_path / "source.mp3"
-    destination = tmp_path / "out" / "source.mp3"
     source.write_bytes(b"source")
     analysis = {
         "ok": True, "integrated_lufs": -20.0, "true_peak_dbtp": -10.0,
         "error": None, "probe_info": {"codec": "mp3"},
     }
-
-    def fake_apply(src, dst, steps, tools):
-        Path(dst).parent.mkdir(parents=True, exist_ok=True)
-        Path(dst).write_bytes(b"candidate")
-        return True
-
-    with (
-        patch.object(C, "analyze", return_value=analysis),
-        patch.object(C, "apply_lossless_gain", side_effect=fake_apply),
-        patch.object(C, "verify", return_value=(False, {"codec_mp3": False, "resulting_lufs": None, "resulting_tp": None})),
-    ):
-        row = C.process_file(str(source), str(destination), {})
-    assert row["status"] == "FAILED"
-    assert not destination.exists()
-    assert not list(destination.parent.glob("*.lufspot_verify_tmp"))
-
-
-def test_publish_failure_preserves_existing_output_and_removes_candidate(tmp_path):
-    source = tmp_path / "source.mp3"
-    destination = tmp_path / "out" / "source.mp3"
-    source.write_bytes(b"source")
-    destination.parent.mkdir()
-    destination.write_bytes(b"published")
-    analysis = {
-        "ok": True, "integrated_lufs": -20.0, "true_peak_dbtp": -10.0,
-        "error": None, "probe_info": {"codec": "mp3"},
-    }
-
-    def fake_apply(src, dst, steps, tools):
-        Path(dst).write_bytes(b"verified candidate")
-        return True
-
-    checks = {"resulting_lufs": -14.0, "resulting_tp": -4.0}
-    with (
-        patch.object(C, "analyze", return_value=analysis),
-        patch.object(C, "apply_lossless_gain", side_effect=fake_apply),
-        patch.object(C, "verify", return_value=(True, checks)),
-        patch.object(C, "_publish_exclusive", side_effect=OSError("disk full")),
-    ):
-        row = C.process_file(str(source), str(destination), {})
-
-    assert row["status"] == "FAILED"
-    assert "Could not save the verified output" in row["warnings"]
-    assert destination.read_bytes() == b"published"
-    assert source.read_bytes() == b"source"
-    assert not list(destination.parent.glob("*.lufspot_verify_tmp"))
-
-
-def test_mp3rgain_failure_removes_temporary_output(tmp_path):
-    source = tmp_path / "source.mp3"
-    destination = tmp_path / "out" / "source.mp3"
-    source.write_bytes(b"source")
     failed = SimpleNamespace(returncode=1, stderr=b"gain failed")
-
-    with patch.object(C, "_run", return_value=failed):
-        with pytest.raises(C.ToolError, match="mp3rgain failed"):
-            C.apply_lossless_gain(
-                str(source), str(destination), 1,
-                {"mp3rgain": "mp3rgain", "env": {}},
-            )
-
+    with patch.object(C, "analyze", return_value=analysis), patch.object(C, "_run", return_value=failed):
+        row = C.process_file(str(source), {"mp3rgain": "mp3rgain", "env": {}})
+    assert row["status"] == "FAILED"
+    assert "mp3rgain failed: gain failed" in row["warnings"]
     assert source.read_bytes() == b"source"
-    assert not destination.exists()
-    assert not list(destination.parent.glob("*.lufspot_tmp"))
+    assert [path.name for path in tmp_path.iterdir()] == ["source.mp3"]
 
 
 def test_batch_keeps_streamed_results_before_cancellation():
     streamed = []
 
-    def worker(src, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
-        if src.endswith("second.mp3"):
+    def worker(path):
+        if path == "second.mp3":
             raise KeyboardInterrupt
-        row = C._blank_row(src, dst)
-        row["status"] = "NORMAL"
-        return row
+        return {**C._blank_row(path), "status": "NORMAL"}
 
     with pytest.raises(KeyboardInterrupt):
-        C._run_batch(
-            [("first.mp3", "out/first.mp3"), ("second.mp3", "out/second.mp3")],
-            {}, worker, 1, None, on_result=lambda row, current, total: streamed.append(row),
-        )
+        C._run_batch(["first.mp3", "second.mp3"], worker, 1,
+                     on_result=lambda row, current, total: streamed.append(row))
     assert [row["input_path"] for row in streamed] == ["first.mp3"]
 
 
 def test_summary_counts_results():
     rows = [
-        {**C._blank_row("a,track.mp3", "out/a.mp3"), "status": "NORMALIZED"},
-        {**C._blank_row("b.mp3", ""), "status": "FAILED", "warnings": "bad, input"},
+        {**C._blank_row("a.mp3"), "status": "NORMALIZED"},
+        {**C._blank_row("b.mp3"), "status": "FAILED", "warnings": "bad input"},
     ]
     counts, summary = C.summarize(rows)
     assert counts["NORMALIZED"] == 1
     assert counts["FAILED"] == 1
     assert counts["warnings"] == 0
     assert summary == "2 files processed — 1 normalized — 1 failed"
-
-
-def test_sigterm_during_gain_removes_inflight_temp_and_preserves_published_output(tmp_path):
-    source = tmp_path / "source.mp3"
-    destination = tmp_path / "out" / "candidate.mp3"
-    published = tmp_path / "out" / "published.mp3"
-    ready = tmp_path / "gain-ready"
-    gain_pid = tmp_path / "gain-pid"
-    fake_gain = tmp_path / "fake-mp3rgain"
-    source.write_bytes(b"source")
-    published.parent.mkdir()
-    published.write_bytes(b"published")
-    fake_gain.write_text(
-        "#!/bin/sh\n"
-        "echo $$ > \"$LUFSPOT_TEST_GAIN_PID\"\n"
-        ": > \"$LUFSPOT_TEST_READY\"\n"
-        "sleep 30\n"
-    )
-    fake_gain.chmod(0o755)
-
-    script = """
-import os
-import lufspot_core as C
-C.install_signal_handlers()
-C.apply_lossless_gain(
-    os.environ["LUFSPOT_TEST_SOURCE"],
-    os.environ["LUFSPOT_TEST_DESTINATION"],
-    1,
-    {"mp3rgain": os.environ["LUFSPOT_TEST_GAIN"], "env": dict(os.environ)},
-)
-"""
-    env = dict(os.environ)
-    env.update({
-        "PYTHONPATH": str(Path(C.__file__).parent),
-        "LUFSPOT_TEST_SOURCE": str(source),
-        "LUFSPOT_TEST_DESTINATION": str(destination),
-        "LUFSPOT_TEST_GAIN": str(fake_gain),
-        "LUFSPOT_TEST_GAIN_PID": str(gain_pid),
-        "LUFSPOT_TEST_READY": str(ready),
-    })
-    proc = subprocess.Popen([sys.executable, "-c", script], env=env)
-    deadline = time.monotonic() + 10
-    while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert ready.exists(), "controlled mp3rgain substitute never started"
-    proc.send_signal(signal.SIGTERM)
-    try:
-        assert proc.wait(timeout=10) == -signal.SIGTERM
-        assert source.read_bytes() == b"source"
-        assert published.read_bytes() == b"published"
-        assert not destination.exists()
-        assert not list(destination.parent.glob("*.lufspot_tmp"))
-    finally:
-        if gain_pid.exists():
-            try:
-                os.kill(int(gain_pid.read_text()), signal.SIGTERM)
-            except (ProcessLookupError, ValueError):
-                pass
 
 
 def test_worker_rejects_command_line_use_and_malformed_stdin():
@@ -475,7 +343,7 @@ def test_worker_rejects_command_line_use_and_malformed_stdin():
     assert proc.returncode == 1
     event = json.loads(proc.stdout)
     assert event["type"] == "fatal_error"
-    assert event["protocol_version"] == 4
+    assert event["protocol_version"] == 5
     assert "Usage:" not in proc.stdout
 
 
@@ -484,18 +352,18 @@ def test_dependency_check_success_is_structured(capsys):
         patch.object(W.C, "install_signal_handlers"),
         patch.object(W.C, "find_tools", return_value={}),
     ):
-        assert W.run({"protocol_version": 4, "operation": "check_dependencies"}) == 0
+        assert W.run({"protocol_version": 5, "operation": "check_dependencies"}) == 0
     captured = capsys.readouterr()
     assert captured.err == ""
     event = json.loads(captured.out)
     assert event == {
-        "protocol_version": 4, "operation": "check_dependencies", "type": "result", "ok": True
+        "protocol_version": 5, "operation": "check_dependencies", "type": "result", "ok": True
     }
 
 
 def test_dependency_check_failure_is_one_structured_error(capsys):
     with (
-        patch.object(W, "_read_request", return_value={"protocol_version": 4, "operation": "check_dependencies"}),
+        patch.object(W, "_read_request", return_value={"protocol_version": 5, "operation": "check_dependencies"}),
         patch.object(W.C, "install_signal_handlers"),
         patch.object(W.C, "find_tools", side_effect=C.ToolError("ffmpeg missing")),
     ):
@@ -519,53 +387,56 @@ def test_worker_analyze_streams_ordered_events_and_terminal_result(tmp_path, cap
         },
     }
     row = {
-        **C._blank_row(source, str(tmp_path / "out.mp3")),
+        **C._blank_row(source),
         "status": "READY",
         "_analysis_cache_entry": cache_entry,
     }
 
-    def preview(paths, tools, on_progress, on_result, output_root, **kwargs):
+    def preview(paths, tools, on_progress, on_result, **kwargs):
         on_progress(1, 1, paths[0], "processing")
         on_result(row, 1, 1)
-        return [row], str(tmp_path / "out")
+        return [row]
 
     with (
         patch.object(W.C, "install_signal_handlers"),
         patch.object(W.C, "find_tools", return_value={}),
         patch.object(W.C, "preview_paths", side_effect=preview),
     ):
-        code = W.run({"protocol_version": 4, "operation": "analyze", "paths": [source]})
+        code = W.run({"protocol_version": 5, "operation": "analyze", "paths": [source]})
 
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert code == 0
     assert [event["type"] for event in events] == ["progress", "file_done", "result"]
-    assert all(event["protocol_version"] == 4 and event["operation"] == "analyze" for event in events)
+    assert all(event["protocol_version"] == 5 and event["operation"] == "analyze" for event in events)
     assert events[1]["analysis_cache_entry"] == cache_entry
-    assert "files" not in events[-1]
-    assert "analysis_cache" not in events[-1]
+    assert set(events[1]["row"]) == set(C.PREVIEW_COLUMNS)
+    assert set(events[-1]) == {"protocol_version", "operation", "type", "summary", "counts"}
+    assert events[-1]["counts"]["READY"] == 1
 
 
-@pytest.mark.parametrize("operation", ["analyze", "normalize"])
-def test_worker_reports_each_start_before_its_result(tmp_path, capsys, operation):
+@pytest.mark.parametrize("operation, function", [
+    ("analyze", "preview_file"), ("normalize", "process_file"), ("restore", "restore_file"),
+])
+def test_worker_reports_each_start_before_its_result(tmp_path, capsys, operation, function):
     paths = [str(tmp_path / f"{index}.mp3") for index in range(6)]
     for path in paths:
         Path(path).write_bytes(b"fixture")
     first_four = threading.Barrier(4, timeout=5)
 
-    def work(src, dst, tools, **kwargs):
+    def work(src, tools, **kwargs):
         if src in paths[:4]:
             first_four.wait()  # Passes only while four tracks run at once.
         if src == paths[1]:
             raise RuntimeError("fixture failure")
-        return {**C._blank_row(src, ""), "status": "NORMAL" if operation == "analyze" else "ALREADY_NORMAL"}
+        return {**C._blank_row(src), "status": "NORMAL" if operation == "analyze" else "ALREADY_NORMAL"}
 
     with (
         patch.object(W.C, "install_signal_handlers"),
         patch.object(W.C, "find_tools", return_value={}),
         patch.object(C.os, "cpu_count", return_value=8),
-        patch.object(W.C, "preview_file" if operation == "analyze" else "process_file", side_effect=work),
+        patch.object(W.C, function, side_effect=work),
     ):
-        assert W.run({"protocol_version": 4, "operation": operation, "paths": paths}) == 2
+        assert W.run({"protocol_version": 5, "operation": operation, "paths": paths}) == 2
 
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [event["type"] for event in events[:4]] == ["file_start"] * 4
@@ -595,14 +466,14 @@ def test_cancel_starts_no_waiting_track(max_workers):
     started = []
     results = []
 
-    def work(src, dst, tools, **kwargs):
+    def work(path):
         C._cancelled.set()
         C._check_cancelled()
 
     try:
         with pytest.raises(C.CancelledError):
             C._run_batch(
-                [(str(index), "out") for index in range(12)], {}, work, max_workers, None,
+                [str(index) for index in range(12)], work, max_workers, None,
                 on_result=lambda *args: results.append(args), on_start=started.append,
             )
     finally:
@@ -611,25 +482,20 @@ def test_cancel_starts_no_waiting_track(max_workers):
     assert not results
 
 
-def test_worker_normalize_returns_result_and_exit_two_for_file_failure(tmp_path, capsys):
-    source = str(tmp_path / "song.mp3")
-    output = tmp_path / "out"
-    row = {**C._blank_row(source, ""), "status": "FAILED", "warnings": "bad input"}
-
+@pytest.mark.parametrize("operation, function", [("normalize", "process_paths"), ("restore", "restore_paths")])
+def test_worker_returns_result_and_exit_two_for_file_failure(capsys, operation, function):
+    row = {**C._blank_row("/song.mp3"), "status": "FAILED", "warnings": "bad input"}
     with (
         patch.object(W.C, "install_signal_handlers"),
         patch.object(W.C, "find_tools", return_value={}),
-        patch.object(W.C, "process_paths", return_value=([row], str(output))),
+        patch.object(W.C, function, return_value=[row]) as batch,
     ):
-        code = W.run({"protocol_version": 4, "operation": "normalize", "paths": [source]})
-
+        code = W.run({"protocol_version": 5, "operation": operation, "paths": ["/song.mp3"]})
+    assert batch.call_args.args[0] == ["/song.mp3"]
     event = json.loads(capsys.readouterr().out)
     assert code == 2
-    assert event["type"] == "result"
-    assert event["counts"]["FAILED"] == 1
-    assert "files" not in event
-    assert event["output_path"] is None
-    assert not output.exists()
+    assert event == {"protocol_version": 5, "operation": operation, "type": "result",
+                     "summary": "1 file processed — 1 failed", "counts": {"FAILED": 1, "warnings": 0}}
 
 
 def test_core_import_does_not_replace_signal_handlers():
@@ -660,7 +526,7 @@ def test_appkit_source_contracts_use_current_status_vocabulary():
     for status in (
         "READY", "CAP_READY", "CAP_NORMAL", "NORMAL", "NORMALIZED",
         "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "ALREADY_NORMAL",
-        "SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND", "FAILED",
+        "RESTORED", "SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND", "FAILED",
     ):
         assert f'@"{status}"' in source
     assert "LIMITED_INC" not in source
@@ -678,14 +544,13 @@ def test_appkit_source_contracts_retain_diagnostics_and_results():
     assert "toolTipForCell" in source
     for field in ("reason", "warnings", "resultingLufs", "resultingTruePeak"):
         assert field in source
-    assert "Reveal Last Output" in source
 
 
-def test_appkit_filters_canonical_duplicates_and_output_tree_before_listing():
+def test_appkit_filters_canonical_duplicates_and_temporary_folders_before_listing():
     source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
     assert "canonicalInputPath:" in source
     assert "stringByResolvingSymlinksInPath" in source
-    assert "insideOutputRoot:" in source
+    assert f'@"{C.WORK_SUFFIX}"' in source
     assert "seenPaths" in source
     assert "skipDescendants" in source
 
@@ -741,7 +606,7 @@ def test_appkit_uses_private_worker_protocol_without_temp_cache_bridge():
     assert "standardInput = inputPipe" in source
     assert '@"protocol_version"' in source
     assert '@"fatal_error"' in source
-    assert "LUFSpotWorkerProtocolVersion = 4" in source
+    assert "LUFSpotWorkerProtocolVersion = 5" in source
     assert '@"analysis_cache_entry"' in source
     assert "analysisCachePath" not in source
     for removed_flag in ("--dry-run", "--progress", "--cache-json", "--output-dir", "--no-notify"):
@@ -751,117 +616,78 @@ def test_appkit_uses_private_worker_protocol_without_temp_cache_bridge():
 def test_appkit_quit_and_nonblocking_finalizer_contracts():
     source = (Path(__file__).parents[1] / "app" / "main.m").read_text()
     quit_handler = source.split("- (NSApplicationTerminateReply)applicationShouldTerminate:", 1)[1].split("#pragma mark", 1)[0]
-    finalizer = source.split("- (void)taskDidTerminate:", 1)[1].split("- (void)restorePublishedOutputAccess", 1)[0]
+    finalizer = source.split("- (void)taskDidTerminate:", 1)[1].split("\n- (void)", 1)[0]
     assert "return NSTerminateLater;" in quit_handler
     assert "self.terminationPending = YES;" in quit_handler
     assert "replyToApplicationShouldTerminate:YES" in finalizer
     assert "readDataToEndOfFile" not in finalizer
 
 
+def request_worker(tools, **request):
+    result = subprocess.run(
+        [sys.executable, str(Path(W.__file__))],
+        input=json.dumps({"protocol_version": W.PROTOCOL_VERSION, **request}),
+        capture_output=True, text=True, env=tools["env"], timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert events[-1]["type"] == "result"
+    assert sum(event["type"] in {"result", "fatal_error"} for event in events) == 1
+    return events, [event for event in events if event["type"] == "file_done"]
+
+
 @pytest.mark.integration
-def test_worker_normalizes_only_requested_subset(
-    tools, temp_dir, generate_mp3,
-):
-    library = temp_dir / "Library"
-    album = library / "Artist" / "Album"
+def test_worker_changes_and_restores_only_the_requested_files(tools, temp_dir, generate_mp3):
+    album = temp_dir / "Library" / "Artist" / "Album"
     album.mkdir(parents=True)
     paths = [
         str(generate_mp3(f"Library/Artist/Album/{name}.mp3", src_filter="volume=2", duration=1))
         for name in ("first", "untouched", "last")
     ]
     originals = {path: Path(path).read_bytes() for path in paths}
-    output = temp_dir / "output"
-
-    def request_worker(request):
-        result = subprocess.run(
-            [sys.executable, str(Path(W.__file__))], input=json.dumps(request),
-            capture_output=True, text=True, env=tools["env"], timeout=60,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        events = [json.loads(line) for line in result.stdout.splitlines()]
-        assert events[-1]["type"] == "result"
-        assert sum(event["type"] in {"result", "fatal_error"} for event in events) == 1
-        return events
-
     selected = [paths[0], paths[2]]
-    preview = request_worker({
-        "protocol_version": 4, "operation": "analyze", "paths": selected,
-        "content_roots": {path: str(library) for path in selected},
-        "output_dir": str(output), "target_lufs": -18.5,
-    })
-    analyses = {event["row"]["input_path"]: event for event in preview if event["type"] == "file_done"}
-    assert all(event["row"]["status"] in {"READY", "CAP_READY"} for event in analyses.values())
-    assert set(analyses) == set(selected)
-    assert all(event["total"] == 2 for event in preview if event["type"] in {"progress", "file_done"})
-    assert not list(output.rglob("*.mp3"))
-    assert all(Path(path).read_bytes() == original for path, original in originals.items())
-    events = request_worker({
-        "protocol_version": 4, "operation": "normalize", "paths": selected,
-        "content_roots": {path: str(library) for path in selected},
-        "analysis_cache": {"version": 1, "entries": {
-            path: analyses[path]["analysis_cache_entry"] for path in selected
-        }},
-        "output_dir": str(output), "target_lufs": -18.5,
-    })
-    published_root = Path(events[-1]["output_path"])
-    assert published_root == output / C.OUTPUT_FOLDER_NAME
-    done = [event for event in events if event["type"] == "file_done"]
-    assert {event["row"]["input_path"] for event in done} == set(selected)
+
+    def current():
+        return {path: Path(path).read_bytes() for path in paths}
+
+    events, done = request_worker(tools, operation="analyze", paths=selected, target_lufs=-18.5)
+    entries = {event["row"]["input_path"]: event["analysis_cache_entry"] for event in done}
+    assert set(entries) == set(selected)
+    assert all(event["row"]["status"] in {"READY", "CAP_READY"} for event in done)
+    assert all(event["row"]["can_restore"] is False for event in done)
     assert all(event["total"] == 2 for event in events if event["type"] in {"progress", "file_done"})
+    assert current() == originals
+
+    events, done = request_worker(
+        tools, operation="normalize", paths=selected, target_lufs=-18.5,
+        analysis_cache={"version": 1, "entries": entries},
+    )
+    assert {event["row"]["input_path"] for event in done} == set(selected)
     for event in done:
-        row = event["row"]
-        assert row["status"] in {"NORMALIZED", "CAP_NORMALIZED"}
-        assert float(row["target_lufs"]) == -18.5
-        assert Path(row["output_path"]) == published_root / "Artist" / "Album" / Path(row["input_path"]).name
-        assert Path(row["output_path"]).is_file()
-    assert not (published_root / "Artist" / "Album" / "untouched.mp3").exists()
-    assert len(list(output.rglob("*.mp3"))) == 2
-    assert {path.suffix for path in output.rglob("*") if path.is_file()} == {".mp3"}
-    assert all(Path(path).read_bytes() == original for path, original in originals.items())
-    assert not list(output.rglob("*.lufspot*_tmp"))
+        assert event["row"]["status"] in {"NORMALIZED", "CAP_NORMALIZED"}
+        assert event["row"]["can_restore"] is True
+        assert float(event["row"]["target_lufs"]) == -18.5
+        assert "analysis_cache_entry" not in event  # The measured file no longer exists.
+    assert {path for path in paths if current()[path] != originals[path]} == set(selected)
+
+    # Stale entries are refused by fingerprint, not trusted.
+    events, done = request_worker(tools, operation="restore", paths=selected,
+                                  analysis_cache={"version": 1, "entries": entries})
+    assert [event["row"]["status"] for event in done] == ["RESTORED", "RESTORED"]
+    assert events[-1]["counts"]["RESTORED"] == 2
+    assert current() == originals
+    assert sorted(os.listdir(album)) == ["first.mp3", "last.mp3", "untouched.mp3"]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("operation", ["analyze", "normalize"])
-@pytest.mark.parametrize("collection", ["excluded_only", "mixed", "duplicate_identity"])
-def test_worker_collection_omissions_keep_real_results(
-    tools, temp_dir, generate_mp3, operation, collection,
-):
-    output = temp_dir / "chosen-output"
-    (temp_dir / "Library").mkdir()
-    (output / C.OUTPUT_FOLDER_NAME).mkdir(parents=True)
-    outside = generate_mp3("Library/outside.mp3", src_filter="volume=2", duration=1)
-    inside = generate_mp3(
-        f"chosen-output/{C.OUTPUT_FOLDER_NAME}/inside.mp3", src_filter="volume=2", duration=1,
-    )
-    if collection == "duplicate_identity":
-        alias = outside.with_name("alias.mp3")
-        os.link(outside, alias)
-        paths = [outside, alias]
-    else:
-        paths = [inside] if collection == "excluded_only" else [outside, inside]
-    originals = {path: path.read_bytes() for path in paths}
-    request = {
-        "protocol_version": 4, "operation": operation, "paths": [str(path) for path in paths],
-        "output_dir": str(output), "target_lufs": -18.5,
-        "content_roots": {str(path): str(path.parent) for path in paths},
-    }
-    result = subprocess.run(
-        [sys.executable, str(Path(W.__file__))], input=json.dumps(request),
-        capture_output=True, text=True, env=tools["env"], timeout=60,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    events = [json.loads(line) for line in result.stdout.splitlines()]
-    assert events[-1]["type"] == "result"
-    done = [event for event in events if event["type"] == "file_done"]
-    expected = [] if collection == "excluded_only" else [str(outside)]
-    assert [event["row"]["input_path"] for event in done] == expected
-    assert len(done) < len(paths)  # The app must accept this valid collector shortfall.
-    published_nothing = operation == "normalize" and not expected
-    assert events[-1]["output_path"] == (
-        None if published_nothing else str(output / C.OUTPUT_FOLDER_NAME))
-    if operation == "normalize":
-        for event in done:
-            assert event["row"]["status"] in {"NORMALIZED", "CAP_NORMALIZED"}
-            assert Path(event["row"]["output_path"]).is_file()
-    assert all(path.read_bytes() == original for path, original in originals.items())
+@pytest.mark.parametrize("operation", ["analyze", "normalize", "restore"])
+def test_worker_lists_a_symlinked_duplicate_once(tools, temp_dir, generate_mp3, operation):
+    """The app must accept a result count below the number of requested paths."""
+    song = generate_mp3("song.mp3", src_filter="volume=2", duration=1)
+    if operation == "restore":
+        assert C.process_file(str(song), tools)["status"] == "NORMALIZED"
+    alias = temp_dir / "alias.mp3"
+    alias.symlink_to(song)
+    _, done = request_worker(tools, operation=operation, paths=[str(song), str(alias)])
+    assert [event["row"]["input_path"] for event in done] == [str(song)]
+    assert done[0]["row"]["status"] in {"READY", "NORMALIZED", "RESTORED"}

@@ -17,18 +17,13 @@ How the README images were made, so they can be recaptured when the window chang
 
 ## Fixtures
 
-Twelve generated MP3s with invented titles: Clover, Ember Street, Escapement, Ferry at Dawn, Harbor Lights, Long Grass, Low Tide, Night Market, Paper Fire, Salt Air, Second Hand, and Winding Down. Make them from ffmpeg noise and sine sources (`anoisesrc` plus `sine`, encoded with `libmp3lame`) at different levels, so the list shows a spread of gains. Make one already at the target loudness and one limited by true peak, so both of those statuses appear.
+Twelve generated MP3s with invented titles: Clover, Ember Street, Escapement, Ferry at Dawn, Harbor Lights, Long Grass, Low Tide, Night Market, Paper Fire, Salt Air, Second Hand, and Winding Down. Make them from ffmpeg noise and sine sources (`anoisesrc` plus `sine`, encoded with `libmp3lame`) at different levels, so the list shows a spread of gains. Make one already at the target loudness and one limited by true peak, so both of those statuses appear. Confirm that every ready fixture normalizes before recording.
 
 ## App
 
 1. Build the app, copy it to a scratch folder, change its bundle ID to `dev.capture.lufspot`, and sign the copy ad hoc. This keeps the capture out of your own preferences.
-2. Send output to a scratch folder:
-
-   ```sh
-   defaults write dev.capture.lufspot LUFSpotDefaultOutputDirectory <scratch>/out
-   ```
-
-3. Open the fixtures in a new foreground instance with `open -n -a <scratch app> fixtures/*.mp3`.
+2. Copy the fixtures to a scratch folder. Normalizing replaces them, so make fresh copies for each take.
+3. Open the copies in a new foreground instance with `open -n -a <scratch app> <scratch>/*.mp3`.
 4. Resize the window to 1080x520 points through the Accessibility API.
 
 ## Capture
@@ -43,7 +38,7 @@ For the animation, drop repeated frames by checksum: keep up to 14 for the first
 gifski --fps 10 --width 1500 --quality 92 -o analyze-and-normalize.gif frames/*.png
 ```
 
-Afterwards, run `defaults delete dev.capture.lufspot` and remove the scratch app and output folder.
+Afterwards, run `defaults delete dev.capture.lufspot` and remove the scratch app and fixture copies.
 
 ## Before committing
 

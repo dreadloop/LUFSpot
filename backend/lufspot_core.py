@@ -12,8 +12,9 @@ Hard requirements honoured here:
   * Audio is only *decoded* (to PCM) for analysis and verification, never
     re-encoded back to MP3.
   * Metadata and embedded artwork are preserved (verified after each change).
-  * Source files are never modified; normalized copies are written to a
-    separate output tree using atomic temp-file + rename.
+  * An input file is replaced only with a fully verified candidate, in one atomic
+    rename, and only if the input is unchanged since analysis. There is no backup,
+    so a candidate must also prove that its undo tag restores the input's audio.
 
 Performance notes:
   * File analysis and processing use concurrent.futures.ThreadPoolExecutor
@@ -28,10 +29,13 @@ Performance notes:
 
 from __future__ import annotations
 
+import array
 import atexit
 import concurrent.futures
+import contextlib
 import ctypes
 import errno
+import fcntl
 import hashlib
 import itertools
 import json
@@ -41,6 +45,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -48,7 +53,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 _MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
 _VENDOR_DIR = os.path.join(_MODULE_DIR, "vendor")
@@ -56,6 +61,7 @@ if os.path.isdir(_VENDOR_DIR):
     sys.path.insert(0, _VENDOR_DIR)
 
 try:
+    from mutagen import MutagenError
     from mutagen.apev2 import APENoHeaderError, APEv2
     from mutagen.id3 import ID3, ID3NoHeaderError
     MUTAGEN_AVAILABLE = True
@@ -74,7 +80,7 @@ PEAK_CEILING_DBTP = -1.0     # maximum allowed true peak when boosting
 STEP_DB = 1.5                # display/target quantization (approximately 1.5 dB)
 EXACT_STEP_DB = 20 * math.log10(2) / 4  # MP3 global gain multiplies by 2^(1/4)
 MAX_STEPS = 30               # safety cap (~ +45 dB / -45 dB)
-OUTPUT_FOLDER_NAME = "LUFSpot Normalized Audio"
+WORK_SUFFIX = ".lufspot_tmp"  # Temporary folders, never collected as input
 ANALYSIS_CACHE_VERSION = 1
 # A file whose measured loudness is within this distance of the selected LUFS
 # target is treated as "already optimal" (do nothing). The natural
@@ -141,7 +147,7 @@ class GainPlan:
         internal_status: One of "ALREADY_OPTIMAL", "NORMALIZED", "PEAK_LIMITED".
         reason: Human-readable explanation of the decision.
         warnings: List of warning strings (empty if none).
-        applied_reason: Past-tense reason for a published copy, when it differs.
+        applied_reason: Past-tense reason for a normalized file, when it differs.
     """
     ideal_gain_db: float
     peak_limited_max_db: float
@@ -199,18 +205,18 @@ class ToolError(Exception):
 def _filesystem_tool_error(action, exc, *, access="unknown"):
     """Translate common filesystem failures without exposing opaque errno text."""
     if exc.errno == errno.ENOSPC:
-        message = "Disk full. Free space or choose another output folder."
+        message = "Disk full. Free some space, then try again."
     elif exc.errno == errno.ENAMETOOLONG:
         message = "File path too long. Shorten the file or folder names."
     elif exc.errno in (errno.EACCES, errno.EPERM):
         if access == "input":
             message = "Cannot read the input file. Check its permissions."
-        elif access == "output":
-            message = "Cannot write to the output folder. Choose a writable folder."
+        elif access == "folder":
+            message = "Cannot write to the file's folder. Check its permissions."
         else:
             message = "Permission denied. Check the file and folder permissions."
     elif exc.errno == errno.EROFS:
-        message = "Output drive is read-only. Choose another output folder."
+        message = "The drive is read-only."
     else:
         message = f"{action}: {exc}"
     if exc.errno in (errno.ENOSPC, errno.ENAMETOOLONG, errno.EACCES, errno.EPERM, errno.EROFS):
@@ -581,17 +587,17 @@ def _sha256(path):
 def input_fingerprint(path):
     """Return a stable identity for safely reusing expensive analysis."""
     canonical = os.path.realpath(path)
-    stat = os.stat(canonical)
+    before = os.stat(canonical)
     digest = _sha256(canonical)
     after = os.stat(canonical)
-    if (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != (
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
         after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
     ) or os.path.realpath(path) != canonical:
         raise ToolError("The input file changed while it was being checked. Analyze it again.")
     return {
         "canonical_path": canonical,
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
+        "size": before.st_size,
+        "mtime_ns": before.st_mtime_ns,
         "sha256": digest,
     }
 
@@ -673,10 +679,10 @@ def cached_analysis_for(path, cache, *, current_fingerprint=None):
     if not isinstance(fingerprint, dict) or not isinstance(analysis, dict):
         return None
     try:
-        stat = os.stat(canonical)
+        info = os.stat(canonical)
         if (fingerprint.get("canonical_path") != canonical
-                or fingerprint.get("size") != stat.st_size
-                or fingerprint.get("mtime_ns") != stat.st_mtime_ns):
+                or fingerprint.get("size") != info.st_size
+                or fingerprint.get("mtime_ns") != info.st_mtime_ns):
             return None
         if fingerprint != (current_fingerprint if current_fingerprint is not None else input_fingerprint(path)):
             return None
@@ -912,7 +918,7 @@ def _cleanup_owned_tmps():
     with _inflight_lock:
         for path in list(_inflight_tmps):
             try:
-                os.unlink(path)
+                shutil.rmtree(path)
             except FileNotFoundError:
                 pass
             except OSError:
@@ -937,6 +943,32 @@ def install_signal_handlers():
     atexit.register(_finish_cancellation)
 
 
+@contextlib.contextmanager
+def _work_folder(real, warnings):
+    """Yield a private folder beside *real*, on the same volume for the final rename.
+
+    The gain tool also writes its own temporary files beside the file it edits, so
+    everything stays in one owned folder that cancellation can remove whole.
+    """
+    try:
+        folder = tempfile.mkdtemp(prefix=".", suffix=WORK_SUFFIX, dir=os.path.dirname(real))
+    except OSError as exc:
+        raise _filesystem_tool_error("Could not create a temporary folder", exc, access="folder") from exc
+    _register_tmp(folder)
+    try:
+        yield folder
+    finally:
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            _unregister_tmp(folder)
+        except OSError as exc:
+            # Keep ownership so the final cleanup tries again.
+            warnings.append("Could not remove a temporary folder: " + str(exc))
+        else:
+            _unregister_tmp(folder)
+
+
 def _copy_input(src, dst):
     """Copy bytes in bounded chunks so cancellation can interrupt large inputs."""
     with open(src, "rb") as source, open(dst, "wb") as target:
@@ -946,58 +978,201 @@ def _copy_input(src, dst):
             if not chunk:
                 break
             target.write(chunk)
-    shutil.copystat(src, dst)
+
+
+def _run_gain_tool(src, dst, arguments, tools):
+    _check_cancelled()
+    try:
+        _copy_input(src, dst)
+    except OSError as exc:
+        raise _filesystem_tool_error(
+            "Could not copy the file", exc,
+            access="input" if exc.filename == src else "folder" if exc.filename == dst else "unknown",
+        ) from exc
+    cmd = [tools["mp3rgain"], *arguments, dst]
+    proc = _run(tools, cmd, operation="Gain adjustment")
+    if proc.returncode != 0:
+        raise ToolError("mp3rgain failed: " + _tool_diagnostic(proc.stderr, cmd))
+    if not os.path.exists(dst):
+        raise ToolError("mp3rgain produced no output")
+    _check_cancelled()
 
 
 def apply_lossless_gain(src, dst, steps, tools):
-    """Prepare a gain-adjusted candidate without modifying the source.
+    """Write a gain-adjusted copy of *src* to the caller-owned path *dst*."""
+    _run_gain_tool(src, dst, ["-g", str(int(steps))], tools)
 
-    Replace the caller-owned candidate at dst only after mp3rgain succeeds.
-    The caller must verify the candidate before publishing it.
+
+def undo_lossless_gain(src, dst, tools):
+    """Write a copy of *src* with its recorded gain changes undone to *dst*."""
+    _run_gain_tool(src, dst, ["-u"], tools)
+
+
+def read_undo_steps(path):
+    """Return the (left, right) steps that undo recorded gain changes, or None."""
+    try:
+        value = APEv2(path).get("MP3GAIN_UNDO")
+    except APENoHeaderError:
+        return None
+    except MutagenError as exc:
+        raise ToolError("The file's undo information is damaged.") from exc
+    if value is None:
+        return None
+    match = re.fullmatch(r"\s*([+-]?\d{1,4})\s*,\s*([+-]?\d{1,4})\s*,\s*[NW]\s*", str(value), re.IGNORECASE)
+    if match is None:
+        raise ToolError("The file's undo information is damaged.")
+    return int(match[1]), int(match[2])
+
+
+def can_restore(path):
+    """Whether *path* records a gain change that restore_file() can undo."""
+    try:
+        undo = read_undo_steps(path)
+    except (OSError, ToolError):
+        return False
+    return undo is not None and undo[0] == undo[1] != 0
+
+
+def _require_reversible(real, candidate, steps, folder, tools):
+    """Refuse a candidate unless undoing it brings back the input's audio.
+
+    A valid tag is not enough. mp3rgain clamps the MP3 gain field at its limits,
+    and undoing a clamped change reports success without restoring the audio.
     """
-    _check_cancelled()
-    dst_dir = os.path.dirname(dst) or "."
     try:
-        os.makedirs(dst_dir, exist_ok=True)
-    except OSError as exc:
-        raise _filesystem_tool_error("Could not create the output folder", exc, access="output") from exc
+        before = read_undo_steps(real) or (0, 0)
+    except ToolError:
+        before = (0, 0)  # mp3rgain starts a new history over a damaged tag.
+    if before[0] != before[1]:
+        raise ToolError("An earlier gain change treated the left and right channels differently, "
+                        "so LUFSpot could not restore this file later. The file was not changed.")
+    expected = before[0] - steps
+    if read_undo_steps(candidate) != (expected, expected):
+        raise ToolError("The gain change has no usable undo information. The file was not changed.")
 
-    try:
-        fd, tmp = tempfile.mkstemp(suffix=".lufspot_tmp", dir=dst_dir)
-        os.close(fd)
-    except OSError as exc:
-        raise _filesystem_tool_error("Could not create a temporary file", exc, access="output") from exc
+    undone = os.path.join(folder, "undone.mp3")
+    undo_lossless_gain(candidate, undone, tools)
+    reference = real
+    if before[0]:
+        # Undo also reverses gain changes made before this one.
+        reference = os.path.join(folder, "reference.mp3")
+        undo_lossless_gain(real, reference, tools)
+    # The bytes can differ while the audio matches, for example where silent
+    # frames sit at the gain field's lower limit.
+    if _sha256(undone) != _sha256(reference) and not _decodes_identically(reference, undone, tools):
+        raise ToolError("This gain change could not be undone later. The file was not changed.")
 
-    _register_tmp(tmp)
+
+# ---------------------------------------------------------------------------
+# In-place replacement
+# ---------------------------------------------------------------------------
+
+class _AttrList(ctypes.Structure):
+    _fields_ = [("bitmapcount", ctypes.c_ushort), ("reserved", ctypes.c_uint16),
+                ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
+                ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
+                ("forkattr", ctypes.c_uint32)]
+
+
+def _copy_attributes(src, dst):
+    """Give *dst* all of *src*'s attributes except its modified date, which is now."""
+    source = os.stat(src)
+    target = os.stat(dst)
+    if (source.st_uid, source.st_gid) != (target.st_uid, target.st_gid):
+        os.chown(dst, source.st_uid, source.st_gid)
+    if sys.platform != "darwin":
+        shutil.copystat(src, dst)
+        os.utime(dst)
+        return
+
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def require(succeeded):
+        if not succeeded:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), dst)
+
+    source_path, target_path = os.fsencode(src), os.fsencode(dst)
+    # copyfile() leaves an ACL inherited from the folder in place when the source
+    # has none, so clear it first.
+    libc.acl_init.restype = ctypes.c_void_p
+    libc.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    acl = libc.acl_init(0)
+    require(acl)
     try:
-        try:
-            _copy_input(src, tmp)
-        except OSError as exc:
-            raise _filesystem_tool_error(
-                "Could not copy the input file", exc,
-                access="input" if exc.filename == src else "output" if exc.filename == tmp else "unknown",
-            ) from exc
-        cmd = [tools["mp3rgain"], "-g", str(int(steps)), "-p", tmp]
-        proc = _run(tools, cmd, operation="Gain adjustment")
-        if proc.returncode != 0:
-            raise ToolError(
-                "mp3rgain failed: " + _tool_diagnostic(proc.stderr, cmd)
-            )
-        if not os.path.exists(tmp):
-            raise ToolError("mp3rgain produced no output")
-        _check_cancelled()
-        os.replace(tmp, dst)
+        cleared = libc.acl_set_file(target_path, 0x100, acl) == 0  # ACL_TYPE_EXTENDED
+        # Volumes without ACL support have nothing to clear.
+        require(cleared or ctypes.get_errno() in (errno.ENOTSUP, errno.EOPNOTSUPP))
     finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            _unregister_tmp(tmp)
-        except OSError:
-            # Preserve ownership and the original failure for cleanup retry.
-            pass
-        else:
-            _unregister_tmp(tmp)
-    return True
+        libc.acl_free(acl)
+
+    libc.copyfile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32]
+    # COPYFILE_ACL | COPYFILE_STAT | COPYFILE_XATTR
+    require(libc.copyfile(source_path, target_path, None, 0x7) == 0)
+    os.utime(dst)
+
+    # copyfile() does not keep the creation date.
+    attributes = _AttrList(bitmapcount=5, commonattr=0x200)  # ATTR_CMN_CRTIME
+    for function in (libc.getattrlist, libc.setattrlist):
+        function.argtypes = [ctypes.c_char_p, ctypes.POINTER(_AttrList), ctypes.c_void_p,
+                             ctypes.c_size_t, ctypes.c_uint32]
+    created = ctypes.create_string_buffer(20)  # uint32 length, then a timespec
+    require(libc.getattrlist(source_path, attributes, created, 20, 0) == 0)
+    require(libc.setattrlist(target_path, attributes, ctypes.byref(created, 4), 16, 0) == 0)
+
+
+def _flush_to_disk(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        if hasattr(fcntl, "F_FULLFSYNC"):
+            try:
+                # fsync() on macOS can leave data in the drive's own cache.
+                fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)
+                return
+            except OSError:
+                pass  # Some network and external volumes support only fsync().
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _require_replaceable(real):
+    """Refuse files that a rename would replace against the user's intent."""
+    info = os.stat(real)
+    locked = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
+    if getattr(info, "st_flags", 0) & locked:
+        raise ToolError("The file is locked. Unlock it in Finder, then try again.")
+    if info.st_nlink > 1:
+        raise ToolError("The file has more than one hard link. Replacing it would separate it from the others.")
+    # A rename can replace a read-only file when its folder is writable.
+    if not os.access(real, os.W_OK):
+        raise ToolError("The file is read-only. Change its permissions, then try again.")
+    delete_ok = 1 << 12  # _DELETE_OK from <sys/unistd.h>
+    if sys.platform == "darwin" and not os.access(real, delete_ok):
+        raise ToolError("The file cannot be replaced. Check the permissions of the file and its folder.")
+
+
+INPUT_CHANGED = "The file changed while LUFSpot was working on it, so it was not replaced. Analyze it again."
+
+
+def _swap_into_place(candidate, src, fingerprint):
+    """Replace the unchanged input with the verified candidate in one rename."""
+    real = fingerprint["canonical_path"]
+
+    def identity():
+        info = os.stat(real)
+        return info.st_dev, info.st_ino, info.st_ctime_ns
+
+    _require_replaceable(real)
+    before = identity()
+    _copy_attributes(real, candidate)
+    _flush_to_disk(candidate)
+    # The change time also covers attributes edited after they were copied.
+    if input_fingerprint(src) != fingerprint or identity() != before:
+        raise ToolError(INPUT_CHANGED)
+    _check_cancelled()
+    os.replace(candidate, real)
 
 
 # ---------------------------------------------------------------------------
@@ -1107,6 +1282,20 @@ def _get_sample_rate(path, tools):
     return int(out.splitlines()[0])
 
 
+def _decodes_identically(first, second, tools):
+    """Whether two files decode to exactly the same samples at the same rate."""
+    if _get_sample_rate(first, tools) != _get_sample_rate(second, tools):
+        return False
+    with contextlib.closing(_decode_raw_stream(first, tools)) as first_stream, \
+            contextlib.closing(_decode_raw_stream(second, tools)) as second_stream:
+        decoded = False
+        for a_chunk, b_chunk in itertools.zip_longest(first_stream, second_stream):
+            if a_chunk != b_chunk:
+                return False
+            decoded = True
+    return decoded
+
+
 def no_reencode_detected(original, result, expected_gain_db, tools, duration=None, *, sample_rates=None):
     """Confirm the change is pure multiplicative gain, i.e. no re-encode.
 
@@ -1136,6 +1325,12 @@ def no_reencode_detected(original, result, expected_gain_db, tools, duration=Non
                     return False
                 if len(a_chunk) != len(b_chunk) or len(a_chunk) % 4:
                     return False
+                if g == 1 and a_chunk == b_chunk:
+                    samples = array.array("f", a_chunk)
+                    if not math.isfinite(sum(samples)):
+                        return False
+                    sample_count += len(samples)
+                    continue
                 a_floats = struct.iter_unpack("<f", a_chunk)
                 b_floats = struct.iter_unpack("<f", b_chunk)
                 for (a,), (b,) in zip(a_floats, b_floats, strict=True):
@@ -1274,6 +1469,10 @@ def verify(original, result, plan, tools, original_probe=None):
 
     If *original_probe* is provided from analysis, reuse it for the original
     file's format checks. Probe and measure the candidate independently.
+
+    Boosts must stay below the peak ceiling. Restoring sets ``plan["reapplied"]`` to
+    a copy of *result* with the undone change applied again. The original may exceed
+    the ceiling, so restoring checks the peak shift instead.
     """
     checks = {}
 
@@ -1307,7 +1506,7 @@ def verify(original, result, plan, tools, original_probe=None):
         expected = plan["steps"] * EXACT_STEP_DB
         actual = a["integrated_lufs"] - plan["orig_lufs"]
         checks["gain_matches"] = abs(actual - expected) <= GAIN_TOL_DB
-        if plan["steps"] > 0:
+        if plan["steps"] > 0 and not plan.get("reapplied"):
             checks["true_peak_safe"] = a["true_peak_dbtp"] <= PEAK_CEILING_DBTP
         else:
             original_tp = plan.get("orig_tp")
@@ -1334,12 +1533,17 @@ def verify(original, result, plan, tools, original_probe=None):
         checks["metadata_ok"] = False
         checks["metadata_missing_frames"] = ["metadata verifier unavailable"]
 
+    # Decoder rounding on loud audio can exceed the sample tolerance. With no backup,
+    # that must not block an undo, so restoring compares equal gains exactly instead.
+    # The tolerant check still runs then, because it rejects non-finite samples.
+    reapplied = plan.get("reapplied")
     reencode = no_reencode_detected(
-        original, result, plan["steps"] * STEP_DB, tools,
+        original, reapplied or result, 0 if reapplied else plan["steps"] * STEP_DB, tools,
         duration=_max_audio_duration(o_probe.get("duration"), r_probe.get("duration")),
         sample_rates=(o_probe.get("sample_rate"), r_probe.get("sample_rate")),
     )
-    checks["no_reencode"] = reencode is True
+    checks["no_reencode"] = reencode is True and (
+        not reapplied or _decodes_identically(original, reapplied, tools))
 
     ok = all([
         checks["codec_mp3"],
@@ -1359,12 +1563,11 @@ def verify(original, result, plan, tools, original_probe=None):
 # File / path orchestration
 # ---------------------------------------------------------------------------
 
-def _blank_row(input_path, output_path, target_lufs=TARGET_LUFS):
-    target_lufs = validate_target_lufs(target_lufs)
+def _blank_row(input_path, target_lufs=TARGET_LUFS):
+    """Build an empty result row. Restoring has no target, so it passes None."""
     return {
-        "target_lufs": "%g" % target_lufs,
+        "target_lufs": "" if target_lufs is None else "%g" % validate_target_lufs(target_lufs),
         "input_path": input_path,
-        "output_path": output_path if output_path else "",
         "original_lufs": "",
         "original_tp": "",
         "ideal_gain_db": "",
@@ -1372,6 +1575,7 @@ def _blank_row(input_path, output_path, target_lufs=TARGET_LUFS):
         "actual_mp3_gain_db": "",
         "resulting_lufs": "",
         "resulting_tp": "",
+        "can_restore": False,
         "status": "",
         "reason": "",
         "warnings": "",
@@ -1380,50 +1584,61 @@ def _blank_row(input_path, output_path, target_lufs=TARGET_LUFS):
 
 def _failed_row(src, error, target_lufs=TARGET_LUFS):
     """Build a result row marking a file as failed with the given error."""
-    row = _blank_row(src, None, target_lufs)
+    row = _blank_row(src, target_lufs)
     row["status"] = "FAILED"
     row["warnings"] = str(error)
     return row
 
 
-def _validate_and_plan(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
-    """Shared validation, analysis, and gain planning for process/preview.
+def _skip_reason(src):
+    """Return the (status, warning) for a path that is not an MP3 file, or None."""
+    if not src.lower().endswith(".mp3"):
+        return "SKIPPED_NOT_MP3", "The filename does not end in .mp3."
+    if not os.path.isfile(src):
+        return "SKIPPED_NOT_FOUND", "The input file is missing or is not a regular file."
+    return None
 
-    Returns ``(row, analysis, plan, warn)`` on success where *row* has the
-    common fields filled in.  On early failure (non-MP3, missing file,
-    analysis error) returns ``(row, None, None, None)`` with *row*'s status
-    already set.
+
+def _measure_input(src, tools, analysis_cache=None):
+    """Return a successful analysis with the fingerprint of the bytes it measured.
 
     *analysis_cache* maps input paths to fingerprinted entries. Reuse always
     requires a matching stat and SHA-256 fingerprint.
     """
-    target_lufs = validate_target_lufs(target_lufs)
-    row = _blank_row(src, dst, target_lufs)
-    if not src.lower().endswith(".mp3"):
-        row["status"] = "SKIPPED_NOT_MP3"
-        row["warnings"] = "The filename does not end in .mp3."
-        return row, None, None, None
-    if not os.path.isfile(src):
-        row["status"] = "SKIPPED_NOT_FOUND"
-        row["warnings"] = "The input file is missing or is not a regular file."
-        return row, None, None, None
-
     try:
         before = input_fingerprint(src)
         cached = cached_analysis_for(src, analysis_cache, current_fingerprint=before)
         a = dict(cached if cached else analyze(src, tools))
         if input_fingerprint(src) != before:
             raise ToolError("The input file changed during analysis. Analyze it again.")
-        a["_fingerprint"] = before
-    except (OSError, ToolError) as exc:
-        row["status"] = "FAILED"
-        error = (_filesystem_tool_error("Could not analyze the input file", exc, access="input")
-                 if isinstance(exc, OSError) else exc)
-        row["warnings"] = str(error)
-        return row, None, None, None
+    except OSError as exc:
+        raise _filesystem_tool_error("Could not analyze the input file", exc, access="input") from exc
     if not a["ok"]:
+        raise ToolError(a["error"])
+    a["_fingerprint"] = before
+    return a
+
+
+def _validate_and_plan(src, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
+    """Shared validation, analysis, and gain planning for process/preview.
+
+    Returns ``(row, analysis, plan, warn)`` on success where *row* has the
+    common fields filled in.  On early failure (non-MP3, missing file,
+    analysis error) returns ``(row, None, None, None)`` with *row*'s status
+    already set.
+    """
+    target_lufs = validate_target_lufs(target_lufs)
+    row = _blank_row(src, target_lufs)
+    skipped = _skip_reason(src)
+    if skipped:
+        row["status"], row["warnings"] = skipped
+        return row, None, None, None
+
+    try:
+        a = _measure_input(src, tools, analysis_cache)
+    except ToolError as exc:
         row["status"] = "FAILED"
-        row["warnings"] = a["error"]
+        row["warnings"] = str(exc)
         return row, None, None, None
 
     row["original_lufs"] = "%.2f" % a["integrated_lufs"]
@@ -1438,17 +1653,52 @@ def _validate_and_plan(src, dst, tools, analysis_cache=None, target_lufs=TARGET_
     row["ideal_gain_db"] = "%+.2f" % plan.ideal_gain_db
     row["peak_limited_max_gain_db"] = "%+.2f" % plan.peak_limited_max_db
     row["actual_mp3_gain_db"] = "%+.2f" % (plan.steps * STEP_DB)
+    row["can_restore"] = can_restore(src)
     warn = list(plan.warnings)
     return row, a, plan, warn
 
 
-def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
-    """Normalize a single file. Returns a result row dict."""
-    row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache,
+def _require_verified(real, candidate, a, steps, tools, *, reapplied=None):
+    ok, checks = verify(
+        real, candidate,
+        {"steps": steps, "orig_lufs": a["integrated_lufs"], "orig_tp": a["true_peak_dbtp"],
+         "reapplied": reapplied},
+        tools, original_probe=a.get("probe_info"),
+    )
+    if not ok:
+        readable_names = {
+            "codec_mp3": "audio format", "sample_rate_same": "sample rate",
+            "bitrate_same": "bitrate", "frame_count_same": "frame count",
+            "reanalyze_ok": "loudness measurement", "gain_matches": "gain change",
+            "true_peak_safe": "true peak", "metadata_ok": "metadata",
+            "no_reencode": "decoded audio",
+        }
+        raise ToolError("Verification failed: "
+                        + ", ".join(readable_names.get(key, key) for key, value in checks.items() if value is False)
+                        + ". The file was not changed.")
+    return checks
+
+
+def _failure_message(exc, src, a):
+    if a is not None:
+        # An edit during the run can surface as any check failing; name the cause.
+        try:
+            changed = input_fingerprint(src) != a["_fingerprint"]
+        except (OSError, ToolError):
+            changed = True
+        if changed:
+            return INPUT_CHANGED
+    if isinstance(exc, OSError):
+        exc = _filesystem_tool_error("Could not process the file", exc,
+                                     access="input" if exc.filename == src else "unknown")
+    return str(exc)
+
+
+def process_file(src, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
+    """Normalize a single file in place. Returns a result row dict."""
+    row, a, plan, warn = _validate_and_plan(src, tools, analysis_cache=analysis_cache,
                                           target_lufs=target_lufs)
-    # Apply rows name only verified, published outputs. Failures and no-copy
-    # apply rows have no destination. Preview rows retain their proposed path.
-    row["output_path"] = ""
+    # Gain and result fields describe only completed changes.
     row["actual_mp3_gain_db"] = ""
     if a is None:
         return row
@@ -1461,113 +1711,90 @@ def process_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
         row["warnings"] = "; ".join(warn)
         return row
 
-    candidate = None
+    real = a["_fingerprint"]["canonical_path"]
     try:
-        _check_cancelled()
-        try:
-            os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-        except OSError as exc:
-            raise _filesystem_tool_error("Could not create the output folder", exc, access="output") from exc
-        try:
-            fd, candidate = tempfile.mkstemp(suffix=".lufspot_verify_tmp", dir=os.path.dirname(dst) or ".")
-        except OSError as exc:
-            raise _filesystem_tool_error("Could not create a temporary file", exc, access="output") from exc
-        os.close(fd)
-        _register_tmp(candidate)
-        apply_lossless_gain(src, candidate, plan.steps, tools)
-        ok, checks = verify(
-            src, candidate,
-            {"steps": plan.steps, "orig_lufs": a["integrated_lufs"], "orig_tp": a["true_peak_dbtp"]},
-            tools, original_probe=a.get("probe_info"),
-        )
-        if not ok:
-            failed = [key for key, value in checks.items() if value is False]
-            readable_names = {
-                "codec_mp3": "audio format", "sample_rate_same": "sample rate",
-                "bitrate_same": "bitrate", "frame_count_same": "frame count",
-                "reanalyze_ok": "loudness measurement", "gain_matches": "gain change",
-                "true_peak_safe": "true peak", "metadata_ok": "metadata",
-                "no_reencode": "decoded audio",
-            }
-            raise ToolError("Output verification failed: "
-                            + ", ".join(readable_names.get(key, key) for key in failed)
-                            + ". No copy was saved.")
-        if input_fingerprint(src) != a["_fingerprint"]:
-            raise ToolError("The input file changed during normalization. No copy was saved. Analyze it again.")
-        try:
-            published = _publish_candidate(candidate, dst)
-        except OSError as exc:
-            raise _filesystem_tool_error("Could not save the verified output", exc, access="output") from exc
-        row["output_path"] = published
+        _require_replaceable(real)
+        with _work_folder(real, warn) as folder:
+            candidate = os.path.join(folder, "candidate.mp3")
+            apply_lossless_gain(real, candidate, plan.steps, tools)
+            checks = _require_verified(real, candidate, a, plan.steps, tools)
+            _require_reversible(real, candidate, plan.steps, folder, tools)
+            _swap_into_place(candidate, src, a["_fingerprint"])
         row["actual_mp3_gain_db"] = "%+.2f" % (plan.steps * STEP_DB)
-        for key in ("resulting_lufs", "resulting_tp"):
-            row[key] = "%.2f" % checks[key] if checks.get(key) is not None else ""
+        row["resulting_lufs"] = "%.2f" % checks["resulting_lufs"]
+        row["resulting_tp"] = "%.2f" % checks["resulting_tp"]
+        row["can_restore"] = can_restore(real)
         row["status"] = resolve_status(plan, phase="apply")
         row["reason"] = plan.applied_reason or plan.reason
     except Exception as exc:  # A single failed file must not abort its batch.
         row["status"] = "FAILED"
-        error = (_filesystem_tool_error(
-            "Could not process the file", exc, access="input" if exc.filename == src else "unknown"
-        ) if isinstance(exc, OSError) else exc)
-        warn.append(str(error))
-    finally:
-        if candidate is not None:
-            try:
-                os.unlink(candidate)
-            except FileNotFoundError:
-                _unregister_tmp(candidate)
-            except OSError as exc:
-                warn.append("Could not remove a temporary output file: " + str(exc))
-            else:
-                _unregister_tmp(candidate)
+        warn.append(_failure_message(exc, src, a))
     row["warnings"] = "; ".join(warn)
     return row
 
 
-def _publish_exclusive(candidate, destination):
-    if sys.platform == "darwin":
-        # Darwin renamex_np(RENAME_EXCL) also supports volumes without hard links.
-        rename = ctypes.CDLL(None, use_errno=True).renamex_np
-        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-        rename.restype = ctypes.c_int
-        if rename(os.fsencode(candidate), os.fsencode(destination), 0x00000004):
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), destination)
-    else:
-        os.link(candidate, destination)
+def restore_file(src, tools, analysis_cache=None):
+    """Undo a file's recorded gain changes in place. Returns a result row dict."""
+    row = _blank_row(src, None)
+    skipped = _skip_reason(src)
+    if skipped:
+        row["status"], row["warnings"] = skipped
+        return row
 
-
-def _publish_candidate(candidate, destination):
-    """Atomically create a public name without ever replacing an existing file.
-
-    The candidate is on the destination volume. Exclusive publication resolves
-    case/Unicode aliases and races in the filesystem; no check-then-replace window.
-    """
-    base, ext = os.path.splitext(destination)
-    for index in itertools.count(1):
-        _check_cancelled()
-        path = destination if index == 1 else f"{base} ({index}){ext}"
-        try:
-            _publish_exclusive(candidate, path)
-        except FileExistsError:
-            continue
-        return path
+    warn: list[str] = []
+    a = None
+    try:
+        real = os.path.realpath(src)
+        _require_replaceable(real)
+        undo = read_undo_steps(real)
+        if undo is None:
+            raise ToolError("The file has no undo information, so there is nothing to restore.")
+        if undo == (0, 0):
+            raise ToolError("The file is already at its original level.")
+        if undo[0] != undo[1]:
+            raise ToolError("The file's undo information changes the left and right channels differently. "
+                            "LUFSpot cannot restore it.")
+        steps = undo[0]
+        row["can_restore"] = True
+        a = _measure_input(src, tools, analysis_cache)
+        row["original_lufs"] = "%.2f" % a["integrated_lufs"]
+        row["original_tp"] = "%.2f" % a["true_peak_dbtp"]
+        with _work_folder(real, warn) as folder:
+            candidate = os.path.join(folder, "candidate.mp3")
+            undo_lossless_gain(real, candidate, tools)
+            reapplied = os.path.join(folder, "reapplied.mp3")
+            apply_lossless_gain(candidate, reapplied, -steps, tools)
+            checks = _require_verified(real, candidate, a, steps, tools, reapplied=reapplied)
+            if read_undo_steps(candidate) is not None:
+                raise ToolError("The gain tool did not finish undoing the change. The file was not changed.")
+            _swap_into_place(candidate, src, a["_fingerprint"])
+        row["actual_mp3_gain_db"] = "%+.2f" % (steps * STEP_DB)
+        row["resulting_lufs"] = "%.2f" % checks["resulting_lufs"]
+        row["resulting_tp"] = "%.2f" % checks["resulting_tp"]
+        row["can_restore"] = False
+        row["status"] = "RESTORED"
+        row["reason"] = "Applied %+.1f dB to undo earlier gain changes." % (steps * STEP_DB)
+    except Exception as exc:  # A single failed file must not abort its batch.
+        row["status"] = "FAILED"
+        warn.append(_failure_message(exc, src, a))
+    row["warnings"] = "; ".join(warn)
+    return row
 
 
 PREVIEW_COLUMNS = [
-    "input_path", "output_path", "target_lufs", "original_lufs", "original_tp",
+    "input_path", "target_lufs", "original_lufs", "original_tp",
     "ideal_gain_db", "peak_limited_max_gain_db", "actual_mp3_gain_db",
-    "status", "reason", "warnings",
+    "can_restore", "status", "reason", "warnings",
 ]
 
 
-def preview_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
+def preview_file(src, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     """Analyze a single file and return a plan without applying changes.
 
     Returns a result-row-style dict with analysis results and the planned
     gain step, but never modifies any file.
     """
-    row, a, plan, warn = _validate_and_plan(src, dst, tools, analysis_cache=analysis_cache,
+    row, a, plan, warn = _validate_and_plan(src, tools, analysis_cache=analysis_cache,
                                           target_lufs=target_lufs)
     if a is None:
         return row
@@ -1579,132 +1806,49 @@ def preview_file(src, dst, tools, analysis_cache=None, target_lufs=TARGET_LUFS):
     return row
 
 
-def _unique_path(dst, used):
-    if dst not in used and not os.path.exists(dst):
-        used.add(dst)
-        return dst
-    base, ext = os.path.splitext(dst)
-    i = 2
-    while True:
-        cand = "%s (%d)%s" % (base, i, ext)
-        if cand not in used and not os.path.exists(cand):
-            used.add(cand)
-            return cand
-        i += 1
+def _is_work_path(path):
+    return any(part.endswith(WORK_SUFFIX) for part in path.split(os.sep))
 
 
-def _collect_items(paths, output_root_override=None):
-    """Walk *paths* and return (items, output_root).
-
-    *items* is a list of ``(filepath, content_root)`` tuples for every
-    discovered file (MP3 or otherwise).  *output_root* is the computed
-    destination directory.
-    """
+def _collect_items(paths):
+    """Walk *paths* and return every distinct file found, MP3 or otherwise."""
     items = []
-    roots = []
-    for p in paths:
-        _check_cancelled()
-        p = os.path.abspath(p)
-        if os.path.isdir(p):
-            roots.append(p)
-        elif os.path.isfile(p):
-            roots.append(os.path.dirname(p))
-        else:
-            roots.append(os.path.dirname(p) or p)
+    seen: set[object] = set()
 
-    try:
-        base = os.path.commonpath(roots) if len(roots) > 1 else roots[0] if roots else os.getcwd()
-    except ValueError:
-        base = roots[0] if roots else os.getcwd()
-
-    if output_root_override:
-        output_root = os.path.join(output_root_override, OUTPUT_FOLDER_NAME)
-    elif len(paths) == 1 and os.path.isdir(os.path.abspath(paths[0])):
-        output_root = os.path.join(
-            os.path.dirname(os.path.abspath(paths[0])), OUTPUT_FOLDER_NAME)
-    else:
-        output_root = os.path.join(base, OUTPUT_FOLDER_NAME)
-
-    # Existing output trees remain excluded after the output-folder rename.
-    output_reals = {
-        os.path.realpath(output_root),
-        os.path.realpath(os.path.join(os.path.dirname(output_root), "Normalized Audio")),
-    }
-
-    def identity(path):
+    def add(path):
         try:
-            stat = os.stat(path)
-            return (stat.st_dev, stat.st_ino)
+            info = os.stat(path)
+            identity: object = (info.st_dev, info.st_ino)
         except OSError:
-            return None
-
-    output_identities = {value for path in output_reals if (value := identity(path)) is not None}
-
-    def inside_output(path):
-        _check_cancelled()
-        canonical = os.path.realpath(path)
-        if any(canonical == path or canonical.startswith(path + os.sep) for path in output_reals):
-            return True
-        if not output_identities:
-            return False
-        current = canonical
-        while True:
-            if identity(current) in output_identities:
-                return True
-            parent = os.path.dirname(current)
-            if parent == current:
-                return False
-            current = parent
-
-    seen_identities: set[tuple[int, int]] = set()
-    seen_fallback_paths: set[str] = set()
-
-    def already_seen(path):
-        file_identity = identity(path)
-        if file_identity is not None:
-            if file_identity in seen_identities:
-                return True
-            seen_identities.add(file_identity)
-            return False
-        canonical = os.path.realpath(path)
-        if canonical in seen_fallback_paths:
-            return True
-        seen_fallback_paths.add(canonical)
-        return False
+            identity = os.path.realpath(path)
+        if identity not in seen:
+            seen.add(identity)
+            items.append(path)
 
     for original in paths:
         _check_cancelled()
         p = os.path.abspath(original)
-        if os.path.isdir(p):
-            cr = p
-            for root, dirs, names in os.walk(p, followlinks=False):
+        if _is_work_path(p):
+            continue
+        if not os.path.isdir(p):
+            add(p)
+            continue
+        for root, dirs, names in os.walk(p, followlinks=False):
+            _check_cancelled()
+            dirs[:] = sorted(name for name in dirs if not _is_work_path(name))
+            for name in sorted(names):
                 _check_cancelled()
-                dirs[:] = sorted(
-                    d for d in dirs
-                    if not inside_output(os.path.join(root, d))
-                )
-                for name in sorted(names):
-                    _check_cancelled()
-                    if name.endswith((".lufspot_tmp", ".lufspot_verify_tmp")):
-                        continue
-                    fp = os.path.join(root, name)
-                    if inside_output(fp) or already_seen(fp):
-                        continue
-                    items.append((fp, cr))
-        else:
-            cr = os.path.dirname(p)
-            if not inside_output(p) and not already_seen(p):
-                items.append((p, cr))
-
-    return items, output_root
+                if not _is_work_path(name):
+                    add(os.path.join(root, name))
+    return items
 
 
-def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
-               analysis_cache=None, on_result=None, target_lufs=TARGET_LUFS, on_start=None):
-    """Run *worker_fn* over *destinations* with optional parallelism.
+def _run_batch(paths, worker_fn, max_workers, on_progress=None, on_result=None, target_lufs=TARGET_LUFS,
+               on_start=None):
+    """Run ``worker_fn(path)`` over *paths* with optional parallelism.
 
-    *destinations* is a list of ``(src, dst)`` tuples.  Returns a list of
-    result-row dicts in the same order.
+    Returns a list of result-row dicts in the same order. *target_lufs* only
+    labels the rows of files whose worker raised.
 
     If *on_result* is provided it is invoked as
     ``on_result(row, current, total)`` once per file after the worker
@@ -1715,8 +1859,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
     *on_start* is invoked as ``on_start(path)`` once per file, before its
     worker runs. All callbacks share one lock, so they never overlap.
     """
-    target_lufs = validate_target_lufs(target_lufs)
-    total = len(destinations)
+    total = len(paths)
     if total == 0:
         return []
 
@@ -1727,8 +1870,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
     _done = [0]
     _lock = threading.Lock()
 
-    def _run_one(item):
-        fp, dst = item
+    def _run_one(fp):
         _check_cancelled()
         if on_start:
             with _lock:
@@ -1737,7 +1879,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
                 except Exception:  # noqa: BLE001 - observers cannot change a file's outcome
                     pass
         try:
-            row = worker_fn(fp, dst, tools, analysis_cache=analysis_cache, target_lufs=target_lufs)
+            row = worker_fn(fp)
         except Exception as exc:  # noqa: BLE001
             row = _failed_row(fp, "Could not process the file: " + str(exc), target_lufs)
         if on_progress or on_result:
@@ -1757,7 +1899,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
         return row
 
     if max_workers <= 1 or total <= 1:
-        return [_run_one(item) for item in destinations]
+        return [_run_one(path) for path in paths]
 
     rows = [None] * total
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -1767,7 +1909,7 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
             _check_cancelled()
             while next_index < total and len(pending) < max_workers:
                 _check_cancelled()
-                pending[pool.submit(_run_one, destinations[next_index])] = next_index
+                pending[pool.submit(_run_one, paths[next_index])] = next_index
                 next_index += 1
             done, _ = concurrent.futures.wait(
                 pending, timeout=0.1, return_when=concurrent.futures.FIRST_COMPLETED,
@@ -1777,91 +1919,52 @@ def _run_batch(destinations, tools, worker_fn, max_workers, on_progress,
                 try:
                     rows[idx] = future.result()
                 except Exception as exc:
-                    fp, dst = destinations[idx]
-                    rows[idx] = _failed_row(fp, "Could not process the file: " + str(exc), target_lufs)
+                    rows[idx] = _failed_row(paths[idx], "Could not process the file: " + str(exc), target_lufs)
 
     return rows
 
 
-def _build_destinations(paths, output_root=None, content_roots=None):
-    """Collect items from *paths* and return (destinations, output_root).
-
-    *destinations* is a list of ``(src, dst)`` tuples with unique output
-    paths.
-    """
-    if content_roots is not None:
-        content_roots = {os.path.abspath(path): root for path, root in content_roots.items()}
-    items, computed_output_root = _collect_items(paths, output_root)
-    output_root = computed_output_root
-    destinations = []
-    used: set[str] = set()
-    for fp, cr in items:
-        _check_cancelled()
-        if content_roots is not None:
-            if fp not in content_roots:
-                raise ToolError("The request is missing a content root for a selected file.")
-            cr = content_roots[fp]
-            if os.path.commonpath([os.path.realpath(fp), os.path.realpath(cr)]) != os.path.realpath(cr):
-                raise ToolError("A selected file is outside its source folder.")
-        rel = os.path.relpath(os.path.realpath(fp), os.path.realpath(cr)) if content_roots is not None else os.path.relpath(fp, cr)
-        dst = os.path.join(output_root, rel)
-        if os.path.commonpath([os.path.realpath(dst), os.path.realpath(output_root)]) != os.path.realpath(output_root):
-            raise ToolError("The destination is outside the output folder.")
-        dst = _unique_path(dst, used)
-        destinations.append((fp, dst))
-    return destinations, output_root
-
-
 def preview_paths(paths, tools, max_workers=None, on_progress=None,
-                   on_result=None, analysis_cache=None, output_root=None, content_roots=None,
-                   target_lufs=TARGET_LUFS, on_start=None):
-    """Analyze a list of dropped files/folders without applying changes.
-
-    Returns (preview_rows, output_root) -- same layout as process_paths()
-    but only runs analysis and gain selection (no file modification).
+                  on_result=None, analysis_cache=None, target_lufs=TARGET_LUFS, on_start=None):
+    """Analyze files and folders without changing them. Returns result rows.
 
     *analysis_cache* maps canonical input paths to fingerprinted entries
     from a prior preview. Matching stat and SHA-256 checks are required
     before reusing source measurements.
-
-    If *output_root* is provided, it overrides the auto-computed output
-    directory.
     """
     target_lufs = validate_target_lufs(target_lufs)
-    destinations, output_root = _build_destinations(paths, output_root, content_roots)
-    rows = _run_batch(destinations, tools, preview_file, max_workers,
-                      on_progress, analysis_cache=analysis_cache,
-                      on_result=on_result, target_lufs=target_lufs, on_start=on_start)
-    return rows, output_root
+    return _run_batch(
+        _collect_items(paths),
+        lambda path: preview_file(path, tools, analysis_cache=analysis_cache, target_lufs=target_lufs),
+        max_workers, on_progress, on_result, target_lufs, on_start,
+    )
 
 
 def process_paths(paths, tools, max_workers=None, on_progress=None,
-                   analysis_cache=None, on_result=None, output_root=None, content_roots=None,
-                   target_lufs=TARGET_LUFS, on_start=None):
-    """Process a list of dropped files/folders.
+                  on_result=None, analysis_cache=None, target_lufs=TARGET_LUFS, on_start=None):
+    """Normalize files and folders in place. Returns result rows.
 
-    Returns (rows, output_root).
-
-    Output layout:
-      * A single dropped *folder* "Library" is mirrored under a sibling
-        `LUFSpot Normalized Audio/` directory, i.e. Library/Artist/Album/Track.mp3
-        -> LUFSpot Normalized Audio/Artist/Album/Track.mp3
-      * Dropped files (or multiple items) are mirrored under
-        <common parent>/LUFSpot Normalized Audio/, preserving relative layout.
-
-    *analysis_cache* maps canonical input paths to fingerprinted entries
-    from a prior preview. Matching stat and SHA-256 checks are required
-    before reusing source measurements.
-
-    If *output_root* is provided, it overrides the auto-computed output
-    directory.
+    *analysis_cache* follows the same rules as in preview_paths().
     """
     target_lufs = validate_target_lufs(target_lufs)
-    destinations, output_root = _build_destinations(paths, output_root, content_roots)
-    rows = _run_batch(destinations, tools, process_file, max_workers,
-                      on_progress, analysis_cache=analysis_cache,
-                      on_result=on_result, target_lufs=target_lufs, on_start=on_start)
-    return rows, output_root
+    return _run_batch(
+        _collect_items(paths),
+        lambda path: process_file(path, tools, analysis_cache=analysis_cache, target_lufs=target_lufs),
+        max_workers, on_progress, on_result, target_lufs, on_start,
+    )
+
+
+def restore_paths(paths, tools, max_workers=None, on_progress=None,
+                  on_result=None, analysis_cache=None, on_start=None):
+    """Undo recorded gain changes in files and folders. Returns result rows.
+
+    *analysis_cache* follows the same rules as in preview_paths().
+    """
+    return _run_batch(
+        _collect_items(paths),
+        lambda path: restore_file(path, tools, analysis_cache=analysis_cache),
+        max_workers, on_progress, on_result, None, on_start,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1869,13 +1972,13 @@ def process_paths(paths, tools, max_workers=None, on_progress=None,
 # ---------------------------------------------------------------------------
 
 RESULT_COLUMNS = [
-    "input_path", "output_path", "target_lufs", "original_lufs", "original_tp",
+    "input_path", "target_lufs", "original_lufs", "original_tp",
     "ideal_gain_db", "peak_limited_max_gain_db", "actual_mp3_gain_db",
-    "resulting_lufs", "resulting_tp", "status", "reason", "warnings",
+    "resulting_lufs", "resulting_tp", "can_restore", "status", "reason", "warnings",
 ]
 
 
-def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:
+def summarize(rows: list[dict[str, Any]]) -> tuple[dict[str, int], str]:
     """Return a (counts_dict, human_summary_string) tuple."""
     counts: dict[str, int] = {}
     for r in rows:
@@ -1891,6 +1994,7 @@ def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:
     normalized = counts.get("NORMALIZED", 0) + counts.get("CAP_NORMALIZED", 0)
     already_cap_normal = counts.get("ALREADY_CAP_NORMAL", 0)
     already_normal_applied = counts.get("ALREADY_NORMAL", 0)
+    restored = counts.get("RESTORED", 0)
 
     skipped = counts.get("SKIPPED_NOT_MP3", 0) + counts.get("SKIPPED_NOT_FOUND", 0)
     failed = counts.get("FAILED", 0)
@@ -1898,7 +2002,7 @@ def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:
     # Warnings: files with warnings in success/ready states
     warning_statuses = (
         "READY", "CAP_READY", "CAP_NORMAL", "NORMAL",
-        "NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "ALREADY_NORMAL",
+        "NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL", "ALREADY_NORMAL", "RESTORED",
     )
     warnings = sum(1 for r in rows if r["warnings"] and r["status"] in warning_statuses)
     counts["warnings"] = warnings
@@ -1913,6 +2017,8 @@ def summarize(rows: list[dict[str, str]]) -> tuple[dict[str, int], str]:
         parts.append("%d unchanged (near target)" % already_normal)
     if normalized:
         parts.append("%d normalized" % normalized)
+    if restored:
+        parts.append("%d restored" % restored)
     if already_cap_normal:
         parts.append("%d unable to boost" % already_cap_normal)
     if already_normal_applied:

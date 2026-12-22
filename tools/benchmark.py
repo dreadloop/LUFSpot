@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,22 +52,26 @@ def main():
             lambda: [C.input_fingerprint(source) for source in sources]
         )
 
-        analyze_seconds, (preview, _) = elapsed(
-            lambda: C.preview_paths(sources, tools, output_root=str(root / "preview"))
-        )
+        def fresh_copies(name):
+            # Normalizing replaces its inputs, so every run needs its own.
+            folder = root / name
+            folder.mkdir()
+            return [shutil.copy2(source, folder) for source in sources]
+
+        cached_sources = fresh_copies("cached")
+        uncached_sources = fresh_copies("uncached")
+        analyze_seconds, preview = elapsed(lambda: C.preview_paths(cached_sources, tools))
         cache = {
             os.path.realpath(row["input_path"]): row["_analysis_cache_entry"]
             for row in preview if row.get("_analysis_cache_entry")
         }
         cached_seconds, cached_result = elapsed(
-            lambda: C.process_paths(
-                sources, tools, analysis_cache=cache, output_root=str(root / "cached")
-            )
+            lambda: C.process_paths(cached_sources, tools, analysis_cache=cache)
         )
         uncached_seconds, uncached_result = elapsed(
-            lambda: C.process_paths(sources, tools, output_root=str(root / "uncached"))
+            lambda: C.process_paths(uncached_sources, tools)
         )
-        for rows, _ in (cached_result, uncached_result):
+        for rows in (cached_result, uncached_result):
             if len(rows) != len(sources) or any(row["status"] not in {"NORMALIZED", "CAP_NORMALIZED"} for row in rows):
                 raise RuntimeError(f"Benchmark normalization failed: {rows}")
         print(json.dumps({

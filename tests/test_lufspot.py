@@ -151,22 +151,19 @@ class TestIntegration(LUFSpotTestCase):
     def test_process_moves_loudness_by_step(self):
         src = self._gen("loud.mp3", "volume=0.9", br=192)
         before = self._md5(src)
-        dst = os.path.join(self.tmp, "out", "loud.mp3")
-        row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"))
-        self.assertTrue(os.path.exists(dst))
-        # source untouched
-        self.assertEqual(self._md5(src), before)
-        # resulting loudness shifted by the actual applied gain
         a = C.analyze(src, self.tools)
-        b = C.analyze(dst, self.tools)
+        row = C.process_file(src, self.tools)
+        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"))
+        self.assertNotEqual(self._md5(src), before)
+        # resulting loudness shifted by the actual applied gain
+        b = C.analyze(src, self.tools)
         applied = float(row["actual_mp3_gain_db"])
         shift = b["integrated_lufs"] - a["integrated_lufs"]
         self.assertAlmostEqual(shift, applied, delta=0.6)
         # no re-encode: codec + bitrate preserved, still mp3
-        self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
+        self.assertEqual(C._probe_all(src, self.tools)["codec"], "mp3")
 
-    def test_already_optimal_no_output(self):
+    def test_already_optimal_is_not_rewritten(self):
         # a file we pre-normalize to near -14 so a second pass is a no-op
         src = self._gen("q.mp3", "volume=0.2", br=192)
         a = C.analyze(src, self.tools)
@@ -175,22 +172,22 @@ class TestIntegration(LUFSpotTestCase):
         if plan.steps != 0:
             C.apply_lossless_gain(src, src + ".n", plan.steps, self.tools)
             os.replace(src + ".n", src)
-        dst = os.path.join(self.tmp, "out", "q.mp3")
-        row = C.process_file(src, dst, self.tools)
+        before = self._md5(src)
+        row = C.process_file(src, self.tools)
         self.assertEqual(row["status"], "ALREADY_NORMAL")
-        self.assertFalse(os.path.exists(dst))
+        self.assertEqual(self._md5(src), before)
 
     def test_idempotent_rerun(self):
         src = self._gen("idem.mp3", "volume=0.5", br=128)
-        dst1 = os.path.join(self.tmp, "o1", "idem.mp3")
-        r1 = C.process_file(src, dst1, self.tools)
+        r1 = C.process_file(src, self.tools)
         self.assertIn(r1["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        # Re-process the already-normalized output -> ALREADY_NORMAL, no rewrite
-        dst2 = os.path.join(self.tmp, "o2", "idem.mp3")
-        r2 = C.process_file(dst1, dst2, self.tools)
+        # Re-process the normalized file -> ALREADY_NORMAL, no rewrite
+        before = self._md5(src)
+        r2 = C.process_file(src, self.tools)
         self.assertEqual(r2["status"], "ALREADY_NORMAL")
+        self.assertEqual(self._md5(src), before)
 
-    def test_nested_folder_mirror(self):
+    def test_nested_folder_is_changed_in_place(self):
         root = os.path.join(self.tmp, "Library")
         os.makedirs(os.path.join(root, "Artist", "Album"))
         os.makedirs(os.path.join(root, "Artist", "Album 2"))
@@ -199,18 +196,15 @@ class TestIntegration(LUFSpotTestCase):
         self._gen(os.path.join(root, "Artist", "Album 2", "t2.mp3"), "volume=0.7")
         with open(os.path.join(root, "Artist", "notes.txt"), "w") as f:
             f.write("ignore me")
-        rows, out_root = C.process_paths([root], self.tools)
+        before = sorted(str(path) for path in Path(self.tmp).rglob("*"))
+        rows = C.process_paths([root], self.tools)
         statuses = [r["status"] for r in rows]
         mp3s = [r for r in rows if r["status"] not in ("SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND")]
         self.assertEqual(len(mp3s), 2)
         self.assertEqual(
             statuses.count("SKIPPED_NOT_MP3") + statuses.count("SKIPPED_NOT_FOUND"), 1)
-        # the normalised track produces an output file
-        self.assertTrue(os.path.exists(
-            os.path.join(out_root, "Artist", "Album 2", "t2.mp3")))
-        # the non-mp3 is not copied into the output tree
-        self.assertFalse(os.path.exists(
-            os.path.join(out_root, "Artist", "notes.txt")))
+        self.assertTrue(C.can_restore(os.path.join(root, "Artist", "Album 2", "t2.mp3")))
+        self.assertEqual(sorted(str(path) for path in Path(self.tmp).rglob("*")), before)
 
     def test_metadata_and_artwork_preserved(self):
         # tiny PNG
@@ -230,13 +224,11 @@ class TestIntegration(LUFSpotTestCase):
                               "artist": "Artïst",
                               "album": "Albüm (Vol.1)"})
         self.assertTrue(C._probe_all(src, self.tools)["has_artwork"])
-        dst = os.path.join(self.tmp, "out", "tagged.mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        self.assertTrue(os.path.isfile(dst), row)
-        self.assertTrue(C._probe_all(dst, self.tools)["has_artwork"],
+        self.assertTrue(C._probe_all(src, self.tools)["has_artwork"],
                         "artwork must be preserved")
-        tags = C._probe_all(dst, self.tools)["tags"]
+        tags = C._probe_all(src, self.tools)["tags"]
         self.assertEqual(tags.get("title"), "Héllo Wörld 🎵")
         self.assertEqual(tags.get("artist"), "Artïst")
         self.assertEqual(tags.get("album"), "Albüm (Vol.1)")
@@ -247,11 +239,9 @@ class TestIntegration(LUFSpotTestCase):
         pre = os.path.join(self.tmp, "pre_processed.mp3")
         C.apply_lossless_gain(src, pre, 2, self.tools)  # +3 dB prior
         a_before = C.analyze(pre, self.tools)
-        dst = os.path.join(self.tmp, "out", "pre.mp3")
-        row = C.process_file(pre, dst, self.tools)
+        row = C.process_file(pre, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        self.assertTrue(os.path.isfile(dst), row)
-        a_after = C.analyze(dst, self.tools)
+        a_after = C.analyze(pre, self.tools)
         applied = float(row["actual_mp3_gain_db"])
         shift = a_after["integrated_lufs"] - a_before["integrated_lufs"]
         self.assertAlmostEqual(shift, applied, delta=0.6)
@@ -261,30 +251,30 @@ class TestIntegration(LUFSpotTestCase):
     def test_zero_byte_fails(self):
         path = os.path.join(self.tmp, "zero.mp3")
         open(path, "w").close()
-        row = C.process_file(path, os.path.join(self.tmp, "o", "zero.mp3"), self.tools)
+        row = C.process_file(path, self.tools)
         self.assertEqual(row["status"], "FAILED")
 
     def test_fake_mp3_fails(self):
         path = os.path.join(self.tmp, "fake.mp3")
         with open(path, "w") as f:
             f.write("this is not an mp3")
-        row = C.process_file(path, os.path.join(self.tmp, "o", "fake.mp3"), self.tools)
+        row = C.process_file(path, self.tools)
         self.assertEqual(row["status"], "FAILED")
 
     def test_verify_exception_in_process_file_is_caught(self):
         """A verify() exception in process_file must produce FAILED, not raise."""
         src = self._gen("bad.mp3", "volume=0.5", br=192)
-        dst = os.path.join(self.tmp, "out", "bad.mp3")
+        before = self._md5(src)
+
         def patched_verify(original, result, plan, tools, original_probe=None):
             raise C.ToolError("simulated probe failure during verify")
 
         with patch.object(C, "verify", new=patched_verify):
-            row = C.process_file(src, dst, self.tools)
+            row = C.process_file(src, self.tools)
 
         self.assertEqual(row["status"], "FAILED")
         self.assertIn("simulated", row["warnings"])
-        # original source must be untouched
-        self.assertTrue(os.path.isfile(src))
+        self.assertEqual(self._md5(src), before)
 
     def test_verify_exception_does_not_abort_batch(self):
         """A file that raises during verify() must not abort the rest of the batch."""
@@ -301,7 +291,7 @@ class TestIntegration(LUFSpotTestCase):
                                    original_probe=original_probe)
 
         with patch.object(C, "verify", new=patched_verify):
-            rows, _ = C.process_paths([src1, src2, src3], self.tools, max_workers=2)
+            rows = C.process_paths([src1, src2, src3], self.tools, max_workers=2)
 
         self.assertEqual(len(rows), 3)
         bad = [r for r in rows if r["input_path"].endswith("bad.mp3")][0]
@@ -319,13 +309,13 @@ class TestIntegration(LUFSpotTestCase):
 
         original_process = C.process_file
 
-        def patched_process(src, dst, tools, **kwargs):
+        def patched_process(src, tools, **kwargs):
             if src.endswith("bad.mp3"):
                 raise RuntimeError("simulated worker panic")
-            return original_process(src, dst, tools, **kwargs)
+            return original_process(src, tools, **kwargs)
 
         with patch.object(C, "process_file", new=patched_process):
-            rows, _ = C.process_paths([src1, src2, src3], self.tools, max_workers=2)
+            rows = C.process_paths([src1, src2, src3], self.tools, max_workers=2)
 
         self.assertEqual(len(rows), 3)
         bad = [r for r in rows if r["input_path"].endswith("bad.mp3")][0]
@@ -339,17 +329,15 @@ class TestIntegration(LUFSpotTestCase):
         path = os.path.join(self.tmp, "doc.txt")
         with open(path, "w") as f:
             f.write("hello")
-        row = C.process_file(path, os.path.join(self.tmp, "o", "doc.txt"), self.tools)
+        row = C.process_file(path, self.tools)
         self.assertEqual(row["status"], "SKIPPED_NOT_MP3")
 
     def test_unicode_and_emoji_path(self):
         folder = os.path.join(self.tmp, "Börgen 🎶")
         os.makedirs(folder)
         src = self._gen(os.path.join(folder, "Träck (1).mp3"), "volume=0.6", br=192)
-        dst = os.path.join(self.tmp, "out", "Träck (1).mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        self.assertTrue(os.path.exists(dst))
 
     def test_vbr_and_mono_formats(self):
         # VBR (variable bitrate) MP3
@@ -358,22 +346,18 @@ class TestIntegration(LUFSpotTestCase):
                         "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=44100",
                         "-af", "volume=0.8", "-c:a", "libmp3lame", "-q:a", "4", vbr],
                        check=True, env=self.tools["env"])
-        row = C.process_file(vbr, os.path.join(self.tmp, "o", "vbr.mp3"), self.tools)
+        row = C.process_file(vbr, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        dst = os.path.join(self.tmp, "o", "vbr.mp3")
-        self.assertTrue(os.path.isfile(dst), row)
-        self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
+        self.assertEqual(C._probe_all(vbr, self.tools)["codec"], "mp3")
         # Mono MP3
         mono = os.path.join(self.tmp, "mono.mp3")
         subprocess.run([self.tools["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
                         "-f", "lavfi", "-i", "sine=frequency=440:duration=4:sample_rate=44100",
                         "-af", "volume=0.8", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "128k", mono],
                        check=True, env=self.tools["env"])
-        row = C.process_file(mono, os.path.join(self.tmp, "o", "mono.mp3"), self.tools)
+        row = C.process_file(mono, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        dst = os.path.join(self.tmp, "o", "mono.mp3")
-        self.assertTrue(os.path.isfile(dst), row)
-        self.assertEqual(C._probe_all(dst, self.tools)["codec"], "mp3")
+        self.assertEqual(C._probe_all(mono, self.tools)["codec"], "mp3")
 
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
@@ -383,35 +367,33 @@ class TestPreview(LUFSpotTestCase):
     def test_preview_file_returns_plan_without_modifying(self):
         src = self._gen("prev.mp3", "volume=0.3", br=192)
         before = self._md5(src)
-        dst = os.path.join(self.tmp, "out", "prev.mp3")
-        row = C.preview_file(src, dst, self.tools)
+        row = C.preview_file(src, self.tools)
         self.assertIn(row["status"], ("READY", "NORMAL", "CAP_READY", "CAP_NORMAL"))
         self.assertNotEqual(row["original_lufs"], "")
         self.assertNotEqual(row["original_tp"], "")
-        self.assertFalse(os.path.exists(dst), "preview must not create output file")
         self.assertEqual(self._md5(src), before, "preview must not modify source")
 
     def test_preview_file_skips_non_mp3(self):
         path = os.path.join(self.tmp, "doc.txt")
         with open(path, "w") as f:
             f.write("hello")
-        row = C.preview_file(path, os.path.join(self.tmp, "o", "doc.txt"), self.tools)
+        row = C.preview_file(path, self.tools)
         self.assertEqual(row["status"], "SKIPPED_NOT_MP3")
 
     def test_preview_file_analysis_failure(self):
         path = os.path.join(self.tmp, "zero.mp3")
         open(path, "w").close()
-        row = C.preview_file(path, os.path.join(self.tmp, "o", "zero.mp3"), self.tools)
+        row = C.preview_file(path, self.tools)
         self.assertEqual(row["status"], "FAILED")
 
-    def test_preview_paths_returns_rows_and_output_root(self):
+    def test_preview_paths_changes_nothing(self):
         src = self._gen("batch.mp3", "volume=0.6", br=192)
-        rows, output_root = C.preview_paths([src], self.tools)
+        before = self._md5(src)
+        rows = C.preview_paths([src], self.tools)
         self.assertEqual(len(rows), 1)
-        self.assertIn("LUFSpot Normalized Audio", output_root)
         self.assertNotEqual(rows[0]["status"], "")
-        self.assertFalse(os.path.exists(os.path.join(output_root, "batch.mp3")),
-                         "preview_paths must not create output files")
+        self.assertEqual(self._md5(src), before)
+        self.assertEqual(os.listdir(self.tmp), ["batch.mp3"])
 
     def test_preview_paths_folder(self):
         root = os.path.join(self.tmp, "Library")
@@ -420,20 +402,17 @@ class TestPreview(LUFSpotTestCase):
         self._gen(os.path.join(root, "Artist", "Album", "t2.mp3"), "volume=0.7")
         with open(os.path.join(root, "Artist", "notes.txt"), "w") as f:
             f.write("ignore me")
-        rows, out_root = C.preview_paths([root], self.tools)
+        rows = C.preview_paths([root], self.tools)
         mp3s = [r for r in rows if r["status"] not in ("SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND")]
         skipped = [r for r in rows if r["status"] in ("SKIPPED_NOT_MP3", "SKIPPED_NOT_FOUND")]
         self.assertEqual(len(mp3s), 2)
         self.assertEqual(len(skipped), 1)
-        self.assertIn("LUFSpot Normalized Audio", out_root)
 
     def test_preview_matches_process_result(self):
         src = self._gen("match.mp3", "volume=0.5", br=192)
-        dst_p = os.path.join(self.tmp, "out_p", "match.mp3")
-        preview_row = C.preview_file(src, dst_p, self.tools)
+        preview_row = C.preview_file(src, self.tools)
 
-        dst_a = os.path.join(self.tmp, "out_a", "match.mp3")
-        actual_row = C.process_file(src, dst_a, self.tools)
+        actual_row = C.process_file(src, self.tools)
 
         # Preview maps NORMALIZED->READY, process maps NORMALIZED->NORMAL;
         # check the "would change" flag is consistent instead of exact string.
@@ -450,18 +429,18 @@ class TestBatchStreaming(unittest.TestCase):
     These tests stub the worker_fn (no ffmpeg needed) so they run anywhere.
     """
 
-    def _make_dests(self, n):
-        return [("/src/%d.mp3" % i, "/dst/%d.mp3" % i) for i in range(n)]
+    def _make_paths(self, n):
+        return ["/src/%d.mp3" % i for i in range(n)]
 
     def test_on_result_fires_once_per_file_serial(self):
-        dests = self._make_dests(4)
+        paths = self._make_paths(4)
         seen = []
 
-        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
+        def worker(fp):
             return C._failed_row(fp, "stub")
 
         C._run_batch(
-            dests, tools={}, worker_fn=worker, max_workers=1,
+            paths, worker_fn=worker, max_workers=1,
             on_progress=None, on_result=lambda r, c, t: seen.append((r, c, t)),
         )
         self.assertEqual(len(seen), 4)
@@ -473,19 +452,19 @@ class TestBatchStreaming(unittest.TestCase):
             self.assertEqual(row["status"], "FAILED")
 
     def test_on_result_fires_once_per_file_parallel(self):
-        dests = self._make_dests(6)
+        paths = self._make_paths(6)
         seen = []
         seen_lock = threading.Lock()
 
-        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
-            return C._blank_row(fp, dst)
+        def worker(fp):
+            return C._blank_row(fp)
 
         def collect(r, c, t):
             with seen_lock:
                 seen.append((r, c, t))
 
         C._run_batch(
-            dests, tools={}, worker_fn=worker, max_workers=4,
+            paths, worker_fn=worker, max_workers=4,
             on_progress=None, on_result=collect,
         )
         self.assertEqual(len(seen), 6)
@@ -494,16 +473,16 @@ class TestBatchStreaming(unittest.TestCase):
         self.assertEqual(currents, [1, 2, 3, 4, 5, 6])
 
     def test_on_result_fires_for_worker_exception(self):
-        dests = self._make_dests(3)
+        paths = self._make_paths(3)
         seen = []
 
-        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
+        def worker(fp):
             if fp.endswith("1.mp3"):
                 raise RuntimeError("boom")
-            return C._blank_row(fp, dst)
+            return C._blank_row(fp)
 
         C._run_batch(
-            dests, tools={}, worker_fn=worker, max_workers=1,
+            paths, worker_fn=worker, max_workers=1,
             on_progress=None, on_result=lambda r, c, t: seen.append(r),
         )
         self.assertEqual(len(seen), 3)
@@ -512,11 +491,11 @@ class TestBatchStreaming(unittest.TestCase):
         self.assertIn("boom", failed[0]["warnings"])
 
     def test_on_result_exception_does_not_abort_batch(self):
-        dests = self._make_dests(3)
+        paths = self._make_paths(3)
         returned = []
 
-        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
-            row = C._blank_row(fp, dst)
+        def worker(fp):
+            row = C._blank_row(fp)
             returned.append(row)
             return row
 
@@ -524,22 +503,22 @@ class TestBatchStreaming(unittest.TestCase):
             raise RuntimeError("callback explosion")
 
         rows = C._run_batch(
-            dests, tools={}, worker_fn=worker, max_workers=1,
+            paths, worker_fn=worker, max_workers=1,
             on_progress=None, on_result=broken_on_result,
         )
         self.assertEqual(len(rows), 3)
         self.assertEqual(len(returned), 3)
 
     def test_on_progress_and_on_result_share_counter(self):
-        dests = self._make_dests(3)
+        paths = self._make_paths(3)
         prog = []
         done = []
 
-        def worker(fp, dst, tools, analysis_cache=None, target_lufs=C.TARGET_LUFS):
-            return C._blank_row(fp, dst)
+        def worker(fp):
+            return C._blank_row(fp)
 
         C._run_batch(
-            dests, tools={}, worker_fn=worker, max_workers=1,
+            paths, worker_fn=worker, max_workers=1,
             on_progress=lambda c, t, fp, s: prog.append((c, t, fp, s)),
             on_result=lambda r, c, t: done.append((r, c, t)),
         )
@@ -555,7 +534,7 @@ class TestBatchStreaming(unittest.TestCase):
     def test_empty_batch_neither_callback_fires(self):
         seen = []
         C._run_batch(
-            [], tools={}, worker_fn=lambda *a, **k: None, max_workers=1,
+            [], worker_fn=lambda *a, **k: None, max_workers=1,
             on_progress=lambda *a: seen.append("p"),
             on_result=lambda *a: seen.append("r"),
         )
@@ -597,12 +576,10 @@ class TestEdgeCases(LUFSpotTestCase):
                         src + ".v1.mp3"], check=True, env=self.tools["env"])
         os.replace(src + ".v1.mp3", src)
 
-        dst = os.path.join(self.tmp, "out", "id3v1.mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
         # ID3v1 tags may not be visible to ffprobe format tags; just ensure no crash
-        self.assertTrue(os.path.isfile(dst), row)
-        probe = C._probe_all(dst, self.tools)
+        probe = C._probe_all(src, self.tools)
         self.assertEqual(probe["codec"], "mp3")
 
     def test_mp3_with_multiple_attached_pictures(self):
@@ -636,23 +613,17 @@ class TestEdgeCases(LUFSpotTestCase):
                           for frame in ID3(path).getall("APIC"))
         expected = pictures(src)
         self.assertEqual(len(expected), 2)
-        before = self._md5(src)
-        dst = os.path.join(self.tmp, "out", "multiart.mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"), row)
-        self.assertTrue(os.path.isfile(dst))
-        self.assertEqual(pictures(dst), expected)
-        self.assertEqual(self._md5(src), before)
+        self.assertEqual(pictures(src), expected)
 
     def test_unicode_cjk_tags(self):
         """CJK (Chinese/Japanese/Korean) tags should be preserved."""
         src = self._gen("cjk.mp3", "volume=0.4", br=192,
                         meta={"title": "测试歌曲", "artist": "アーティスト", "album": "앨범"})
-        dst = os.path.join(self.tmp, "out", "cjk.mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        self.assertTrue(os.path.isfile(dst), row)
-        tags = C._probe_all(dst, self.tools)["tags"]
+        tags = C._probe_all(src, self.tools)["tags"]
         self.assertEqual(tags.get("title"), "测试歌曲")
         self.assertEqual(tags.get("artist"), "アーティスト")
         self.assertEqual(tags.get("album"), "앨범")
@@ -661,11 +632,9 @@ class TestEdgeCases(LUFSpotTestCase):
         """RTL (Right-to-Left) script tags should be preserved."""
         src = self._gen("rtl.mp3", "volume=0.4", br=192,
                         meta={"title": "שיר בדיקה", "artist": "فنان"})
-        dst = os.path.join(self.tmp, "out", "rtl.mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        self.assertTrue(os.path.isfile(dst), row)
-        tags = C._probe_all(dst, self.tools)["tags"]
+        tags = C._probe_all(src, self.tools)["tags"]
         self.assertEqual(tags.get("title"), "שיר בדיקה")
         self.assertEqual(tags.get("artist"), "فنان")
 
@@ -678,10 +647,8 @@ class TestEdgeCases(LUFSpotTestCase):
                         "-af", "volume=0.5", "-c:a", "libmp3lame", "-b:a", "192k", src],
                        check=True, env=self.tools["env"])
 
-        dst = os.path.join(self.tmp, "out", "short.mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"), row)
-        self.assertTrue(os.path.isfile(dst))
 
     def test_vbr_with_xing_header(self):
         """VBR MP3 with Xing header should preserve bitrate info."""
@@ -691,15 +658,13 @@ class TestEdgeCases(LUFSpotTestCase):
                         "-af", "volume=0.5", "-c:a", "libmp3lame", "-q:a", "4", src],
                        check=True, env=self.tools["env"])
 
-        dst = os.path.join(self.tmp, "out", "vbr_xing.mp3")
-        row = C.process_file(src, dst, self.tools)
+        o_frames = C._get_frame_count(src, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        self.assertTrue(os.path.isfile(dst), row)
-        probe = C._probe_all(dst, self.tools)
+        probe = C._probe_all(src, self.tools)
         self.assertEqual(probe["codec"], "mp3")
         # Frame count should match
-        o_frames = C._get_frame_count(src, self.tools)
-        r_frames = C._get_frame_count(dst, self.tools)
+        r_frames = C._get_frame_count(src, self.tools)
         self.assertEqual(o_frames, r_frames)
 
     def test_encoder_tag_preserved(self):
@@ -709,11 +674,9 @@ class TestEdgeCases(LUFSpotTestCase):
         tags = ID3(src)
         tags.add(TENC(encoding=3, text=["Synthetic encoder metadata"]))
         tags.save(src)
-        dst = os.path.join(self.tmp, "out", "encoder.mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"), row)
-        self.assertTrue(os.path.isfile(dst))
-        self.assertEqual(ID3(dst)["TENC"].text, ID3(src)["TENC"].text)
+        self.assertEqual(ID3(src)["TENC"].text, ["Synthetic encoder metadata"])
 
     def test_corrupt_mp3_truncated(self):
         """Truncated MP3 should result in FAILED, not crash."""
@@ -723,10 +686,11 @@ class TestEdgeCases(LUFSpotTestCase):
             data = f.read()
         with open(src, "wb") as f:
             f.write(data[:len(data)//2])  # Cut in half
+        before = self._md5(src)
 
-        dst = os.path.join(self.tmp, "out", "truncated.mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         self.assertEqual(row["status"], "FAILED")
+        self.assertEqual(self._md5(src), before)
 
     def test_corrupt_mp3_bad_frames(self):
         """MP3 with corrupted frames should result in FAILED or be handled gracefully."""
@@ -736,8 +700,7 @@ class TestEdgeCases(LUFSpotTestCase):
             f.seek(1024)
             f.write(b"\x00" * 1000)
 
-        dst = os.path.join(self.tmp, "out", "badframes.mp3")
-        row = C.process_file(src, dst, self.tools)
+        row = C.process_file(src, self.tools)
         # May FAILED or NORMAL depending on severity; just ensure no crash
         self.assertIn(row["status"], ("FAILED", "NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
 
@@ -751,22 +714,11 @@ class TestEdgeCases(LUFSpotTestCase):
             p = self._gen(name, f"volume={0.2 + (i % 8) * 0.1}", br=128)
             paths.append(p)
 
-        rows, out_root = C.process_paths(paths, self.tools, max_workers=4)
+        rows = C.process_paths(paths, self.tools, max_workers=4)
         self.assertEqual(len(rows), 50)
         statuses = [r["status"] for r in rows]
         self.assertTrue(all(status in {"NORMALIZED", "CAP_NORMALIZED", "ALREADY_NORMAL", "ALREADY_CAP_NORMAL"}
                             for status in statuses), rows)
-
-    def test_symlink_in_folder(self):
-        """Symlinks in dropped folder should be followed or skipped safely."""
-        src = self._gen("real.mp3", "volume=0.5", br=192)
-        link = os.path.join(self.tmp, "link.mp3")
-        os.symlink(src, link)
-
-        dst = os.path.join(self.tmp, "out", "link.mp3")
-        row = C.process_file(link, dst, self.tools)
-        # Should process the target file
-        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"))
 
     def test_filenames_with_special_chars(self):
         """Filenames with newlines, leading spaces, quotes should be handled."""
@@ -787,37 +739,17 @@ class TestEdgeCases(LUFSpotTestCase):
                             "-af", "volume=0.5", "-c:a", "libmp3lame", "-b:a", "192k", src],
                            check=True, env=self.tools["env"])
 
-            dst = os.path.join(self.tmp, "out", name)
-            row = C.process_file(src, dst, self.tools)
+            row = C.process_file(src, self.tools)
             # Should not crash
             self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED"))
-
-    def test_process_file_creates_output_dir(self):
-        """process_file should create nested output directories."""
-        src = self._gen("nested.mp3", "volume=0.5", br=192)
-        dst = os.path.join(self.tmp, "deep", "nested", "output", "nested.mp3")
-        row = C.process_file(src, dst, self.tools)
-        self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))
-        self.assertTrue(os.path.exists(dst))
-        self.assertTrue(os.path.exists(os.path.dirname(dst)))
-
-    def test_preview_does_not_create_output(self):
-        """preview_file must never create output file."""
-        src = self._gen("preview.mp3", "volume=0.3", br=192)
-        dst = os.path.join(self.tmp, "out", "preview.mp3")
-        row = C.preview_file(src, dst, self.tools)
-        self.assertFalse(os.path.exists(dst))
-        self.assertIn(row["status"], ("READY", "NORMAL", "CAP_READY", "CAP_NORMAL"))
 
     def test_analysis_cache_reuse(self):
         """analysis_cache should skip re-analysis on preview->process."""
         src = self._gen("cache.mp3", "volume=0.4", br=192)
-        dst1 = os.path.join(self.tmp, "out1", "cache.mp3")
-        row1 = C.preview_file(src, dst1, self.tools)
+        row1 = C.preview_file(src, self.tools)
         cache = {os.path.realpath(src): row1["_analysis_cache_entry"]}
-        dst2 = os.path.join(self.tmp, "out2", "cache.mp3")
         with patch.object(C, "analyze", side_effect=AssertionError("cache was not reused")):
-            row2 = C.preview_file(src, dst2, self.tools, analysis_cache=cache)
+            row2 = C.preview_file(src, self.tools, analysis_cache=cache)
         self.assertEqual(row1["original_lufs"], row2["original_lufs"])
         self.assertEqual(row1["original_tp"], row2["original_tp"])
         self.assertEqual(row1["ideal_gain_db"], row2["ideal_gain_db"])
@@ -825,20 +757,11 @@ class TestEdgeCases(LUFSpotTestCase):
 
         os.utime(src, None)
         with patch.object(C, "analyze", wraps=C.analyze) as analyze_call:
-            C.preview_file(src, dst2, self.tools, analysis_cache=cache)
+            C.preview_file(src, self.tools, analysis_cache=cache)
         analyze_call.assert_called_once()
 
-    def test_process_paths_output_root_override(self):
-        """output_root parameter should override auto-computed output, with LUFSpot Normalized Audio subdirectory."""
-        src = self._gen("override.mp3", "volume=0.5", br=192)
-        custom_out = os.path.join(self.tmp, "CustomOutput")
-        expected_out = os.path.join(custom_out, "LUFSpot Normalized Audio")
-        rows, out_root = C.process_paths([src], self.tools, output_root=custom_out)
-        self.assertEqual(out_root, expected_out)
-        self.assertTrue(rows[0]["output_path"].startswith(expected_out))
-
     def test_non_mp3_in_folder_skipped(self):
-        """Non-MP3 files in a dropped folder should be SKIPPED, not copied."""
+        """Non-MP3 files in a dropped folder should be SKIPPED, not changed."""
         root = os.path.join(self.tmp, "MixedFolder")
         os.makedirs(root)
         self._gen(os.path.join(root, "song.mp3"), "volume=0.5")
@@ -849,17 +772,17 @@ class TestEdgeCases(LUFSpotTestCase):
         with open(os.path.join(root, "data.json"), "w") as f:
             f.write("{}")
 
-        rows, out_root = C.process_paths([root], self.tools)
+        others = {name: self._md5(os.path.join(root, name)) for name in os.listdir(root) if name != "song.mp3"}
+        rows = C.process_paths([root], self.tools)
         statuses = [r["status"] for r in rows]
         self.assertEqual(statuses.count("SKIPPED_NOT_MP3") + statuses.count("SKIPPED_NOT_FOUND"), 3)
         self.assertEqual(
             statuses.count("NORMALIZED") + statuses.count("CAP_NORMALIZED") + statuses.count("ALREADY_CAP_NORMAL") + statuses.count("ALREADY_NORMAL"),
             1)
 
-        # Non-MP3 files should not appear in output
-        self.assertFalse(os.path.exists(os.path.join(out_root, "readme.txt")))
-        self.assertFalse(os.path.exists(os.path.join(out_root, "cover.jpg")))
-        self.assertFalse(os.path.exists(os.path.join(out_root, "data.json")))
+        self.assertEqual({name: self._md5(os.path.join(root, name)) for name in os.listdir(root) if name != "song.mp3"},
+                         others)
+
 
 @unittest.skipUnless(tools_available(), "ffmpeg/mp3rgain not available")
 @pytest.mark.slow
@@ -870,16 +793,13 @@ class TestBatchStress(LUFSpotTestCase):
         """Parallel and serial processing should give identical results."""
         paths = [self._gen(f"stress_{i}.mp3", f"volume={0.2 + i * 0.1}", br=128) for i in range(10)]
 
-        # Serial
-        serial_rows = []
+        copies = []
         for src in paths:
-            dst = os.path.join(self.tmp, f"serial_{os.path.basename(src)}")
-            serial_rows.append(C.process_file(src, dst, self.tools))
+            copies.append(os.path.join(self.tmp, "serial_" + os.path.basename(src)))
+            shutil.copyfile(src, copies[-1])
 
-        parallel_rows, _ = C.process_paths(
-            paths, self.tools, max_workers=4,
-            output_root=os.path.join(self.tmp, "parallel"),
-        )
+        serial_rows = [C.process_file(src, self.tools) for src in copies]
+        parallel_rows = C.process_paths(paths, self.tools, max_workers=4)
 
         self.assertEqual(len(serial_rows), len(parallel_rows))
         for s, p in zip(serial_rows, parallel_rows):
@@ -889,10 +809,9 @@ class TestBatchStress(LUFSpotTestCase):
 
     def test_max_workers_zero_and_none(self):
         """Zero uses serial execution; None selects the automatic worker count."""
-        paths = [self._gen(f"worker-{i}.mp3", "volume=0.5", br=192) for i in range(2)]
         for workers in (0, None):
-            rows, _ = C.process_paths(paths, self.tools, max_workers=workers,
-                                      output_root=os.path.join(self.tmp, f"out-{workers}"))
+            paths = [self._gen(f"worker-{workers}-{i}.mp3", "volume=0.5", br=192) for i in range(2)]
+            rows = C.process_paths(paths, self.tools, max_workers=workers)
             self.assertEqual(len(rows), 2)
             for row in rows:
                 self.assertIn(row["status"], ("NORMALIZED", "CAP_NORMALIZED", "ALREADY_CAP_NORMAL"))

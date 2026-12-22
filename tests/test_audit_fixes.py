@@ -24,7 +24,7 @@ def test_preview_rejects_input_edited_during_analysis(tmp_path):
         return ANALYSIS
 
     with patch.object(C, "analyze", side_effect=analyze):
-        row = C.preview_file(str(source), str(tmp_path / "out.mp3"), {})
+        row = C.preview_file(str(source), {})
     assert row["status"] == "FAILED"
     assert "changed during analysis" in row["warnings"]
     assert "_analysis_cache_entry" not in row
@@ -57,67 +57,29 @@ def test_preview_cache_keeps_measured_fingerprint(tmp_path):
         return real_entry(path, analysis)
 
     with patch.object(C, "analyze", return_value=ANALYSIS), patch.object(C, "make_analysis_cache_entry", side_effect=entry):
-        row = C.preview_file(str(source), str(tmp_path / "out.mp3"), {})
+        row = C.preview_file(str(source), {})
     cached = row["_analysis_cache_entry"]
     assert cached["fingerprint"] == before
     assert C.cached_analysis_for(str(source), {str(source): cached}) is None
 
 
-def test_input_edit_during_verification_prevents_publication(tmp_path):
-    source, destination = tmp_path / "source.mp3", tmp_path / "out.mp3"
-    source.write_bytes(b"old audio")
-
-    def verify(*args, **kwargs):
-        source.write_bytes(b"new audio")
-        return True, {}
-
-    with (patch.object(C, "analyze", return_value=ANALYSIS),
-          patch.object(C, "apply_lossless_gain", side_effect=lambda src, dst, *args: shutil.copyfile(src, dst)),
-          patch.object(C, "verify", side_effect=verify)):
-        row = C.process_file(str(source), str(destination), {})
-    assert row["status"] == "FAILED"
-    assert not destination.exists()
-    assert not list(tmp_path.glob("*.lufspot_verify_tmp"))
-
-
-def test_inner_cleanup_failure_retains_ownership_and_original_error(tmp_path):
+def test_cleanup_failure_retains_ownership_and_original_error(tmp_path):
     source = tmp_path / "source.mp3"
     source.write_bytes(b"audio")
     owned = set(C._inflight_tmps)
-    with (patch.object(C, "_run", side_effect=C.ToolError("gain failed")),
-          patch.object(C.os, "unlink", side_effect=PermissionError("busy")),
-          pytest.raises(C.ToolError, match="gain failed")):
-        C.apply_lossless_gain(str(source), str(tmp_path / "out.mp3"), 1, {"mp3rgain": "fake"})
+    with (patch.object(C, "analyze", return_value=ANALYSIS),
+          patch.object(C, "_run", side_effect=C.ToolError("gain failed")),
+          patch.object(C.shutil, "rmtree", side_effect=PermissionError("busy"))):
+        row = C.process_file(str(source), {"mp3rgain": "fake"})
+    assert row["status"] == "FAILED"
+    assert "gain failed" in row["warnings"]
+    assert "Could not remove a temporary folder" in row["warnings"]
     retained = C._inflight_tmps - owned
     assert len(retained) == 1
     assert all(Path(path).exists() for path in retained)
     C.cleanup_inflight_tmps()
     assert not retained.intersection(C._inflight_tmps)
     assert all(not Path(path).exists() for path in retained)
-
-
-def test_content_root_alias_stays_inside_output(tmp_path):
-    library = tmp_path / "library"
-    library.mkdir()
-    source = library / "track.mp3"
-    source.write_bytes(b"audio")
-    alias = tmp_path / "alias"
-    alias.symlink_to(library, target_is_directory=True)
-    output = tmp_path / "out"
-    destinations, output_root = C._build_destinations([str(source)], str(output), {str(source): str(alias)})
-    assert destinations == [(str(source), str(Path(output_root) / "track.mp3"))]
-
-
-def test_output_subdirectory_symlink_cannot_escape(tmp_path):
-    library, output, elsewhere = (tmp_path / name for name in ("library", "out", "elsewhere"))
-    for folder in (library / "album", output / C.OUTPUT_FOLDER_NAME, elsewhere):
-        folder.mkdir(parents=True)
-    source = library / "album" / "track.mp3"
-    source.write_bytes(b"audio")
-    (output / C.OUTPUT_FOLDER_NAME / "album").symlink_to(elsewhere, target_is_directory=True)
-    with pytest.raises(C.ToolError, match="outside the output folder"):
-        C._build_destinations([str(source)], str(output), {str(source): str(library)})
-    assert not list(elsewhere.iterdir())
 
 
 @pytest.mark.parametrize("metadata", ["ape_text", "ape_artwork", "id3v1"])
@@ -143,7 +105,7 @@ def test_metadata_loss_is_rejected_even_with_unchanged_id3v2(tmp_path, metadata)
 @pytest.mark.integration
 @pytest.mark.parametrize("artwork", [False, True])
 def test_real_gain_checks_ape_and_id3v1(tools, tmp_path, artwork):
-    source, result = tmp_path / "original.mp3", tmp_path / "result.mp3"
+    original, source = tmp_path / "original.mp3", tmp_path / "source.mp3"
     subprocess.run([tools["ffmpeg"], "-v", "error", "-f", "lavfi", "-i",
                     "anoisesrc=amplitude=0.05:duration=2:seed=2", "-c:a", "libmp3lame",
                     "-b:a", "192k", str(source)], check=True)
@@ -154,18 +116,16 @@ def test_real_gain_checks_ape_and_id3v1(tools, tmp_path, artwork):
     ape.save(source)
     with source.open("ab") as stream:
         stream.write(b"TAG" + b"Title" + bytes(120))
-    before = source.read_bytes()
-    row = C.process_file(str(source), str(result), tools)
-    assert source.read_bytes() == before
+    shutil.copyfile(source, original)
+    row = C.process_file(str(source), tools)
     if row["status"] == "FAILED":
-        # Some mp3rgain versions rewrite APE binary items as text. Such an
-        # output must be rejected, even when the artwork payload survives.
+        # Some mp3rgain versions rewrite APE binary items as text. Such a
+        # candidate must be rejected, even when the artwork payload survives.
         assert artwork and "metadata" in row["warnings"], row
-        assert not result.exists()
-        assert not list(tmp_path.glob("*.lufspot_verify_tmp"))
+        assert source.read_bytes() == original.read_bytes()
     else:
         assert row["status"] in {"NORMALIZED", "CAP_NORMALIZED"}, row
-        assert C._compare_other_metadata(str(source), str(result))
+        assert C._compare_other_metadata(str(original), str(source))
 
 
 def test_missing_metadata_verifier_fails_closed():
@@ -208,7 +168,7 @@ def test_added_id3_frames_require_explicit_exemption(tmp_path, added, allowed):
     assert changed == ([] if allowed else [frame.HashKey])
 
 
-@pytest.mark.parametrize("phase", ["roots", "walk", "files", "destinations"])
+@pytest.mark.parametrize("phase", ["roots", "walk", "files"])
 def test_collection_observes_cancellation_without_finishing_tree(tmp_path, phase):
     source = tmp_path / "source.mp3"
     source.write_bytes(b"input")
@@ -227,20 +187,12 @@ def test_collection_observes_cancellation_without_finishing_tree(tmp_path, phase
             C._cancelled.set()
         return real_stat(path, *args, **kwargs)
 
-    def collected(*args):
-        C._cancelled.set()
-        return [(str(source), str(tmp_path))], str(tmp_path / "out")
-
     try:
         if phase == "roots":
             C._cancelled.set()
         with patch.object(C.os, "walk", side_effect=walk), patch.object(C.os, "stat", side_effect=stat):
             with pytest.raises(C.CancelledError):
-                if phase == "destinations":
-                    with patch.object(C, "_collect_items", side_effect=collected):
-                        C._build_destinations([str(tmp_path)])
-                else:
-                    C._collect_items([str(tmp_path)])
+                C._collect_items([str(tmp_path)])
         assert visited == []
     finally:
         C._cancelled.clear()
@@ -250,6 +202,6 @@ def test_preview_reason_is_not_duplicated_as_a_warning(tmp_path):
     source = tmp_path / "source.mp3"
     source.write_bytes(b"input")
     with patch.object(C, "analyze", return_value=ANALYSIS):
-        row = C.preview_file(str(source), str(tmp_path / "out.mp3"), {})
+        row = C.preview_file(str(source), {})
     assert row["reason"]
     assert row["warnings"] == ""
