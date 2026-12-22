@@ -140,6 +140,7 @@ IGNORE_TAGS = {
     "mp3gain_undo",
     "mp3gain_minmax",
     "mp3gain_album_minmax",
+    "lufspot_replaygain",
     "replaygain_track_gain",
     "replaygain_track_peak",
     "replaygain_album_gain",
@@ -157,6 +158,11 @@ REPLAYGAIN_TAGS = {
 
 # What mp3rgain records about its own changes.
 GAIN_HISTORY_TAGS = ("mp3gain_undo", "mp3gain_minmax", "mp3gain_album_minmax")
+
+# An APE tag with the total steps by which LUFSpot has changed the ReplayGain
+# values in ID3. Other gain tools, and LUFSpot before this tag, can record undo steps
+# without changing those values, so undo steps alone cannot tell how to restore them.
+REPLAYGAIN_RECORD_TAG = "LUFSPOT_REPLAYGAIN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1102,13 +1108,14 @@ def undo_lossless_gain(src, dst, tools):
     """Write a copy of *src* with its recorded gain changes undone to *dst*.
 
     `mp3rgain -u` would also delete the ReplayGain tags. Apply the recorded steps
-    instead, so those tags change back, and then remove the gain history.
+    instead, change those tags back, and then remove the gain history.
     """
     undo = read_undo_steps(src)
     if undo is None or undo[0] != undo[1]:
         raise ToolError("The file has no usable undo information.")
-    apply_lossless_gain(src, dst, undo[0], tools)
-    _edit_ape_items(dst, dict.fromkeys(GAIN_HISTORY_TAGS))
+    _run_gain_tool(src, dst, ["-g", str(undo[0])], tools)
+    adjust_replaygain_tags(src, dst, undo[0], id3_steps=_id3_undo_steps(src, undo[0]))
+    _edit_ape_items(dst, dict.fromkeys((*GAIN_HISTORY_TAGS, REPLAYGAIN_RECORD_TAG.lower())))
 
 
 def read_undo_steps(path):
@@ -1125,6 +1132,33 @@ def read_undo_steps(path):
     if match is None:
         raise ToolError("The file's undo information is damaged.")
     return int(match[1]), int(match[2])
+
+
+def read_replaygain_record(path):
+    """Return the steps by which LUFSpot has changed ReplayGain values in ID3."""
+    try:
+        value = APEv2(path).get(REPLAYGAIN_RECORD_TAG)
+    except APENoHeaderError:
+        return 0
+    if value is None:
+        return 0
+    if not re.fullmatch(r"[+-]?\d{1,4}", str(value)):
+        raise ToolError("The file's undo information is damaged.")
+    return int(str(value))
+
+
+def _id3_undo_steps(path, undo_steps):
+    """Return the steps that undo earlier changes to ReplayGain values in ID3.
+
+    Gain tools that adjust ReplayGain do so in APE, so values there follow every
+    recorded change. In ID3 only mp3rgain 3.20 does, for some text layouts, and it
+    leaves gains with six decimals. Without that sign, undo only LUFSpot's changes.
+    """
+    for (container, name, _), texts in _read_replaygain(path).items():
+        if container == "ID3" and name.lower().endswith("_gain"):
+            if any(re.search(r"\.[0-9]{6}(?![0-9])", text) for text in texts):
+                return undo_steps
+    return -read_replaygain_record(path)
 
 
 def can_restore(path):
@@ -1457,10 +1491,11 @@ def _adjust_id3_replaygain(original, candidate, steps):
             stream.write(region)
 
 
-def _edit_ape_items(path, values):
+def _edit_ape_items(path, values, added=()):
     """Replace or, for None, remove existing items in an APEv2 tag at the end of a file.
 
-    Every other byte is kept. A tag left without items is removed.
+    *added* holds (name, value) text items to append. Every other byte is kept.
+    A tag left without items is removed.
     """
     with open(path, "r+b") as stream:
         ape = _APEv2Data(stream)
@@ -1477,6 +1512,9 @@ def _edit_ape_items(path, values):
                 items += len(value).to_bytes(4, "little") + ape.tag[offset + 4:value_start] + value
                 count += 1
             offset = value_start + size
+        for name, value in added:
+            items += len(value).to_bytes(4, "little") + bytes(4) + name.encode("ascii") + b"\0" + value
+            count += 1
         if not count:
             delete_bytes(stream, ape.end - ape.start, ape.start)
             return
@@ -1512,27 +1550,36 @@ def _read_replaygain(path):
     return values
 
 
-def adjust_replaygain_tags(original, candidate, steps):
+def adjust_replaygain_tags(original, candidate, steps, id3_steps=None):
     """Make ReplayGain tags follow a gain change, so players keep their level.
 
     *candidate* must be *original* after `mp3rgain -g steps`, with its tags still
     present (`mp3rgain -u` deletes them). Only existing tags change, and files
     without ReplayGain tags are left alone. Whether mp3rgain adjusts ID3 and
     APE values depends on its version and on how they are stored, so every value
-    LUFSpot can read is computed from *original*.
+    LUFSpot can read is computed from *original*. Values in ID3 change by
+    *id3_steps* when given, and the candidate records their total change.
     """
     before = _read_replaygain(original)
     if not before:
         return
-    ape = {}
+    id3_steps = steps if id3_steps is None else id3_steps
+    ape: dict[str, bytes | None] = {}
+    added = []
     for (container, name, kind), texts in before.items():
         adjusted = [_adjust_replaygain_text(name, text, steps) for text in texts]
         if container == "APE" and kind == TEXT and adjusted != texts:
             ape[name] = "\0".join(adjusted).encode()
+    in_id3 = any(key[0] == "ID3" for key in before)
+    if in_id3:
+        ape[REPLAYGAIN_RECORD_TAG.lower()] = None
+        total = read_replaygain_record(original) + id3_steps
+        if total:
+            added.append((REPLAYGAIN_RECORD_TAG, b"%+d" % total))
     if ape:
-        _edit_ape_items(candidate, ape)
-    if any(key[0] == "ID3" for key in before):
-        _adjust_id3_replaygain(original, candidate, steps)
+        _edit_ape_items(candidate, ape, added)
+    if in_id3:
+        _adjust_id3_replaygain(original, candidate, id3_steps)
 
 
 def _replaygain_text_matches(name, before, after, steps):
@@ -1551,14 +1598,18 @@ def _replaygain_text_matches(name, before, after, steps):
     return abs(new - expected) <= rounding + 1e-6
 
 
-def _compare_replaygain(original, result, steps):
-    """Return the names of ReplayGain values that did not change as expected."""
+def _compare_replaygain(original, result, steps, id3_steps=None):
+    """Return the names of ReplayGain values that did not change as expected.
+
+    Values in ID3 must reflect *id3_steps* when given.
+    """
+    id3_steps = steps if id3_steps is None else id3_steps
     before, after = _read_replaygain(original), _read_replaygain(result)
     changed = {key for key in before.keys() | after.keys()
                if len(before.get(key, ())) != len(after.get(key, ()))}
     for key in before.keys() - changed:
         for old, new in zip(before[key], after[key], strict=True):
-            if not _replaygain_text_matches(key[1], old, new, steps):
+            if not _replaygain_text_matches(key[1], old, new, id3_steps if key[0] == "ID3" else steps):
                 changed.add(key)
     return sorted(f"{key[0]} {key[1]}" for key in changed)
 
@@ -1808,10 +1859,12 @@ def _compare_other_metadata(original, result):
     return read(original) == read(result)
 
 
-def _compare_id3_frames(original, result, steps=0):
+def _compare_id3_frames(original, result, steps=0, restoring=None):
     """Compare ID3 frames between original and result using mutagen.
 
-    ReplayGain gains and peaks must reflect the signed gain *steps*.
+    ReplayGain gains and peaks must reflect the signed gain *steps*. When
+    *restoring* is given, also check LUFSpot's record of the changes in ID3: a
+    restore must reverse and remove it, and any other change must add to it.
 
     Returns (ok, missing_frames, changed_frames) where:
     - ok: True if all non-ignored frames match
@@ -1832,7 +1885,14 @@ def _compare_id3_frames(original, result, steps=0):
 
     if not _compare_other_metadata(original, result):
         return False, [], ["APEv2 or ID3v1 metadata changed"]
-    wrong_replaygain = _compare_replaygain(original, result, steps)
+    id3_steps = steps
+    if restoring is not None:
+        record = read_replaygain_record(original)
+        id3_steps = _id3_undo_steps(original, steps) if restoring else steps
+        in_id3 = any(key[0] == "ID3" for key in _read_replaygain(original))
+        if (in_id3 or restoring) and read_replaygain_record(result) != (0 if restoring else record + steps):
+            return False, [], [REPLAYGAIN_RECORD_TAG]
+    wrong_replaygain = _compare_replaygain(original, result, steps, id3_steps)
     if wrong_replaygain:
         return False, [], wrong_replaygain
     if orig_id3 is None and result_id3 is None:
@@ -1958,7 +2018,7 @@ def verify(original, result, plan, tools, original_probe=None):
     # preservation of binary artwork, unknown ID3 frames or APE values.
     if MUTAGEN_AVAILABLE:
         meta_ok, missing_frames, changed_frames = _compare_id3_frames(
-            original, result, plan["steps"])
+            original, result, plan["steps"], restoring=bool(plan.get("reapplied")))
         checks["metadata_ok"] = meta_ok
         checks["metadata_missing_frames"] = missing_frames
         checks["metadata_changed_frames"] = changed_frames

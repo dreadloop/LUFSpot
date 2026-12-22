@@ -221,6 +221,12 @@ safe to delete when LUFSpot is not running. Imports skip these folders.
   gain applied, so ReplayGain players keep the same playback level. The reference
   loudness stays the same, and no ReplayGain tags are added. Verification checks each
   value. Values that cannot be read stay unchanged and add a warning to the track.
+- When it changes ReplayGain values in ID3, LUFSpot records the total in a
+  `LUFSPOT_REPLAYGAIN` tag. Other gain tools, and LUFSpot 1.1 and earlier, often leave
+  those values alone, so Restore Original reverses only the recorded part and then removes
+  the tag. If the values show that `mp3rgain` itself adjusted them, Restore Original
+  reverses the whole change. It always does so for APEv2, which MP3Gain and newer
+  versions of `mp3rgain` keep in step.
 - Cancelling stops tool process groups before removing owned temporary files.
 - Failed or cancelled candidates are deleted. A verified candidate replaces the
   original in one atomic rename. Startup never deletes files by filename suffix.

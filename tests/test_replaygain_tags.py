@@ -509,6 +509,82 @@ def test_restore_after_two_changes_returns_audio_and_values(tools, tmp_path, mak
             assert float(restored.split()[0]) == pytest.approx(float(text.split()[0]), abs=1e-6)
 
 
+def other_tool(path, tools, steps=3):
+    subprocess.run([tools["mp3rgain"], "-g", str(steps), str(path)], check=True, capture_output=True)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("normalized", [False, True], ids=["other_tool_only", "then_normalized"])
+@pytest.mark.parametrize("end", ["", "\0"])  # mp3rgain 3.20 adjusts only values without a terminator.
+def test_restore_reverses_only_the_id3_changes_that_were_made(tools, tmp_path, make_source, normalized, end):
+    source, result = make_source(end=end), tmp_path / "result.mp3"
+    shutil.copyfile(source, result)
+    other_tool(result, tools)
+    adjusted = texts(result) != texts(source)
+    assert not (adjusted and end)
+    if normalized:
+        before = texts(result)
+        row = C.process_file(str(result), tools)
+        assert row["status"] in {"NORMALIZED", "CAP_NORMALIZED"}, row
+        assert texts(result) != before
+    row = C.restore_file(str(result), tools)
+    assert row["status"] == "RESTORED", row
+    if adjusted:  # The other tool changed how the values are written.
+        for name, text in VALUES.items():
+            value = texts(result)[name][0]
+            assert float(value.split()[0]) == pytest.approx(float(text.split()[0]), abs=2e-6)
+        assert audio_bytes(result) == audio_bytes(source)
+    else:
+        assert result.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.integration
+def test_restore_reverses_ape_changes_without_a_record(tools, tmp_path, make_source):
+    """MP3Gain and mp3rgain 3.20 keep APE values in step but leave no record."""
+    source, result = make_source(id3=None, ape=VALUES), tmp_path / "result.mp3"
+    C.apply_lossless_gain(str(source), str(result), 3, tools)
+    assert C.read_replaygain_record(str(result)) == 0
+    assert C.restore_file(str(result), tools)["status"] == "RESTORED"
+    assert result.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.integration
+def test_changes_are_recorded_only_for_replaygain_values_in_id3(tools, tmp_path, make_source):
+    source, result = make_source(), tmp_path / "result.mp3"
+    shutil.copyfile(source, result)
+    total = 0
+    for target in (-20, -12):
+        row = C.process_file(str(result), tools, target_lufs=target)
+        assert row["status"] in {"NORMALIZED", "CAP_NORMALIZED"}, row
+        total += round(float(row["actual_mp3_gain_db"]) / 1.5)
+        assert C.read_replaygain_record(str(result)) == total != 0
+    normalize(make_source(id3=None, ape=VALUES), result, tools)
+    assert C.REPLAYGAIN_RECORD_TAG not in APEv2(result)
+
+
+@pytest.mark.integration
+def test_normalize_requires_the_record(tools, tmp_path, make_source):
+    source, result = make_source(), tmp_path / "result.mp3"
+    edit = C._edit_ape_items
+    with patch.object(C, "_edit_ape_items", side_effect=lambda path, values, added=(): edit(path, values)):
+        row = normalize(source, result, tools)
+    assert row["status"] == "FAILED" and "metadata" in row["warnings"], row
+    assert result.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.integration
+def test_damaged_record_is_refused(tools, tmp_path, make_source):
+    source, result = make_source(), tmp_path / "result.mp3"
+    normalize(source, result, tools)
+    damaged = APEv2(result)
+    damaged[C.REPLAYGAIN_RECORD_TAG] = "four"
+    damaged.save(result)
+    before = result.read_bytes()
+    for row in (C.restore_file(str(result), tools), C.process_file(str(result), tools, target_lufs=-25)):
+        assert row["status"] == "FAILED" and "damaged" in row["warnings"], row
+    assert result.read_bytes() == before
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("steps", [4, -3])
 def test_opposite_gain_restores_audio_and_tags(tools, tmp_path, make_source, steps):
