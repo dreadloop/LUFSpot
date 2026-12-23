@@ -645,3 +645,34 @@ def test_exact_comparison_scales_its_deadline_with_the_track(tools):
     with patch.object(C, "_get_sample_rate", return_value=44100), patch.object(C, "_decode_raw_stream", side_effect=decode):
         assert C._decodes_identically("a", "b", tools, 7200)
     assert durations == [7200, 7200]
+
+
+@pytest.mark.parametrize("edit,expected", [("volume=0.2", NORMALIZED), ("damage", {"FAILED"})])
+def test_a_file_changed_after_analysis_never_gets_its_earlier_plan(generate_mp3, tools, temp_dir, edit, expected):
+    # The app keeps plans while tracks are added and removed, so time can pass before Normalize.
+    kept = generate_mp3("kept.mp3", src_filter="volume=0.4", duration=1)
+    changed = generate_mp3("changed.mp3", src_filter="volume=8", duration=1)
+    planned = {row["input_path"]: row for row in C.preview_paths([str(kept), str(changed)], tools)}
+    assert float(planned[str(changed)]["actual_mp3_gain_db"]) < 0
+    cache = {path: row["_analysis_cache_entry"] for path, row in planned.items()}
+    if edit == "damage":
+        changed.write_bytes(b"not audio")
+    else:
+        shutil.copyfile(generate_mp3("edit.mp3", src_filter=edit, duration=1), changed)
+    edited = changed.read_bytes()
+
+    with patch.object(C, "analyze", wraps=C.analyze) as analyze:
+        rows = {row["input_path"]: row for row in C.process_paths(
+            [str(kept), str(changed)], tools, analysis_cache=cache)}
+    # Verification measures candidates too, so look only at the inputs.
+    measured = [call.args[0] for call in analyze.call_args_list]
+    assert str(kept) not in measured and str(changed) in measured
+    assert rows[str(kept)]["actual_mp3_gain_db"] == planned[str(kept)]["actual_mp3_gain_db"]
+    row = rows[str(changed)]
+    assert row["status"] in expected, row
+    if edit == "damage":
+        assert changed.read_bytes() == edited
+    else:
+        assert float(row["actual_mp3_gain_db"]) > 0
+        assert abs(float(row["resulting_lufs"]) - C.TARGET_LUFS) <= 0.8
+    assert not leftovers(temp_dir)

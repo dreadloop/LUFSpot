@@ -9,6 +9,11 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 - The Dock icon shows a progress bar while LUFSpot analyzes, normalizes, or restores tracks.
 
+### Changed
+
+- Adding or removing tracks no longer clears the planned gains of the other tracks. Tracks
+  without results show **Needs analysis**.
+
 ## 2.0.0
 
 ### Added

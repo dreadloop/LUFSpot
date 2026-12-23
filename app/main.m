@@ -526,7 +526,7 @@ static NSString *LUFSpotStatusLabel(NSString *status) {
             @"RESTORED": @"Restored",
             @"ALREADY_CAP_NORMAL": @"Boost unavailable",
             @"ALREADY_NORMAL": @"Already normal",
-            @"processing": @"Processing", @"FAILED": @"Failed", @"SKIPPED_NOT_MP3": @"Skipped (not MP3)",
+            @"processing": @"Processing", @"unanalyzed": @"Needs analysis", @"FAILED": @"Failed", @"SKIPPED_NOT_MP3": @"Skipped (not MP3)",
             @"SKIPPED_NOT_FOUND": @"Skipped (missing)"
         };
     });
@@ -535,6 +535,10 @@ static NSString *LUFSpotStatusLabel(NSString *status) {
 
 static NSString *LUFSpotFileCount(NSUInteger count) {
     return [NSString stringWithFormat:@"%lu %@", (unsigned long)count, count == 1 ? @"file" : @"files"];
+}
+
+static NSString *LUFSpotNeedAnalysisCount(NSUInteger count) {
+    return [NSString stringWithFormat:@"%lu %@ analysis", (unsigned long)count, count == 1 ? @"needs" : @"need"];
 }
 
 static CGFloat LUFSpotMeasurementColumnWidth(NSTableColumn *column, NSString *sample) {
@@ -570,14 +574,17 @@ static NSString *LUFSpotErrorWithDiagnostics(NSString *message, NSString *diagno
 }
 
 static NSString *LUFSpotShownStatus(FileEntry *entry) {
-    return entry.processing ? @"processing" : entry.status ?: @"";
+    if (entry.processing) return @"processing";
+    // An interrupted track's reason already says what to do next.
+    if (!entry.status.length && !entry.reason.length) return @"unanalyzed";
+    return entry.status ?: @"";
 }
 
 static NSString *LUFSpotStatusMessage(FileEntry *entry) {
     // A reason from an earlier run does not describe the track being processed.
     if (entry.processing) return LUFSpotStatusLabel(@"processing");
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    NSString *label = LUFSpotStatusLabel(entry.status);
+    NSString *label = LUFSpotStatusLabel(LUFSpotShownStatus(entry));
     if (label.length) [parts addObject:label];
     if (entry.reason.length) [parts addObject:entry.reason];
     if (entry.warnings.length && ![entry.warnings isEqualToString:entry.reason]) {
@@ -620,7 +627,7 @@ static NSColor *LUFSpotStatusColor(NSString *status) {
             @"READY": blue, @"CAP_READY": orange, @"CAP_NORMAL": orange, @"ALREADY_CAP_NORMAL": orange,
             @"NORMAL": green, @"ALREADY_NORMAL": green, @"NORMALIZED": green, @"CAP_NORMALIZED": green,
             @"RESTORED": green,
-            @"FAILED": red, @"processing": gray, @"SKIPPED_NOT_MP3": gray, @"SKIPPED_NOT_FOUND": gray,
+            @"FAILED": red, @"processing": gray, @"unanalyzed": gray, @"SKIPPED_NOT_MP3": gray, @"SKIPPED_NOT_FOUND": gray,
         };
     });
     return colors[status ?: @""];
@@ -2429,14 +2436,25 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
     if (!added) return;
     [self rebuildPathIndex];
-    self.dryRunDone = NO;
-    self.applyDone = NO;
-    self.lastApplySummary = nil;
-    self.applyBtn.enabled = NO;
+    [self refreshBatchStateForListChange];
     self.removeBtn.enabled = self.fileList.count > 0;
     [self updateTargetValidation];
     [self updateStatusForCount];
     [self switchToReviewMode];
+}
+
+// Tracks that stay listed keep their plans. This is safe because a target change
+// clears every plan, and the worker checks each file's fingerprint before using
+// a cached measurement and again before replacing the file.
+- (void)refreshBatchStateForListChange {
+    self.dryRunDone = NO;
+    for (FileEntry *entry in self.fileList) {
+        if (!entry.status.length) continue;
+        self.dryRunDone = YES;
+        break;
+    }
+    self.applyDone = NO;
+    self.lastApplySummary = nil;
 }
 
 - (void)drainDeferredImports {
@@ -2515,10 +2533,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     [self rebuildPathIndex];
     self.removeBtn.enabled = self.fileList.count > 0;
 
-    self.dryRunDone = NO;
-    self.applyDone = NO;
-    self.lastApplySummary = nil;
-    [self.applyBtn setEnabled:NO];
+    [self refreshBatchStateForListChange];
     [self updateFilteredFileList];
 
     if (self.fileList.count == 0) {
@@ -2538,15 +2553,20 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (self.targetPreviewStale && total > 0) {
         self.statusLabel.stringValue = @"Target changed. Choose Analyze Selected or Analyze All to refresh.";
     } else if (self.applyDone) {
-        NSUInteger ready = [self readyInputPathsSelectedOnly:NO].count;
+        NSUInteger ready = [self readyInputPathsSelectedOnly:NO].count, unanalyzed = 0;
+        for (FileEntry *entry in self.fileList)
+            if (!entry.status.length) unanalyzed++;
         NSString *finished = [LUFSpotOperationName(self.finishedOperation) stringByAppendingString:@" finished."];
         if (ready) finished = [finished stringByAppendingFormat:@" %lu ready remaining.", (unsigned long)ready];
+        // Normalize All skips these, so say that the list is not finished.
+        if (unanalyzed && [self.finishedOperation isEqual:@"normalize"])
+            finished = [finished stringByAppendingFormat:@" %@.", LUFSpotNeedAnalysisCount(unanalyzed)];
         self.statusLabel.stringValue = LUFSpotJoinSentences(finished, self.lastApplySummary);
     } else if (self.dryRunDone) {
-        NSUInteger ready = 0, normal = 0, capped = 0, completed = 0, restored = 0, skipped = 0, pending = 0, failed = 0;
+        NSUInteger ready = 0, normal = 0, capped = 0, completed = 0, restored = 0, skipped = 0, unanalyzed = 0, failed = 0;
         for (FileEntry *entry in self.fileList) {
             NSString *status = entry.status;
-            if (!status.length) pending++;
+            if (!status.length) unanalyzed++;
             else if ([self isReadyEntry:entry]) ready++;
             else if ([status isEqual:@"NORMAL"] || [status isEqual:@"ALREADY_NORMAL"]) normal++;
             else if ([status isEqual:@"CAP_NORMAL"] || [status isEqual:@"ALREADY_CAP_NORMAL"]) capped++;
@@ -2556,11 +2576,12 @@ static NSString *LUFSpotTargetRangeHelp(void) {
             else if ([status isEqual:@"FAILED"]) failed++;
         }
         NSMutableArray<NSString *> *parts = [NSMutableArray array];
-        NSArray<NSNumber *> *counts = @[@(ready), @(pending), @(completed), @(restored), @(normal), @(capped), @(skipped), @(failed)];
-        NSArray<NSString *> *labels = @[@"ready", @"pending", @"normalized", @"restored", @"unchanged", @"unable to boost", @"skipped", @"failed"];
+        NSArray<NSNumber *> *counts = @[@(ready), @(unanalyzed), @(completed), @(restored), @(normal), @(capped), @(skipped), @(failed)];
+        NSArray<NSString *> *labels = @[@"ready", @"", @"normalized", @"restored", @"unchanged", @"unable to boost", @"skipped", @"failed"];
         for (NSUInteger i = 0; i < counts.count; i++) {
             if (counts[i].unsignedIntegerValue)
-                [parts addObject:[NSString stringWithFormat:@"%@ %@", counts[i], labels[i]]];
+                [parts addObject:labels[i].length ? [NSString stringWithFormat:@"%@ %@", counts[i], labels[i]] :
+                    LUFSpotNeedAnalysisCount(counts[i].unsignedIntegerValue)];
         }
         self.statusLabel.stringValue = [NSString stringWithFormat:@"%@. %@", LUFSpotFileCount(total),
             [parts componentsJoinedByString:@", "]];

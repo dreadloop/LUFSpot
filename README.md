@@ -131,8 +131,11 @@ target, **Analyze Selected** preserves other tracks' plans. Each batch summary c
 the tracks it processes. Duplicate files are excluded. The completion notice identifies
 unprocessed inputs; analyze them before normalizing again.
 
-Adding or removing inputs clears planned gains. Analyze the list again before
-normalizing.
+Adding or removing tracks keeps the plans of the tracks that stay in the list, and ready
+tracks can still be normalized. Added tracks show **Needs analysis**, and **Normalize All**
+skips them. A track that you remove and add again also needs analysis. If a file changes on
+disk after analysis, LUFSpot measures it again when you normalize and uses a new gain, not
+the planned one.
 
 Right-click a row to select it, then analyze, normalize, restore, or remove the
 selection, or reveal the file in Finder. The Status column widens to fit every reason;
@@ -142,8 +145,8 @@ during a run. Any import already in progress is added when the run finishes.
 ### What happens to your files
 
 LUFSpot builds and verifies the new version in a temporary folder beside the original,
-then swaps it in with one atomic rename. If a check fails, the file changed since
-analysis, or you cancel, the original stays as it was.
+then swaps it in with one atomic rename. If a check fails, the file changes while
+LUFSpot is working on it, or you cancel, the original stays as it was.
 
 - A replaced file gets a new modified date. It keeps its name, creation date, Finder
   tags, other extended attributes, permissions, and access control list.

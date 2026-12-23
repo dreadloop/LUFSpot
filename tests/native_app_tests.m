@@ -1146,6 +1146,158 @@ static void TestTargets(NSString *root) {
     [defaults removePersistentDomainForName:suite];
 }
 
+static void WaitForImport(TestDelegate *app, NSArray<NSString *> *files) {
+    app.importCompletions = 0;
+    [app addFiles:files];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    while (!app.importCompletions && deadline.timeIntervalSinceNow > 0)
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    Check(app.importCompletions == 1, @"import finishes");
+}
+
+static void SelectPaths(TestDelegate *app, NSArray<NSString *> *paths) {
+    NSMutableIndexSet *rows = [NSMutableIndexSet indexSet];
+    for (NSString *path in paths) [rows addIndex:app.filteredPathIndex[path].unsignedIntegerValue];
+    [app.tableView selectRowIndexes:rows byExtendingSelection:NO];
+}
+
+static void FinishAnalysis(TestDelegate *app, NSDictionary<NSString *, NSString *> *statuses) {
+    for (NSString *path in app.capturedRequest[@"paths"])
+        [app handleFileDone:@{@"row": @{@"input_path": path, @"status": statuses[path] ?: @"READY",
+            @"original_lufs": @"-20.00", @"original_tp": @"-9.00", @"actual_mp3_gain_db": @"+6.00"},
+            @"analysis_cache_entry": @{@"fixture": path}}];
+    [app handleDryRunResult];
+    [app setBusy:NO];
+    [app drainDeferredImports];
+}
+
+static BOOL PressReturn(TestDelegate *app) {
+    return [app.window.contentView performKeyEquivalent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:app.window.windowNumber context:nil characters:@"\r"
+        charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36]];
+}
+
+static void TestListChanges(NSString *root) {
+    TestDelegate *app = [TestDelegate new];
+    NSString *suite = [root stringByAppendingPathComponent:@"LUFSpotListChanges"];
+    app.targetDefaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+    [app buildWindow];
+    NSString *folder = [root stringByAppendingPathComponent:@"list-changes"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[folder stringByAppendingPathComponent:@"album"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSString *name in @[@"a.mp3", @"b.mp3", @"c.mp3", @"d.mp3", @"album/e.mp3", @"album/f.mp3"]) {
+        NSString *path = [folder stringByAppendingPathComponent:name];
+        [name writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [paths addObject:[app canonicalInputPath:path]];
+    }
+    NSString *a = paths[0], *b = paths[1], *c = paths[2], *d = paths[3], *e = paths[4], *f = paths[5];
+
+    WaitForImport(app, @[a, b, c]);
+    Check([ShownStatus(app, 0) isEqual:@"Needs analysis"] && !app.applyBtn.enabled && !PressReturn(app) &&
+        [app.statusLabel.stringValue isEqual:@"3 files. Choose Analyze Selected or Analyze All."],
+        @"a new list needs analysis and Return does nothing");
+    [app performDryRun:nil];
+    FinishAnalysis(app, @{c: @"NORMAL"});
+
+    // Adding a track, or a listed one again, keeps every plan.
+    WaitForImport(app, @[a, d, d]);
+    FileEntry *kept = app.fileList[0];
+    Check(app.fileList.count == 4 && [kept.status isEqual:@"READY"] && [kept.gain isEqual:@"+6.00"] &&
+        [kept.lufs isEqual:@"-20.00"] && app.analysisCache[@"entries"][a] && app.applyBtn.enabled,
+        @"adding keeps measurements, planned gain, status and cached analysis");
+    Check([ShownStatus(app, 3) isEqual:@"Needs analysis"] && [app.statusLabel.stringValue isEqual:
+        @"4 files. 2 ready, 1 needs analysis, 1 unchanged"], @"an added track shows that it needs analysis");
+    SelectPaths(app, @[a, d]);
+    Check([app.selectionLabel.stringValue isEqual:@"2 selected, 1 ready"] && app.applySelectedBtn.enabled,
+        @"the selection counts only analyzed ready tracks");
+    SelectPaths(app, @[d]);
+    Check(!app.applySelectedBtn.enabled && app.dryRunSelectedBtn.enabled, @"an added track can only be analyzed");
+    Check(PressReturn(app) && [app.capturedRequest[@"operation"] isEqual:@"normalize"] &&
+        [app.capturedRequest[@"paths"] isEqual:@[a, b]] &&
+        [app.capturedRequest[@"analysis_cache"][@"entries"] count] == 2,
+        @"Return normalizes only the ready tracks and sends their fingerprints to the worker");
+    // An import that arrives during a run waits, then leaves the results alone.
+    [app commitImportedPaths:@[e]];
+    [app handleFileDone:@{@"row": @{@"input_path": a, @"status": @"NORMALIZED"}}];
+    app.lastApplySummary = @"1 normalized";
+    [app showResult:@"1 normalized"];
+    Check([app.statusLabel.stringValue isEqual:
+        @"Normalization finished. 1 ready remaining. 1 needs analysis. 1 normalized"],
+        @"a finished batch says which tracks it left out");
+    [app setBusy:NO];
+    [app drainDeferredImports];
+    Check(app.fileList.count == 5 && [app.fileList[0].status isEqual:@"NORMALIZED"] && app.applyBtn.enabled &&
+        [app.statusLabel.stringValue isEqual:@"5 files. 1 ready, 2 need analysis, 1 normalized, 1 unchanged"],
+        @"an import during a run keeps the results and remaining plans");
+
+    // A folder import skips the listed file inside it. The Ready filter hides new tracks but still counts them.
+    app.filterMode = 2;
+    [app updateFilteredFileList];
+    WaitForImport(app, @[[folder stringByAppendingPathComponent:@"album"]]);
+    Check(app.fileList.count == 6 && [app.fileList[5].path isEqual:f] && app.filteredFileList.count == 1 &&
+        app.applyBtn.enabled && [app.statusLabel.stringValue containsString:@"3 need analysis"],
+        @"a folder import under a filter keeps plans and counts hidden tracks");
+
+    // Removing the last ready track leaves nothing to normalize.
+    SelectPaths(app, @[b]);
+    [app removeSelected:nil];
+    NSUInteger launches = app.launchCount;
+    Check(!app.applyBtn.enabled && !PressReturn(app) && app.launchCount == launches &&
+        [app.statusLabel.stringValue isEqual:@"5 files. 3 need analysis, 1 normalized, 1 unchanged"],
+        @"removing the last ready track disables Normalize All and Return");
+    // Adding the same file again starts over.
+    app.filterMode = 0;
+    [app updateFilteredFileList];
+    WaitForImport(app, @[b]);
+    FileEntry *again = app.fileList.lastObject;
+    Check([again.path isEqual:b] && !again.status.length && !again.gain.length && !again.lufs.length &&
+        !app.analysisCache[@"entries"][b] && !app.applyBtn.enabled, @"a file added again has no earlier plan");
+
+    // A target change still clears every plan, and later list changes do not bring one back.
+    [app performDryRun:nil];
+    FinishAnalysis(app, @{});
+    Check(app.applyBtn.enabled, @"analysis plans the whole list");
+    app.targetField.stringValue = @"18";
+    [app commitTargetInput];
+    SelectPaths(app, @[a]);
+    [app removeSelected:nil];
+    WaitForImport(app, @[a]);
+    Check(!app.applyBtn.enabled && !PressReturn(app) && ![app readyInputPathsSelectedOnly:NO].count &&
+        [app.statusLabel.stringValue hasPrefix:@"Target changed."],
+        @"a target change clears plans that a list change cannot restore");
+
+    // An interrupted track shows how to retry, and a later batch still counts it.
+    SelectPaths(app, @[b, c]);
+    [app performDryRunSelected:nil];
+    [app handleFileDone:@{@"row": @{@"input_path": b, @"status": @"READY"}}];
+    [app cancelCompleted];
+    [app setBusy:NO];
+    [app performApply:nil];
+    [app handleFileDone:@{@"row": @{@"input_path": b, @"status": @"NORMALIZED"}}];
+    app.lastApplySummary = @"1 normalized";
+    [app showResult:@"1 normalized"];
+    [app setBusy:NO];
+    Check([ShownStatus(app, app.pathIndex[c].unsignedIntegerValue) isEqual:@"Analyze this track before retrying."] &&
+        [app.statusLabel.stringValue isEqual:@"Normalization finished. 5 need analysis. 1 normalized"],
+        @"a finished batch counts interrupted tracks that still need analysis");
+
+    // With no results left, the summary returns to the first instruction.
+    SelectPaths(app, @[b]);
+    [app performDryRunSelected:nil];
+    FinishAnalysis(app, @{});
+    [app removeSelected:nil];
+    Check(!app.applyBtn.enabled && [app.statusLabel.stringValue isEqual:
+        @"5 files. Choose Analyze Selected or Analyze All."], @"a list without results asks for analysis");
+    [app.tableView selectAll:nil];
+    [app removeSelected:nil];
+    Check(!app.fileList.count && !app.applyBtn.enabled && !app.dryRunBtn.enabled && !PressReturn(app) &&
+        ![app.analysisCache[@"entries"] count] && !app.statusLabel.stringValue.length,
+        @"removing everything leaves an empty list with nothing to run");
+    [app.targetDefaults removePersistentDomainForName:suite];
+    [app.window close];
+}
+
 static NSDictionary *TestAnalysisSelected(NSString *root) {
     TestDelegate *app = [TestDelegate new];
     NSString *suite = [root stringByAppendingPathComponent:@"LUFSpotAnalysisSelection"];
@@ -1243,7 +1395,7 @@ static NSDictionary *TestAnalysisSelected(NSString *root) {
     [app handleDryRunResult];
     [app setBusy:NO];
     Check([[app readyInputPathsSelectedOnly:NO] isEqual:@[selected[0]]] && app.applySelectedBtn.enabled &&
-        [app.statusLabel.stringValue containsString:@"5 pending"] &&
+        [app.statusLabel.stringValue containsString:@"5 need analysis"] &&
         ![app.statusLabel.stringValue containsString:@"failed"],
         @"only refreshed rows become eligible at the new target");
     // Partial cancellation retains completed analysis and untouched ready previews.
@@ -1273,18 +1425,16 @@ static NSDictionary *TestAnalysisSelected(NSString *root) {
     Check([app.capturedRequest[@"paths"] isEqual:@[selected[0], selected[1]]],
         @"interrupted analysis can be retried with Analyze Selected");
     [app setBusy:NO];
-    NSUInteger launches = app.launchCount;
     [app commitImportedPaths:@[[library stringByAppendingPathComponent:@"new.mp3"]]];
-    Check(!app.dryRunDone && !app.applyBtn.enabled && !app.applySelectedBtn.enabled &&
-        [app.selectionLabel.stringValue hasSuffix:@"0 ready"], @"import invalidates normalization without a contradictory ready label");
     [app performApply:nil];
-    Check(app.launchCount == launches, @"import requires Analyze as specified by the plan");
-    app.dryRunDone = YES;
-    [app updateFilteredFileList];
+    Check([app.capturedRequest[@"operation"] isEqual:@"normalize"] &&
+        [app.capturedRequest[@"paths"] isEqual:@[app.fileList[0].path, app.fileList[3].path]],
+        @"an import keeps the plans of listed tracks and leaves the new track out of Normalize All");
+    [app setBusy:NO];
     [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:6] byExtendingSelection:NO];
     [app removeSelected:nil];
-    Check(!app.dryRunDone && !app.applyBtn.enabled && [app.fileList[0].status isEqual:@"CAP_READY"],
-        @"removal retains the explicit whole-list analysis gate");
+    Check(app.applyBtn.enabled && [app.fileList[3].status isEqual:@"READY"],
+        @"a removal keeps the plans of the remaining tracks");
     [app.targetDefaults removePersistentDomainForName:suite];
     [app.window close];
     return analysisRequest;
@@ -2078,6 +2228,7 @@ int main(int argc, const char *argv[]) {
         TestOmittedRequests(root);
         TestProcessingRows(root);
         TestTargets(root);
+        TestListChanges(root);
         TestMeasurementColumns(root);
         TestCopyPresentation(root);
         TestListPresentation(root);
