@@ -175,7 +175,11 @@ threshold includes its boundary. Large gain changes use the exact MP3 multiplier
 correct step rounding. The 30-step limit can leave a track short of the target; the peak
 ceiling can also prevent a further boost.
 
-### Notifications and cancelling
+### Progress, notifications, and cancelling
+
+During a run, a bar on the Dock icon shows the same progress as the window. Runs shorter than
+a second do not show it. The icon returns to normal when the run finishes, fails, or is
+cancelled.
 
 Notifications are off on fresh installs. Enabling them in Settings triggers the
 standard macOS permission request.

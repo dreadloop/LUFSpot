@@ -1129,6 +1129,120 @@ typedef NS_ENUM(NSInteger, LUFSpotWorkerOutcome) {
 }
 @end
 
+// ---------------------------------------------------------------------------
+#pragma mark - Dock progress
+// ---------------------------------------------------------------------------
+
+@interface DockProgressView : NSView
+@property (nonatomic, assign) double fraction;
+@end
+@implementation DockProgressView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    // A content view replaces the whole tile, so draw the icon too. AppKit supplies it
+    // in the person's icon appearance (default, dark, clear, or tinted).
+    [NSApp.applicationIconImage drawInRect:self.bounds];
+
+    // The dark track and light edge keep the bar readable over every icon appearance.
+    // It sits below the waveform. Sizes are fractions of the tile, which the Dock scales.
+    CGFloat side = NSWidth(self.bounds);
+    NSRect track = NSMakeRect(side * 0.19, side * 0.145, side * 0.62, side * 0.11);
+    CGFloat edge = side * 0.012, radius = NSHeight(track) / 2;
+    [[NSColor colorWithWhite:0 alpha:0.55] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:track xRadius:radius yRadius:radius] fill];
+    NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(track, edge / 2, edge / 2)
+                                                            xRadius:radius - edge / 2 yRadius:radius - edge / 2];
+    outline.lineWidth = edge;
+    [[NSColor colorWithWhite:1 alpha:0.55] setStroke];
+    [outline stroke];
+
+    if (self.fraction <= 0) return;
+    NSRect fill = NSInsetRect(track, edge * 2, edge * 2);
+    CGFloat height = NSHeight(fill);
+    fill.size.width = height + (NSWidth(fill) - height) * MIN(self.fraction, 1);
+    [NSColor.whiteColor setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:fill xRadius:height / 2 yRadius:height / 2] fill];
+}
+@end
+
+// Shows a run's progress on the Dock icon. The bar waits before it appears and then stays
+// for a moment, so a short run does not make the icon flicker.
+@interface LUFSpotDockProgress : NSObject
+@property (nonatomic, assign) NSTimeInterval showDelay;
+@property (nonatomic, assign) NSTimeInterval minimumDuration;
+- (instancetype)initWithTile:(NSDockTile *)tile;
+- (void)start;
+- (void)updateFraction:(double)fraction;
+- (void)finish;
+@end
+
+@interface LUFSpotDockProgress ()
+@property (nonatomic, strong) NSDockTile *tile;
+@property (nonatomic, strong) DockProgressView *view;
+@property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, assign) BOOL active;
+@property (nonatomic, assign) CFTimeInterval shownAt;
+@end
+
+@implementation LUFSpotDockProgress
+- (instancetype)initWithTile:(NSDockTile *)tile {
+    self = [super init];
+    if (self) {
+        _tile = tile;
+        _showDelay = 1.0;
+        _minimumDuration = 0.5;
+    }
+    return self;
+}
+
+- (void)schedule:(SEL)action after:(NSTimeInterval)delay {
+    [self.timer invalidate];
+    self.timer = [NSTimer timerWithTimeInterval:delay target:self selector:action userInfo:nil repeats:NO];
+    // Common modes keep this running while a menu or an alert is open.
+    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)start {
+    if (self.active) return;
+    [self clear];
+    self.active = YES;
+    self.view = [[DockProgressView alloc] initWithFrame:NSMakeRect(0, 0, self.tile.size.width, self.tile.size.height)];
+    [self schedule:@selector(show) after:self.showDelay];
+}
+
+- (void)show {
+    self.shownAt = CACurrentMediaTime();
+    self.tile.contentView = self.view;
+    [self.tile display];
+}
+
+- (void)updateFraction:(double)fraction {
+    if (!self.active) return;
+    // Whole percents bound the redraws of a large batch.
+    double shown = floor(fraction * 100) / 100;
+    if (shown == self.view.fraction) return;
+    self.view.fraction = shown;
+    if (self.tile.contentView) [self.tile display];
+}
+
+- (void)finish {
+    if (!self.active) return;
+    self.active = NO;
+    NSTimeInterval remaining = self.minimumDuration - (CACurrentMediaTime() - self.shownAt);
+    if (self.tile.contentView && remaining > 0) [self schedule:@selector(clear) after:remaining];
+    else [self clear];
+}
+
+- (void)clear {
+    [self.timer invalidate];
+    self.timer = nil;
+    self.view = nil;
+    if (!self.tile.contentView) return;
+    self.tile.contentView = nil;
+    [self.tile display];
+}
+@end
+
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation, LUFSpotWorkerDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSMutableArray *pendingFiles;
@@ -1148,6 +1262,7 @@ typedef NS_ENUM(NSInteger, LUFSpotWorkerOutcome) {
 @property (nonatomic, strong) NSTextField *selectionLabel;
 @property (nonatomic, strong) NSButton *cancelBtn;
 @property (nonatomic, strong) NSProgressIndicator *progressBar;
+@property (nonatomic, strong) LUFSpotDockProgress *dockProgress; // Mirrors progressBar.
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSStackView *statusRow;
 
@@ -1199,6 +1314,7 @@ typedef NS_ENUM(NSInteger, LUFSpotWorkerOutcome) {
         _targetLUFS = LUFSpotDefaultTargetLUFS;
         _targetInputValid = YES;
         _targetDefaults = [NSUserDefaults standardUserDefaults];
+        _dockProgress = [[LUFSpotDockProgress alloc] initWithTile:NSApp.dockTile];
     }
     return self;
 }
@@ -2469,6 +2585,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     if (busy) {
         self.progressBar.doubleValue = 0;
         self.progressBar.hidden = NO;
+        [self.dockProgress start];
         [self.dryRunBtn setEnabled:NO];
         [self.dryRunSelectedBtn setEnabled:NO];
         [self.applySelectedBtn setEnabled:NO];
@@ -2478,6 +2595,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [self.cancelBtn setHidden:NO];
     } else {
         self.progressBar.hidden = YES;
+        [self.dockProgress finish];
         [self.cancelBtn setHidden:YES];
         [self.applyBtn setHidden:NO];
         [self.removeBtn setEnabled:YES];
@@ -2646,12 +2764,15 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         unsigned long tot = total.unsignedIntegerValue;
         if (tot > 0) {
             self.progressBar.doubleValue = (double)cur / (double)tot;
+            [self.dockProgress updateFraction:self.progressBar.doubleValue];
         }
     }
 }
 
 - (void)workerDidFinish:(LUFSpotWorker *)worker {
     BOOL quitting = self.terminationPending;
+    // An alert below can block until it is dismissed, so restore the Dock icon first.
+    [self.dockProgress finish];
     if (quitting || worker.outcome == LUFSpotWorkerCancelled) {
         [self cancelCompleted];
     } else if (worker.outcome == LUFSpotWorkerFailed) {

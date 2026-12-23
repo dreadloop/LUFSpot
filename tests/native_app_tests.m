@@ -809,6 +809,149 @@ static void TestProcessingRows(NSString *root) {
     }
 }
 
+// Records what the Dock would show without touching the real Dock.
+@interface TestDockTile : NSObject
+@property (nonatomic, strong) NSView *contentView;
+@property (nonatomic, assign) NSUInteger displays;
+@end
+@implementation TestDockTile
+- (NSSize)size { return NSMakeSize(128, 128); }
+- (void)display { self.displays++; }
+- (double)fraction { return ((DockProgressView *)self.contentView).fraction; }
+@end
+
+@interface DockDelegate : StreamDelegate
+@property (nonatomic, strong) TestDockTile *tile;
+@property (nonatomic, assign) BOOL alertedWithProgress;
+@end
+@implementation DockDelegate
+- (void)alertWithTitle:(NSString *)title message:(NSString *)message style:(NSAlertStyle)style {
+    self.alertedWithProgress = self.tile.contentView != nil;
+    [super alertWithTitle:title message:message style:style];
+}
+@end
+
+static BOOL WaitUntil(NSTimeInterval limit, BOOL (^condition)(void)) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:limit];
+    while (!condition() && deadline.timeIntervalSinceNow > 0)
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    return condition();
+}
+
+static LUFSpotDockProgress *DockProgress(TestDockTile *tile, NSTimeInterval delay, NSTimeInterval duration) {
+    LUFSpotDockProgress *progress = [[LUFSpotDockProgress alloc] initWithTile:(NSDockTile *)tile];
+    progress.showDelay = delay;
+    progress.minimumDuration = duration;
+    return progress;
+}
+
+static void TestDockProgress(NSString *root) {
+    TestDockTile *tile = [TestDockTile new];
+    LUFSpotDockProgress *defaults = [[LUFSpotDockProgress alloc] initWithTile:(NSDockTile *)tile];
+    Check(defaults.showDelay == 1 && defaults.minimumDuration == 0.5, @"the Dock bar skips runs shorter than a second");
+    LUFSpotDockProgress *progress = DockProgress(tile, 0.05, 0);
+    [progress start];
+    [progress updateFraction:1];
+    [progress finish];
+    WaitUntil(0.15, ^{ return NO; });
+    Check(!tile.contentView && !tile.displays, @"a run that finishes at once never changes the Dock icon");
+
+    [progress start];
+    [progress updateFraction:0.25];
+    [progress start];
+    Check(WaitUntil(2, ^{ return (BOOL)(tile.contentView != nil); }) && tile.fraction == 0.25,
+        @"the Dock bar opens at the run's current progress");
+    NSUInteger displays = tile.displays;
+    for (NSUInteger i = 1250; i <= 5000; i++) [progress updateFraction:i / 5000.0];
+    Check(tile.fraction == 1 && tile.displays - displays <= 75, @"a large batch redraws the Dock at most once per percent");
+    [progress finish];
+    Check(!tile.contentView, @"finishing restores the Dock icon");
+    displays = tile.displays;
+    [progress updateFraction:0.5];
+    [progress finish];
+    Check(!tile.contentView && tile.displays == displays, @"late progress cannot bring the bar back");
+
+    progress = DockProgress(tile, 0, 0.5);
+    [progress start];
+    Check(WaitUntil(2, ^{ return (BOOL)(tile.contentView != nil); }), @"the Dock bar appears");
+    [progress finish];
+    Check(tile.contentView != nil, @"a bar that just appeared does not flash");
+    Check(WaitUntil(2, ^{ return (BOOL)(tile.contentView == nil); }), @"the held bar still clears");
+    [progress start];
+    WaitUntil(2, ^{ return (BOOL)(tile.contentView != nil); });
+    [progress finish];
+    progress.showDelay = 0.3;
+    [progress start];
+    Check(!tile.contentView, @"a new run does not inherit the previous run's bar");
+    WaitUntil(0.15, ^{ return NO; });
+    [progress finish];
+    WaitUntil(0.3, ^{ return NO; });
+    Check(!tile.contentView, @"a bar held from an earlier run leaves no timer behind");
+
+    // Real worker processes: each reports one of two files, then ends in its own way.
+    NSString *script = [root stringByAppendingPathComponent:@"dock-worker.sh"];
+    NSString *release = [root stringByAppendingPathComponent:@"dock-release"];
+    NSString *first = [root stringByAppendingPathComponent:@"dock-1.mp3"], *second = [root stringByAppendingPathComponent:@"dock-2.mp3"];
+    for (NSArray<NSString *> *run in @[@[@"analyze", @"result"], @[@"normalize", @"result"], @[@"restore", @"result"],
+            @[@"normalize", @"fatal"], @[@"normalize", @"crash"], @[@"normalize", @"cancel"]]) {
+        NSString *operation = run[0], *ending = run[1];
+        NSString *status = @{@"analyze": @"READY", @"normalize": @"NORMALIZED", @"restore": @"RESTORED"}[operation];
+        NSString *(^event)(NSDictionary *) = ^(NSDictionary *fields) {
+            NSMutableDictionary *all = [fields mutableCopy];
+            all[@"operation"] = operation;
+            return [[NSString alloc] initWithData:EventData(all) encoding:NSUTF8StringEncoding];
+        };
+        NSString *(^done)(NSString *, NSNumber *, NSString *) = ^(NSString *path, NSNumber *current, NSString *result) {
+            return event(@{@"type": @"file_done", @"current": current, @"total": @2,
+                @"row": @{@"input_path": path, @"status": result}});
+        };
+        NSString *tail = [ending isEqual:@"result"] ?
+            [done(second, @2, @"FAILED") stringByAppendingString:event(@{@"type": @"result", @"summary": @"fixture"})] :
+            [ending isEqual:@"fatal"] ? event(@{@"type": @"fatal_error", @"error": @"fixture"}) : @"";
+        [NSFileManager.defaultManager removeItemAtPath:release error:nil];
+        [[NSString stringWithFormat:@"cat >/dev/null\ncat <<'EVENT'\n%@EVENT\nwhile [ ! -e '%@' ]; do sleep 0.02; done\ncat <<'EVENT'\n%@EVENT\n%@",
+            done(first, @1, status), release, tail, [ending isEqual:@"crash"] ? @"kill -KILL $$\n" :
+                [ending isEqual:@"result"] ? @"exit 2\n" : @"exit 1\n"]
+            writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        DockDelegate *app = [DockDelegate new];
+        app.tile = [TestDockTile new];
+        app.dockProgress = DockProgress(app.tile, 0, 0);
+        app.progressBar = [NSProgressIndicator new];
+        app.progressBar.maxValue = 1;
+        app.progressBar.indeterminate = NO;
+        app.statusLabel = [NSTextField labelWithString:@""];
+        app.fileList = [@[[FileEntry withPath:first], [FileEntry withPath:second]] mutableCopy];
+        [app rebuildPathIndex];
+        app.script = script;
+        [app setBusy:YES];
+        [app launchWorkerWithRequest:@{@"operation": operation, @"paths": @[first, second]} python:@"/bin/sh"];
+        Check(WaitUntil(5, ^{ return (BOOL)(app.tile.contentView && app.tile.fraction == 0.5); }) &&
+            app.progressBar.doubleValue == 0.5,
+            [NSString stringWithFormat:@"%@ shows the window's progress on the Dock", operation]);
+        if ([ending isEqual:@"cancel"]) {
+            [app cancelTask:nil];
+        } else {
+            [NSFileManager.defaultManager createFileAtPath:release contents:nil attributes:nil];
+        }
+        WaitForWorker(app);
+        BOOL failed = [@[@"fatal", @"crash"] containsObject:ending];
+        Check(!app.tile.contentView, [NSString stringWithFormat:@"the Dock icon returns to normal after %@ (%@)", operation, ending]);
+        Check((app.presentedError != nil) == failed && !app.alertedWithProgress,
+            @"a failure alert, which can block, opens after the Dock icon is restored");
+    }
+
+    DockDelegate *unlaunched = [DockDelegate new];
+    unlaunched.tile = [TestDockTile new];
+    unlaunched.script = script;
+    unlaunched.dockProgress = DockProgress(unlaunched.tile, 0, 0);
+    [unlaunched setBusy:YES];
+    Check(WaitUntil(2, ^{ return (BOOL)(unlaunched.tile.contentView != nil); }), @"the Dock bar covers a slow start");
+    [unlaunched launchWorkerWithRequest:@{@"operation": @"normalize"}
+        python:[root stringByAppendingPathComponent:@"missing-python"]];
+    Check(WaitUntil(5, ^{ return (BOOL)!unlaunched.operationInProgress; }) && !unlaunched.tile.contentView,
+        @"the Dock icon returns to normal when the worker cannot start");
+}
+
 // A path keeps test preferences in the temporary folder. Removing a named domain
 // still leaves an empty file in the user's Preferences folder.
 static void TestTargets(NSString *root) {
@@ -1928,6 +2071,7 @@ int main(int argc, const char *argv[]) {
         NSString *root = [NSString stringWithUTF8String:argv[1]];
         Check([delayed respondsToSelector:@selector(showHelp:)], @"the Help menu has an implemented action");
         TestAlignmentGeometry();
+        TestDockProgress(root);
         TestWindowFrameRecords();
         TestWindowFrameGeometry();
         TestStreams(root);
