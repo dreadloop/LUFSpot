@@ -290,10 +290,10 @@ files beside the originals and replaces the originals with verified results. The
 service. Setup and build commands may contact package repositories for declared
 dependencies.
 
-## AI-assisted development
+## AI use
 
-AI coding tools helped write and review this project's code, tests, and
-documentation. dreadloop directs the work and is responsible for the result.
+This project was written entirely by AI. I made most of the product and design
+calls, but I haven't read or written a single line in this repo... except this one.
 
 ## License
 
