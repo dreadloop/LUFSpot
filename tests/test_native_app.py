@@ -27,7 +27,7 @@ def test_native_app_requests_review_and_large_table(tmp_path):
     root = Path(__file__).resolve().parents[1]
     binary = tmp_path / "lufspot-native-regressions"
     command = ["clang", "-mmacosx-version-min=14.0", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-O2"]
-    for framework in ("AppKit", "Foundation", "UniformTypeIdentifiers", "UserNotifications", "QuartzCore"):
+    for framework in ("AppKit", "AVFoundation", "Foundation", "UniformTypeIdentifiers", "UserNotifications", "QuartzCore"):
         command += ["-framework", framework]
     compiled = subprocess.run(command + [str(root / "tests/native_app_tests.m"), "-o", str(binary)], capture_output=True, text=True)
     assert compiled.returncode == 0, compiled.stderr

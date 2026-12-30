@@ -7,6 +7,9 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 ### Added
 
+- Hear a change before you normalize. Select a track and press Space or click the play
+  button to play it, then press the Left and Right Arrow keys to switch between **Before**
+  and **After** without losing your place. Playing never changes the file.
 - LUFSpot can be installed with Homebrew: `brew install --cask dreadloop/tap/lufspot`.
 
 ### Changed
