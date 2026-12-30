@@ -5,6 +5,10 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 ## Unreleased
 
+### Added
+
+- LUFSpot can be installed with Homebrew: `brew install --cask dreadloop/tap/lufspot`.
+
 ## 2.1.0
 
 ### Added

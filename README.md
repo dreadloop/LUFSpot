@@ -19,6 +19,14 @@ resulting files also work in other players.
 The download needs an Apple Silicon Mac with macOS 14 or newer. It includes Python and
 the audio tools, so there is nothing else to install. It has not been tested on macOS 14.
 
+To install with [Homebrew](https://brew.sh), run this command, then continue with step 3:
+
+```sh
+brew install --cask dreadloop/tap/lufspot
+```
+
+To install without Homebrew, start with step 1.
+
 1. Download `LUFSpot-<version>-macos-arm64.zip` and `SHA256SUMS` from the
    [latest release](https://github.com/dreadloop/LUFSpot/releases/latest) into the same
    folder. To verify the download, run this in that folder:
