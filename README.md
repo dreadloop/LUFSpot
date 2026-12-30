@@ -105,6 +105,16 @@ release.
 Before tagging, compare the README images with the release build and recapture any that
 no longer match, following the [capture notes](docs/images/CAPTURE.md).
 
+Right after publishing a release on GitHub, start the Homebrew tap's update:
+
+```sh
+gh workflow run update-casks.yml --repo dreadloop/homebrew-tap
+```
+
+It updates the cask, audits it, test-installs the app, and pushes the change to the
+tap. Confirm that the run succeeds. The tap also checks for new releases once a day, so
+a missed step delays the Homebrew update instead of losing it.
+
 To repeat packaging of an existing build without rebuilding, use
 `python3 -m app.package_release`. This refuses stale source companions.
 
