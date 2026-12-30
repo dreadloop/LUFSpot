@@ -261,7 +261,6 @@ def source_files(root: pathlib.Path) -> list[pathlib.Path]:
         "Makefile",
         "pyproject.toml",
         "requirements-runtime.txt",
-        "app/AppIcon.icon/Assets/Artwork.png",
         "setup.sh",
         ".gitignore",
         "docs/PERFORMANCE.md",

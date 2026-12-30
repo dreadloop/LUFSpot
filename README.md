@@ -118,8 +118,9 @@ a missed step delays the Homebrew update instead of losing it.
 To repeat packaging of an existing build without rebuilding, use
 `python3 -m app.package_release`. This refuses stale source companions.
 
-The icon source is `app/AppIcon.icon`, editable in Icon Composer. Its artwork has
-an opaque, full-bleed background; macOS supplies the icon shape and edge treatment.
+The icon source is `app/AppIcon.icon`, editable in Icon Composer. Its layers are flat SVG
+shapes, with colors for the default, dark, clear, and tinted appearances in `icon.json`.
+macOS supplies the icon shape, glass edges, and shadows.
 The build compiles both `Assets.car` and a legacy `AppIcon.icns` with Xcode's asset
 compiler. Keep both resources in the bundle.
 

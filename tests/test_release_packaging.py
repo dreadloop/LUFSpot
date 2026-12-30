@@ -119,7 +119,7 @@ def test_source_allowlist_excludes_local_audits_and_build_products(tmp_path):
         "app/LUFSpot",
         "tests/__pycache__/local.py",
         "app/main.m",
-        "app/AppIcon.icon/Assets/Artwork.png",
+        "app/AppIcon.icon/Assets/1-dial.svg",
         "app/AppIcon.icon/icon.json",
         "app/private-preview.png",
     ):
@@ -128,7 +128,7 @@ def test_source_allowlist_excludes_local_audits_and_build_products(tmp_path):
         path.touch()
     files = {p.relative_to(tmp_path).as_posix() for p in B.source_files(tmp_path)}
     assert "app/main.m" in files
-    assert "app/AppIcon.icon/Assets/Artwork.png" in files
+    assert "app/AppIcon.icon/Assets/1-dial.svg" in files
     assert "app/AppIcon.icon/icon.json" in files
     assert not files.intersection(
         {

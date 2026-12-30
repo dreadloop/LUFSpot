@@ -9,6 +9,11 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 - LUFSpot can be installed with Homebrew: `brew install --cask dreadloop/tap/lufspot`.
 
+### Changed
+
+- The app has a new icon: a loudness meter with its needle in the green. It adapts to the
+  default, dark, clear, and tinted icon styles in macOS.
+
 ## 2.1.0
 
 ### Added
