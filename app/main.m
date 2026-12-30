@@ -6,7 +6,7 @@
 //    * accepts file/folder drops both on the app icon (NSApplication openFiles:)
 //      and inside the window (ReviewModeView),
 //    * offers an "Add Files\u2026" action for files and folders,
-//    * lets the user analyze to preview changes, then normalize or restore files in place.
+//    * lets the user analyze to preview changes, hear them, then normalize or restore files in place.
 //
 //  The UI uses AppKit; the Python worker owns audio processing.
 //  Worker protocol v5 uses JSON stdin and JSON Lines stdout. Normal completion
@@ -14,6 +14,7 @@
 //  Finalization waits for exit and pipe EOFs, with bounded drain/kill deadlines.
 //
 #import <Cocoa/Cocoa.h>
+#import <AVFoundation/AVFoundation.h>
 #ifndef LUFSPOT_BUNDLED_RUNTIME
 #define LUFSPOT_BUNDLED_RUNTIME 0
 #endif
@@ -662,6 +663,28 @@ static void LUFSpotDrawStatusIndicator(NSColor *color, NSPoint center) {
 }
 @end
 
+// Marks the track in the player with a speaker at the end of its File cell.
+@interface NameCell : CenteredTextCell
+@property (nonatomic, assign) BOOL inPlayer;
+@end
+@implementation NameCell
+- (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView *)view {
+    if (self.inPlayer) {
+        NSColor *color = self.backgroundStyle == NSBackgroundStyleEmphasized ?
+            NSColor.alternateSelectedControlTextColor : NSColor.labelColor;
+        NSImage *speaker = [[NSImage imageWithSystemSymbolName:@"speaker.wave.2.fill" accessibilityDescription:nil]
+            imageWithSymbolConfiguration:[[NSImageSymbolConfiguration configurationWithPointSize:10
+                weight:NSFontWeightRegular] configurationByApplyingConfiguration:
+                [NSImageSymbolConfiguration configurationWithHierarchicalColor:color]]];
+        NSSize size = speaker.size;
+        frame.size.width -= size.width + 6;
+        [speaker drawInRect:NSMakeRect(NSMaxX(frame) + 4, round(NSMidY(frame) - size.height / 2), size.width, size.height)
+            fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    }
+    [super drawInteriorWithFrame:frame inView:view];
+}
+@end
+
 // The status color lives in the symbol, so the text keeps label colors and stays
 // readable in both appearances and on selected rows. The represented object is
 // @[status code, label, detail]; the string value stays plain for accessibility.
@@ -1129,11 +1152,345 @@ typedef NS_ENUM(NSInteger, LUFSpotWorkerOutcome) {
 
 @interface LUFSpotTableView : NSTableView
 @property (nonatomic, copy) NSMenu *(^rowMenu)(NSEvent *);
+// Returns YES for a key it handled. The table handles the rest.
+@property (nonatomic, copy) BOOL (^onKey)(NSEvent *);
 @end
 @implementation LUFSpotTableView
+- (void)keyDown:(NSEvent *)event {
+    if (!self.onKey || !self.onKey(event)) [super keyDown:event];
+}
 - (NSMenu *)menuForEvent:(NSEvent *)event {
     return self.rowMenu ? self.rowMenu(event) : [super menuForEvent:event];
 }
+@end
+
+// Reports clicks while it is disabled, so that they can be explained.
+@interface LUFSpotVersionControl : NSSegmentedControl
+@property (nonatomic, copy) void (^onDisabledClick)(void);
+@end
+@implementation LUFSpotVersionControl
+- (void)mouseDown:(NSEvent *)event {
+    if (self.enabled) [super mouseDown:event];
+    else if (self.onDisabledClick) self.onDisabledClick();
+}
+@end
+
+// Receives the keys that its focused control leaves unhandled.
+@interface LUFSpotPlayerRow : NSStackView
+@property (nonatomic, copy) BOOL (^onKey)(NSEvent *);
+@end
+@implementation LUFSpotPlayerRow
+- (void)keyDown:(NSEvent *)event {
+    if (!self.onKey || !self.onKey(event)) [super keyDown:event];
+}
+@end
+
+// ---------------------------------------------------------------------------
+#pragma mark - Playback
+// ---------------------------------------------------------------------------
+
+// Rows report gain as 1.5 dB per MP3 step. The audio changes by the exact step.
+static double LUFSpotExactGain(NSString *shownGain) {
+    return round(shownGain.doubleValue / 1.5) * 20 * log10(2) / 4;
+}
+
+static NSString *LUFSpotTimeText(NSTimeInterval seconds) {
+    long whole = (long)MAX(0, seconds);
+    return whole < 3600 ? [NSString stringWithFormat:@"%ld:%02ld", whole / 60, whole % 60] :
+        [NSString stringWithFormat:@"%ld:%02ld:%02ld", whole / 3600, whole / 60 % 60, whole % 60];
+}
+
+// Plays one file and never writes to it. MP3 gain only scales the decoded audio, so
+// applying a planned gain here sounds the same as the file it would produce.
+@interface LUFSpotPlayer : NSObject
+@property (nonatomic, readonly) BOOL playing;
+@property (nonatomic, readonly) NSTimeInterval duration;
+@property (nonatomic, assign) NSTimeInterval position;
+@property (nonatomic, assign) double gain; // In dB. Changes take effect during playback.
+@property (nonatomic, copy) void (^onPause)(void); // The end of the file, or a change of audio output.
+- (instancetype)initWithURL:(NSURL *)url error:(NSError **)error;
+- (BOOL)play:(NSError **)error;
+- (void)pause;
+- (AVAudioEngine *)newEngine;
+- (AVAudioPlayerNodeCompletionCallbackType)completionType;
+@end
+
+@interface LUFSpotPlayer ()
+@property (nonatomic, assign) BOOL playing;
+@property (nonatomic, strong) AVAudioFile *file;
+@property (nonatomic, strong) AVAudioEngine *engine;
+@property (nonatomic, strong) AVAudioPlayerNode *node;
+@property (nonatomic, copy) NSArray<AVAudioUnitEQ *> *gainUnits;
+@property (nonatomic, assign) AVAudioFramePosition startFrame;
+@property (nonatomic, assign) AVAudioFramePosition lastFrame; // The latest position read during playback.
+@property (nonatomic, assign) NSUInteger generation; // Identifies the latest scheduled audio.
+@end
+
+@implementation LUFSpotPlayer
+- (instancetype)initWithURL:(NSURL *)url error:(NSError **)error {
+    self = [super init];
+    if (!self) return nil;
+    _file = [[AVAudioFile alloc] initForReading:url error:error];
+    return _file.length > 0 ? self : nil;
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [_node stop];
+    [_engine stop];
+}
+
+- (AVAudioEngine *)newEngine { return [AVAudioEngine new]; }
+// Wait until the end has been heard, not only rendered, or slow outputs lose it.
+- (AVAudioPlayerNodeCompletionCallbackType)completionType { return AVAudioPlayerNodeCompletionDataPlayedBack; }
+
+- (void)buildEngine {
+    self.engine = [self newEngine];
+    self.node = [AVAudioPlayerNode new];
+    // One unit adds at most 24 dB, and a planned boost can reach 45 dB.
+    self.gainUnits = @[[[AVAudioUnitEQ alloc] initWithNumberOfBands:0], [[AVAudioUnitEQ alloc] initWithNumberOfBands:0]];
+    AVAudioFormat *format = self.file.processingFormat;
+    AVAudioNode *previous = self.node;
+    [self.engine attachNode:previous];
+    for (AVAudioUnitEQ *unit in self.gainUnits) {
+        [self.engine attachNode:unit];
+        [self.engine connect:previous to:unit format:format];
+        previous = unit;
+    }
+    [self.engine connect:previous to:self.engine.mainMixerNode format:format];
+    self.gain = _gain;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(outputChanged:)
+        name:AVAudioEngineConfigurationChangeNotification object:self.engine];
+}
+
+- (void)outputChanged:(NSNotification *)notification {
+    // Posted on an audio thread after the engine stopped. Pause, as unplugged
+    // headphones should not move the sound to the speakers.
+    AVAudioEngine *engine = notification.object;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (engine != self.engine) return;
+        BOOL wasPlaying = self.playing;
+        [self pause];
+        [NSNotificationCenter.defaultCenter removeObserver:self name:AVAudioEngineConfigurationChangeNotification object:engine];
+        self.engine = nil;
+        self.node = nil;
+        // Freeing the engine before its notification handler returns can deadlock.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ (void)engine; });
+        if (wasPlaying && self.onPause) self.onPause();
+    });
+}
+
+- (void)setGain:(double)gain {
+    _gain = gain;
+    for (AVAudioUnitEQ *unit in self.gainUnits)
+        unit.globalGain = (float)MAX(-96, MIN(24, gain / self.gainUnits.count));
+}
+
+- (NSTimeInterval)duration { return self.file.length / self.file.processingFormat.sampleRate; }
+
+- (AVAudioFramePosition)frame {
+    if (!self.playing) return self.startFrame;
+    AVAudioTime *rendered = self.node.lastRenderTime;
+    // Until the first render the time is invalid, and converting it raises an exception.
+    AVAudioTime *played = rendered.sampleTimeValid ? [self.node playerTimeForNodeTime:rendered] : nil;
+    // A change of audio output stops the engine, which then reports no time.
+    if (played.sampleTimeValid) self.lastFrame = MIN(self.file.length, self.startFrame + (AVAudioFramePosition)(
+        MAX(0, played.sampleTime) / played.sampleRate * self.file.processingFormat.sampleRate));
+    return self.lastFrame;
+}
+
+- (NSTimeInterval)position { return self.frame / self.file.processingFormat.sampleRate; }
+
+- (void)setPosition:(NSTimeInterval)position {
+    BOOL resume = self.playing;
+    [self pause];
+    self.startFrame = (AVAudioFramePosition)(MAX(0, MIN(position, self.duration)) * self.file.processingFormat.sampleRate);
+    // Seeking to the end finishes the track, as playing to the end does.
+    BOOL ended = self.startFrame >= self.file.length;
+    if (ended) self.startFrame = 0;
+    if (resume && (ended || ![self play:nil]) && self.onPause) self.onPause();
+}
+
+- (BOOL)play:(NSError **)error {
+    if (self.playing) return YES;
+    if (!self.engine) [self buildEngine];
+    if (!self.engine.isRunning && ![self.engine startAndReturnError:error]) return NO;
+    self.lastFrame = self.startFrame;
+    NSUInteger generation = ++self.generation;
+    __weak typeof(self) weakSelf = self;
+    [self.node scheduleSegment:self.file startingFrame:self.startFrame
+        frameCount:(AVAudioFrameCount)MIN(self.file.length - self.startFrame, UINT32_MAX) atTime:nil
+        completionCallbackType:self.completionType
+        completionHandler:^(AVAudioPlayerNodeCompletionCallbackType type) {
+            (void)type;
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf finishGeneration:generation]; });
+        }];
+    // The output can change after the engine starts. Playing a stopped engine raises.
+    @try {
+        [self.node play];
+    } @catch (NSException *exception) {
+        (void)exception;
+        [self.node stop];
+        return NO;
+    }
+    self.playing = YES;
+    return YES;
+}
+
+// Stopping a node also completes its segment, so ignore every segment but the latest.
+- (void)finishGeneration:(NSUInteger)generation {
+    if (generation != self.generation || !self.playing) return;
+    // A change of audio output also completes the segment, by stopping the engine.
+    BOOL ended = self.engine.isRunning;
+    [self pause];
+    if (ended) self.startFrame = 0;
+    if (self.onPause) self.onPause();
+}
+
+- (void)pause {
+    if (!self.playing) return;
+    self.startFrame = self.frame;
+    self.playing = NO;
+    self.generation++;
+    [self.node stop];
+    [self.engine pause];
+}
+@end
+
+// Peak levels for drawing a file, read in the background as the file decodes.
+@interface LUFSpotWaveform : NSObject
+@property (atomic, assign) BOOL cancelled;
+@property (nonatomic, readonly) NSUInteger count;
+@property (nonatomic, readonly) const float *peaks; // Main thread only.
+- (void)readURL:(NSURL *)url update:(void (^)(void))update;
+@end
+
+enum { LUFSpotWaveformPeaks = 600 };
+
+@implementation LUFSpotWaveform {
+    float _peaks[LUFSpotWaveformPeaks];
+}
+- (NSUInteger)count { return LUFSpotWaveformPeaks; }
+- (const float *)peaks { return _peaks; }
+
+- (void)readURL:(NSURL *)url update:(void (^)(void))update {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AVAudioFile *file = [[AVAudioFile alloc] initForReading:url error:nil];
+        AVAudioPCMBuffer *buffer = file ? [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat
+            frameCapacity:16384] : nil;
+        if (!buffer || file.length <= 0) return;
+        NSMutableData *data = [NSMutableData dataWithLength:LUFSpotWaveformPeaks * sizeof(float)];
+        float *peaks = data.mutableBytes;
+        void (^publish)(void) = ^{
+            NSData *copy = [data copy];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.cancelled) return;
+                memcpy(self->_peaks, copy.bytes, copy.length);
+                update();
+            });
+        };
+        NSUInteger index = 0, published = 0;
+        AVAudioFramePosition frame = 0;
+        while (!self.cancelled && [file readIntoBuffer:buffer error:nil] && buffer.frameLength) {
+            for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++, frame++) {
+                index = MIN((NSUInteger)(frame * LUFSpotWaveformPeaks / file.length), (NSUInteger)LUFSpotWaveformPeaks - 1);
+                for (AVAudioChannelCount channel = 0; channel < buffer.format.channelCount; channel++)
+                    peaks[index] = MAX(peaks[index], fabsf(buffer.floatChannelData[channel][i]));
+            }
+            if (index >= published + 30) {
+                published = index;
+                publish();
+            }
+        }
+        publish();
+    });
+}
+@end
+
+// Shows the level of the whole track at the gain being played. Click or drag to seek.
+@interface LUFSpotWaveformView : NSView
+@property (nonatomic, strong) LUFSpotWaveform *waveform;
+@property (nonatomic, assign) double gain; // In dB.
+@property (nonatomic, assign) NSTimeInterval duration;
+@property (nonatomic, assign) NSTimeInterval position;
+@property (nonatomic, assign) BOOL dragging;
+@property (nonatomic, copy) void (^onDrag)(void);
+@property (nonatomic, copy) void (^onSeek)(NSTimeInterval);
+@end
+
+@implementation LUFSpotWaveformView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.accessibilityElement = YES;
+        self.accessibilityRole = NSAccessibilitySliderRole;
+        self.accessibilityLabel = @"Playback position";
+    }
+    return self;
+}
+
+- (void)setWaveform:(LUFSpotWaveform *)waveform { _waveform = waveform; self.needsDisplay = YES; }
+- (void)setGain:(double)gain { if (_gain != gain) { _gain = gain; self.needsDisplay = YES; } }
+- (void)setPosition:(NSTimeInterval)position { if (_position != position) { _position = position; self.needsDisplay = YES; } }
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    const CGFloat bar = 2, pitch = 3;
+    CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds);
+    NSUInteger bars = (NSUInteger)MAX(0, floor((width + pitch - bar) / pitch));
+    if (!bars) return;
+    double scale = pow(10, self.gain / 20), played = self.duration > 0 ? self.position / self.duration : 0;
+    NSUInteger count = self.waveform.count;
+    for (NSUInteger i = 0; i < bars; i++) {
+        float peak = 0;
+        for (NSUInteger j = i * count / bars; j < MAX((i + 1) * count / bars, i * count / bars + 1) && j < count; j++)
+            peak = MAX(peak, self.waveform.peaks[j]);
+        CGFloat level = MAX(1, MIN(1, peak * scale) * height);
+        [(double)i / bars < played ? NSColor.labelColor : NSColor.secondaryLabelColor setFill];
+        NSRectFillUsingOperation(NSMakeRect(i * pitch, (height - level) / 2, bar, level), NSCompositingOperationSourceOver);
+    }
+    [NSColor.labelColor setFill];
+    NSRectFillUsingOperation(NSMakeRect(MIN(round(played * width), width - 1), 0, 1, height), NSCompositingOperationSourceOver);
+}
+
+- (void)seekTo:(NSTimeInterval)position {
+    self.position = MAX(0, MIN(position, self.duration));
+    if (self.onSeek) self.onSeek(self.position);
+    NSAccessibilityPostNotification(self, NSAccessibilityValueChangedNotification);
+}
+
+- (void)trackMouse:(NSEvent *)event {
+    CGFloat x = [self convertPoint:event.locationInWindow fromView:nil].x;
+    self.position = MAX(0, MIN(1, x / MAX(1, NSWidth(self.bounds)))) * self.duration;
+    if (self.onDrag) self.onDrag();
+}
+- (void)mouseDown:(NSEvent *)event { self.dragging = YES; [self trackMouse:event]; }
+- (void)mouseDragged:(NSEvent *)event { if (self.dragging) [self trackMouse:event]; }
+- (void)mouseUp:(NSEvent *)event {
+    if (!self.dragging) return;
+    [self trackMouse:event];
+    self.dragging = NO;
+    [self seekTo:self.position];
+}
+
+// Take focus only from keyboard navigation, so a click leaves the list's keys working.
+- (BOOL)acceptsFirstResponder {
+    return NSApp.isFullKeyboardAccessEnabled && NSApp.currentEvent.type != NSEventTypeLeftMouseDown;
+}
+- (NSRect)focusRingMaskBounds { return self.bounds; }
+- (void)drawFocusRingMask { NSRectFill(self.bounds); }
+- (void)keyDown:(NSEvent *)event {
+    unichar key = event.charactersIgnoringModifiers.length ? [event.charactersIgnoringModifiers characterAtIndex:0] : 0;
+    if (key == NSLeftArrowFunctionKey) [self accessibilityPerformDecrement];
+    else if (key == NSRightArrowFunctionKey) [self accessibilityPerformIncrement];
+    else [super keyDown:event];
+}
+
+- (id)accessibilityValue {
+    return [NSString stringWithFormat:@"%@ of %@", LUFSpotTimeText(self.position), LUFSpotTimeText(self.duration)];
+}
+- (BOOL)accessibilityPerformIncrement { [self seekTo:self.position + 5]; return YES; }
+- (BOOL)accessibilityPerformDecrement { [self seekTo:self.position - 5]; return YES; }
 @end
 
 // ---------------------------------------------------------------------------
@@ -1272,6 +1629,29 @@ typedef NS_ENUM(NSInteger, LUFSpotWorkerOutcome) {
 @property (nonatomic, strong) LUFSpotDockProgress *dockProgress; // Mirrors progressBar.
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSStackView *statusRow;
+
+// The player takes the status row's place while a track is loaded in it.
+@property (nonatomic, strong) LUFSpotPlayerRow *playerRow;
+@property (nonatomic, strong) NSButton *playBtn;
+@property (nonatomic, strong) NSButton *openPlayerBtn; // In the status row, where playBtn appears once the player opens.
+@property (nonatomic, strong) NSButton *closePlayerBtn;
+@property (nonatomic, strong) NSTextField *playerNameLabel;
+@property (nonatomic, strong) LUFSpotWaveformView *waveformView;
+@property (nonatomic, strong) NSTextField *playerTimeLabel;
+@property (nonatomic, strong) NSLayoutConstraint *playerTimeWidth;
+@property (nonatomic, strong) LUFSpotVersionControl *versionControl;
+@property (nonatomic, strong) NSPopover *versionHint; // Before, After
+@property (nonatomic, strong) NSTextField *playerLevelLabel;
+@property (nonatomic, strong) LUFSpotPlayer *player;
+@property (nonatomic, strong) FileEntry *playerEntry;
+@property (nonatomic, assign) BOOL prefersAfter; // Carries over from track to track.
+@property (nonatomic, strong) NSTimer *playerTimer;
+@property (nonatomic, assign) BOOL reloadingList;
+@property (nonatomic, assign) BOOL replacingFiles; // Normalizing or restoring.
+@property (nonatomic, copy) NSString *analysisProgress; // Nil unless an analysis is running.
+@property (nonatomic, copy) NSSet<NSString *> *analysisPaths;
+@property (nonatomic, copy) NSString *typedPrefix;
+@property (nonatomic, assign) NSTimeInterval typedTime;
 
 // Main-window normalization target
 @property (nonatomic, strong) NSTextField *targetField;
@@ -1429,6 +1809,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (void)updateNormalizationControls {
+    self.openPlayerBtn.enabled = !self.replacingFiles && self.tableView.numberOfSelectedRows > 0;
+    self.openPlayerBtn.toolTip = self.tableView.numberOfSelectedRows > 0 ? @"Play (Space)" : @"Select a track to play.";
     if (self.operationInProgress) {
         self.applyBtn.enabled = NO;
         self.applySelectedBtn.enabled = NO;
@@ -1456,6 +1838,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
     (void)notification;
     [self updateNormalizationControls];
+    if (!self.reloadingList) [self refreshPlayer];
 }
 
 - (BOOL)commitTargetInput {
@@ -1704,6 +2087,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     // normalizes all. Menu items repeat only shortcuts that need a modifier.
     [fileMenu addItemWithTitle:@"Remove from List" action:@selector(removeSelected:) keyEquivalent:@""];
     [fileMenu addItem:[NSMenuItem separatorItem]];
+    [fileMenu addItemWithTitle:@"Play" action:@selector(togglePlayback:) keyEquivalent:@""];
+    [fileMenu addItem:[NSMenuItem separatorItem]];
     [fileMenu addItemWithTitle:@"Analyze Selected" action:@selector(performDryRunSelected:) keyEquivalent:@""];
     [fileMenu addItemWithTitle:@"Analyze All" action:@selector(performDryRun:) keyEquivalent:@"r"];
     [fileMenu addItemWithTitle:@"Normalize Selected" action:@selector(performApplySelected:) keyEquivalent:@""];
@@ -1849,6 +2234,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     NSArray<NSArray<NSString *> *> *steps = @[
         @[@"plus.circle", @"Add", @"Add MP3 files or folders."],
         @[@"waveform", @"Analyze", @"Analyze All or Analyze Selected previews the gain changes."],
+        @[@"speaker.wave.2", @"Listen", (@"Press Space to play the selected track. Press the Left and Right "
+            "Arrow keys to switch between Before and After.")],
         @[@"checkmark.circle", @"Normalize", (@"Normalize All or Normalize Selected replaces your original files "
             "once their new versions pass verification. LUFSpot does not keep backup copies.")],
         @[@"arrow.uturn.backward.circle", @"Restore", (@"To undo a change, select a track and choose "
@@ -2072,6 +2459,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     ((LUFSpotTableView *)self.tableView).rowMenu = ^NSMenu *(NSEvent *event) {
         return [menuOwner tableView:menuOwner.tableView menuForEvent:event];
     };
+    ((LUFSpotTableView *)self.tableView).onKey = ^BOOL(NSEvent *event) { return [menuOwner handleListKey:event]; };
+    self.tableView.target = self;
+    self.tableView.doubleAction = @selector(playClickedRow:);
     // -fitStatusColumn sizes Status to its content or the remaining width.
     self.tableView.columnAutoresizingStyle = NSTableViewNoColumnAutoresizing;
     // The scroll view owns the document view's frame. Autoresizing-mask
@@ -2079,7 +2469,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSTableColumn *colName = [self addColumn:@"name" title:@"File" numeric:NO
-        cell:[[CenteredTextCell alloc] initTextCell:@""]];
+        cell:[[NameCell alloc] initTextCell:@""]];
     [colName.dataCell setLineBreakMode:NSLineBreakByTruncatingMiddle];
     colName.width = 175;
     colName.minWidth = 120;
@@ -2116,7 +2506,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [weakSelf addFiles:paths];
     };
 
-    // Status row: run summary, then progress, then the selection.
+    // Status row: Play, run summary, then progress, then the selection.
     self.statusLabel = [NSTextField labelWithString:@""];
     self.statusLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
     self.statusLabel.textColor = NSColor.secondaryLabelColor;
@@ -2141,12 +2531,17 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.selectionLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
     self.selectionLabel.textColor = NSColor.secondaryLabelColor;
 
-    self.statusRow = [NSStackView stackViewWithViews:@[self.statusLabel, self.progressBar, self.selectionLabel]];
+    self.openPlayerBtn = [self playerButton:@"play.fill" label:@"Play" action:@selector(togglePlayback:)];
+    self.openPlayerBtn.enabled = NO;
+
+    self.statusRow = [NSStackView stackViewWithViews:@[self.openPlayerBtn, self.statusLabel, self.progressBar, self.selectionLabel]];
     self.statusRow.distribution = NSStackViewDistributionFill;
     self.statusRow.spacing = 12;
-    self.statusRow.edgeInsets = NSEdgeInsetsMake(0, 2, 0, 2);
+    [self.statusRow setCustomSpacing:8 afterView:self.openPlayerBtn];
+    self.statusRow.edgeInsets = NSEdgeInsetsMake(0, 0, 0, 2);
     self.statusRow.translatesAutoresizingMaskIntoConstraints = NO;
     [self.reviewModeView addSubview:self.statusRow];
+    [self buildPlayerRow];
 
     // Bottom row: list tools on the left, batch actions on the right.
     self.addMoreBtn = [self iconButton:@"plus" label:@"Add Files"
@@ -2199,6 +2594,80 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     [NSApp activate];
 }
 
+- (NSButton *)playerButton:(NSString *)symbol label:(NSString *)label action:(SEL)action {
+    NSButton *button = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol
+        accessibilityDescription:label] target:self action:action];
+    button.bezelStyle = NSBezelStyleAccessoryBarAction;
+    button.showsBorderOnlyWhileMouseInside = YES;
+    button.controlSize = NSControlSizeSmall;
+    button.accessibilityLabel = label;
+    button.toolTip = label;
+    [button.widthAnchor constraintEqualToConstant:26].active = YES;
+    return button;
+}
+
+- (void)buildPlayerRow {
+    NSFont *font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    self.playBtn = [self playerButton:@"play.fill" label:@"Play" action:@selector(togglePlayback:)];
+    self.closePlayerBtn = [self playerButton:@"xmark" label:@"Close Player" action:@selector(closePlayer:)];
+    self.closePlayerBtn.toolTip = @"Close Player (Escape)";
+    self.playerNameLabel = [NSTextField labelWithString:@""];
+    self.playerTimeLabel = [NSTextField labelWithString:@""];
+    self.playerLevelLabel = [NSTextField labelWithString:@""];
+    for (NSTextField *label in @[self.playerNameLabel, self.playerTimeLabel, self.playerLevelLabel]) label.font = font;
+    self.playerNameLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.playerTimeLabel.textColor = NSColor.secondaryLabelColor;
+    self.playerTimeLabel.alignment = NSTextAlignmentRight;
+    self.playerLevelLabel.alignment = NSTextAlignmentRight;
+    self.playerLevelLabel.accessibilityLabel = @"Loudness";
+
+    self.waveformView = [[LUFSpotWaveformView alloc] initWithFrame:NSZeroRect];
+    [self.waveformView setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    __weak typeof(self) weakSelf = self;
+    self.waveformView.onDrag = ^{ [weakSelf updatePlayerProgress]; };
+    self.waveformView.onSeek = ^(NSTimeInterval position) {
+        weakSelf.player.position = position;
+        [weakSelf updatePlayerProgress];
+    };
+
+    self.versionControl = [LUFSpotVersionControl segmentedControlWithLabels:@[@"Before", @"After"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(versionChanged:)];
+    self.versionControl.controlSize = NSControlSizeSmall;
+    self.versionControl.font = [NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeSmall]];
+    self.versionControl.accessibilityLabel = @"Version to play";
+    self.versionControl.onDisabledClick = ^{ [weakSelf showVersionHint]; };
+
+    self.playerRow = [LUFSpotPlayerRow stackViewWithViews:@[self.playBtn, self.playerNameLabel, self.waveformView,
+        self.playerTimeLabel, self.versionControl, self.playerLevelLabel, self.closePlayerBtn]];
+    self.playerRow.onKey = ^BOOL(NSEvent *event) {
+        weakSelf.typedPrefix = @""; // Only the list selects by name.
+        return [weakSelf handleListKey:event];
+    };
+    self.playerRow.distribution = NSStackViewDistributionFill;
+    self.playerRow.spacing = 8;
+    self.playerRow.hidden = YES;
+    self.playerRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.reviewModeView addSubview:self.playerRow];
+
+    self.playerTimeWidth = [self.playerTimeLabel.widthAnchor constraintEqualToConstant:0];
+    [NSLayoutConstraint activateConstraints:@[
+        self.playerTimeWidth,
+        [self.playerNameLabel.widthAnchor constraintLessThanOrEqualToConstant:130],
+        [self.playerLevelLabel.widthAnchor constraintEqualToConstant:
+            [self widthOfPlayerText:@"\u221299.9 LUFS"]],
+        [self.waveformView.heightAnchor constraintEqualToConstant:22],
+        [self.waveformView.widthAnchor constraintGreaterThanOrEqualToConstant:80],
+        [self.playerRow.leadingAnchor constraintEqualToAnchor:self.statusRow.leadingAnchor],
+        [self.playerRow.trailingAnchor constraintEqualToAnchor:self.statusRow.trailingAnchor],
+        [self.playerRow.topAnchor constraintEqualToAnchor:self.statusRow.topAnchor],
+        [self.playerRow.bottomAnchor constraintEqualToAnchor:self.statusRow.bottomAnchor],
+    ]];
+}
+
+- (CGFloat)widthOfPlayerText:(NSString *)text {
+    return ceil([text sizeWithAttributes:@{NSFontAttributeName: self.playerTimeLabel.font}].width) + 5;
+}
+
 - (void)applyLayoutConstraints:(NSView *)content {
     ReviewModeView *view = self.reviewModeView;
     DropOverlayView *overlay = view.dropOverlay;
@@ -2247,8 +2716,13 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [button.centerYAnchor constraintEqualToAnchor:self.applyBtn.centerYAnchor].active = YES;
     }
 
-    // Focus moves from the list through its tools, then the Selected and All actions.
-    self.tableView.nextKeyView = self.addMoreBtn;
+    // Focus moves from the list through the player when it is open, then the list tools, then the Selected and All actions.
+    self.tableView.nextKeyView = self.openPlayerBtn;
+    self.openPlayerBtn.nextKeyView = self.playBtn;
+    self.playBtn.nextKeyView = self.waveformView;
+    self.waveformView.nextKeyView = self.versionControl;
+    self.versionControl.nextKeyView = self.closePlayerBtn;
+    self.closePlayerBtn.nextKeyView = self.addMoreBtn;
     self.addMoreBtn.nextKeyView = self.removeBtn;
     self.removeBtn.nextKeyView = self.settingsBtn;
     self.settingsBtn.nextKeyView = self.dryRunSelectedBtn;
@@ -2267,9 +2741,15 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 // ---------------------------------------------------------------------------
 
 - (void)switchToReviewMode {
-    [self.window setTitle:[NSString stringWithFormat:@"LUFSpot — %@", LUFSpotFileCount(self.fileList.count)]];
     [self updateFilteredFileList];
     [self updateOverlayVisibility];
+}
+
+// The player covers the progress of an analysis, so the title shows it instead.
+- (void)updateWindowTitle {
+    NSString *detail = self.playerEntry && self.analysisProgress ? self.analysisProgress :
+        self.fileList.count ? LUFSpotFileCount(self.fileList.count) : nil;
+    self.window.title = detail ? [@"LUFSpot \u2014 " stringByAppendingString:detail] : @"LUFSpot";
 }
 
 // Toggles the drop overlay: shown as the persistent empty-state when the list
@@ -2281,7 +2761,269 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     self.reviewModeView.dropOverlay.hidden = empty ? NO : YES;
     // The empty state explains itself; filtering and summaries need files.
     self.filterControl.hidden = empty;
-    self.statusRow.hidden = empty;
+    self.statusRow.hidden = empty || self.playerEntry;
+    [self updateWindowTitle];
+}
+
+// ---------------------------------------------------------------------------
+#pragma mark - Player
+// ---------------------------------------------------------------------------
+
+- (LUFSpotPlayer *)newPlayerWithURL:(NSURL *)url error:(NSError **)error {
+    return [[LUFSpotPlayer alloc] initWithURL:url error:error];
+}
+
+// The gain, in dB, that normalizing would apply. Zero when there is no planned change to hear.
+- (double)plannedGainOfEntry:(FileEntry *)entry {
+    return [self isReadyEntry:entry] ? LUFSpotExactGain(entry.gain) : 0;
+}
+
+- (NSString *)versionHintForEntry:(FileEntry *)entry {
+    if ([self.analysisPaths containsObject:entry.path] && !self.worker.statuses[entry.path])
+        return @"This track is being analyzed.";
+    NSArray *unchanged = @[@"NORMAL", @"ALREADY_NORMAL", @"CAP_NORMAL", @"ALREADY_CAP_NORMAL", @"NORMALIZED", @"CAP_NORMALIZED"];
+    return [unchanged containsObject:entry.status] ? @"Normalizing won\u2019t change this track." :
+        @"Analyze this track to hear After.";
+}
+
+- (void)closeVersionHint {
+    [self.versionHint close];
+    self.versionHint = nil; // A closing popover still counts as shown until its animation ends.
+}
+
+// Explains why Before and After are unavailable, when someone tries to use them.
+- (void)showVersionHint {
+    NSString *hint = [self versionHintForEntry:self.playerEntry];
+    [self closeVersionHint];
+    NSTextField *label = [NSTextField labelWithString:hint];
+    label.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize + 1];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    NSViewController *controller = [NSViewController new];
+    controller.view = [NSView new];
+    [controller.view addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:controller.view.leadingAnchor constant:12],
+        [label.trailingAnchor constraintEqualToAnchor:controller.view.trailingAnchor constant:-12],
+        [label.topAnchor constraintEqualToAnchor:controller.view.topAnchor constant:8],
+        [label.bottomAnchor constraintEqualToAnchor:controller.view.bottomAnchor constant:-8],
+    ]];
+    self.versionHint = [NSPopover new];
+    self.versionHint.behavior = NSPopoverBehaviorTransient;
+    self.versionHint.contentViewController = controller;
+    [self.versionHint showRelativeToRect:self.versionControl.bounds ofView:self.versionControl preferredEdge:NSRectEdgeMinY];
+    NSAccessibilityPostNotificationWithUserInfo(self.window, NSAccessibilityAnnouncementRequestedNotification,
+        @{NSAccessibilityAnnouncementKey: hint, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityHigh)});
+}
+
+- (BOOL)handleListKey:(NSEvent *)event {
+    NSString *characters = event.charactersIgnoringModifiers;
+    NSEventModifierFlags modifiers = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+        NSEventModifierFlagControl | NSEventModifierFlagShift);
+    unichar key = characters.length ? [characters characterAtIndex:0] : 0;
+    BOOL hintShown = self.versionHint.shown;
+    if (event.isARepeat && hintShown) return YES;
+    [self closeVersionHint];
+    if (event.timestamp - self.typedTime > 1) self.typedPrefix = @"";
+    if (key == ' ' && !modifiers) {
+        // The list selects a track as its name is typed, and names contain spaces.
+        NSString *typed = [self.typedPrefix stringByAppendingString:@" "];
+        if (self.typedPrefix.length) for (FileEntry *entry in self.filteredFileList) {
+            if ([entry.name rangeOfString:typed options:NSCaseInsensitiveSearch | NSAnchoredSearch].location == NSNotFound) continue;
+            self.typedPrefix = typed;
+            self.typedTime = event.timestamp;
+            return NO;
+        }
+        self.typedPrefix = @"";
+        if (![self canTogglePlayback]) return NO;
+        if (!event.isARepeat) [self togglePlayback:nil];
+        return YES;
+    }
+    if (!(modifiers & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) && key > ' ' && key < NSUpArrowFunctionKey &&
+        key != NSDeleteCharacter) {
+        self.typedPrefix = [self.typedPrefix ?: @"" stringByAppendingString:event.characters ?: @""];
+        self.typedTime = event.timestamp;
+        return NO;
+    }
+    self.typedPrefix = @"";
+    if (self.playerEntry && !modifiers) {
+        if (key == NSLeftArrowFunctionKey || key == NSRightArrowFunctionKey) {
+            [self playAfter:key == NSRightArrowFunctionKey];
+            return YES;
+        }
+        if (key == '\x1b') {
+            if (!hintShown) [self closePlayer:nil];
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)canTogglePlayback {
+    return !self.replacingFiles && !self.window.attachedSheet &&
+        (self.playerEntry || self.tableView.numberOfSelectedRows > 0);
+}
+
+// The row menu acts on the clicked track. Other commands act on the track in the player,
+// then on the most recently selected one.
+- (FileEntry *)entryToPlay:(id)sender {
+    if ([sender isKindOfClass:NSMenuItem.class] && [sender representedObject]) return [sender representedObject];
+    NSInteger row = self.tableView.selectedRow;
+    return self.playerEntry ?: (row >= 0 ? self.filteredFileList[(NSUInteger)row] : nil);
+}
+
+- (void)togglePlayback:(id)sender {
+    if (![self canTogglePlayback]) return;
+    FileEntry *entry = [self entryToPlay:sender];
+    if (self.player.playing && entry == self.playerEntry) {
+        [self.player pause];
+        [self refreshPlayer];
+        return;
+    }
+    if (entry) [self playEntry:entry];
+}
+
+- (void)playClickedRow:(id)sender {
+    (void)sender;
+    NSInteger row = self.tableView.clickedRow;
+    if (row < 0 || row >= (NSInteger)self.filteredFileList.count || ![self canTogglePlayback]) return;
+    FileEntry *entry = self.filteredFileList[(NSUInteger)row];
+    if (entry == self.playerEntry) self.player.position = 0;
+    [self playEntry:entry];
+}
+
+- (void)playEntry:(FileEntry *)entry {
+    // A double-click with Command held deselects the track it clicks.
+    if (![[self selectedInputPaths] containsObject:entry.path]) return;
+    NSError *error = nil;
+    if (self.playerEntry != entry) {
+        [self closePlayer:nil];
+        NSURL *url = [NSURL fileURLWithPath:entry.path];
+        LUFSpotPlayer *player = [self newPlayerWithURL:url error:&error];
+        if (!player) {
+            [self alertWithTitle:[NSString stringWithFormat:@"\u201c%@\u201d can\u2019t be played", entry.name]
+                message:@"The file may be missing or damaged." style:NSAlertStyleWarning];
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        player.onPause = ^{ [weakSelf refreshPlayer]; };
+        self.player = player;
+        self.playerEntry = entry;
+        self.playerNameLabel.stringValue = entry.name;
+        self.playerNameLabel.toolTip = entry.name;
+        self.playerTimeLabel.toolTip = [@"Length: " stringByAppendingString:LUFSpotTimeText(player.duration)];
+        self.playerTimeWidth.constant = [self widthOfPlayerText:LUFSpotTimeText(player.duration)];
+        self.waveformView.duration = player.duration;
+        LUFSpotWaveform *waveform = [LUFSpotWaveform new];
+        self.waveformView.waveform = waveform;
+        __weak LUFSpotWaveformView *view = self.waveformView;
+        [waveform readURL:url update:^{ view.needsDisplay = YES; }];
+        BOOL focused = self.window.firstResponder == self.openPlayerBtn;
+        [self refreshPlayer];
+        if (focused) [self.window makeFirstResponder:self.playBtn];
+        [self updateOverlayVisibility];
+        [self redrawNameOfEntry:entry];
+    }
+    if (![self.player play:&error]) {
+        [self closePlayer:nil];
+        [self alertWithTitle:@"Playback couldn\u2019t start"
+            message:@"Check the sound output in System Settings, then try again." style:NSAlertStyleWarning];
+        return;
+    }
+    [self refreshPlayer];
+}
+
+- (void)closePlayer:(id)sender {
+    (void)sender;
+    FileEntry *entry = self.playerEntry;
+    if (!entry) return;
+    NSResponder *focused = self.window.firstResponder;
+    if ([focused isKindOfClass:NSView.class] && [(NSView *)focused isDescendantOf:self.playerRow])
+        [self.window makeFirstResponder:self.tableView];
+    [self closeVersionHint];
+    [self.player pause];
+    self.player = nil;
+    self.playerEntry = nil;
+    self.waveformView.waveform.cancelled = YES;
+    self.waveformView.waveform = nil;
+    self.waveformView.dragging = NO;
+    [self refreshPlayer];
+    [self updateOverlayVisibility];
+    [self redrawNameOfEntry:entry];
+}
+
+- (void)redrawNameOfEntry:(FileEntry *)entry {
+    NSNumber *row = self.filteredPathIndex[entry.path];
+    if (row && row.integerValue < self.tableView.numberOfRows)
+        [self.tableView setNeedsDisplayInRect:[self.tableView frameOfCellAtColumn:
+            [self.tableView columnWithIdentifier:@"name"] row:row.integerValue]];
+}
+
+- (void)versionChanged:(id)sender {
+    (void)sender;
+    [self playAfter:self.versionControl.selectedSegment == 1];
+}
+
+- (void)playAfter:(BOOL)after {
+    if (![self plannedGainOfEntry:self.playerEntry]) {
+        [self showVersionHint];
+        return;
+    }
+    self.prefersAfter = after;
+    [self refreshPlayer];
+}
+
+// Matches the player to the list: the track in it is always a selected one.
+- (void)refreshPlayer {
+    self.playerRow.hidden = !self.playerEntry;
+    if (!self.playerEntry) {
+        [self.playerTimer invalidate];
+        self.playerTimer = nil;
+        return;
+    }
+    if (![[self selectedInputPaths] containsObject:self.playerEntry.path]) {
+        [self closePlayer:nil];
+        return;
+    }
+    double planned = [self plannedGainOfEntry:self.playerEntry];
+    self.player.gain = self.waveformView.gain = self.prefersAfter ? planned : 0;
+    self.versionControl.enabled = planned != 0;
+    self.versionControl.selectedSegment = !planned ? -1 : self.prefersAfter ? 1 : 0;
+    NSString *hint = planned ? nil : [self versionHintForEntry:self.playerEntry];
+    [self.versionControl setToolTip:hint ?: @"Before (Left Arrow)" forSegment:0];
+    [self.versionControl setToolTip:hint ?: @"After (Right Arrow)" forSegment:1];
+    self.versionControl.accessibilityHelp = hint;
+    // The placeholder has no minus sign, which would look like part of a reading.
+    BOOL measured = self.playerEntry.lufs.length > 0;
+    self.playerLevelLabel.stringValue = measured ? LUFSpotDisplayNumber([NSString
+        stringWithFormat:@"%.1f LUFS", self.playerEntry.lufs.doubleValue + self.player.gain]) : @"__._ LUFS";
+    self.playerLevelLabel.textColor = measured ? NSColor.labelColor : NSColor.tertiaryLabelColor;
+    self.playerLevelLabel.cell.accessibilityValue = measured ? self.playerLevelLabel.stringValue : @"Not measured";
+
+    NSString *action = self.player.playing ? @"Pause" : @"Play";
+    self.playBtn.image = [NSImage imageWithSystemSymbolName:self.player.playing ? @"pause.fill" : @"play.fill"
+        accessibilityDescription:action];
+    self.playBtn.accessibilityLabel = action;
+    self.playBtn.toolTip = [action stringByAppendingString:@" (Space)"];
+    if (!self.playerTimer) {
+        __weak typeof(self) weakSelf = self;
+        self.playerTimer = [NSTimer timerWithTimeInterval:1.0 / 30 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            [weakSelf updatePlayerProgress];
+        }];
+        [NSRunLoop.mainRunLoop addTimer:self.playerTimer forMode:NSRunLoopCommonModes];
+    }
+    [self updatePlayerProgress];
+}
+
+- (void)updatePlayerProgress {
+    LUFSpotWaveformView *view = self.waveformView;
+    if (!view.dragging) view.position = self.player.position;
+    NSString *time = LUFSpotTimeText(view.position);
+    if (![time isEqualToString:self.playerTimeLabel.stringValue]) self.playerTimeLabel.stringValue = time;
+    if (!self.player.playing && !view.dragging) {
+        [self.playerTimer invalidate];
+        self.playerTimer = nil;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2473,6 +3215,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         return !self.operationInProgress && !self.window.attachedSheet &&
             [self restorableSelectedPaths].count > 0;
     if (item.action == @selector(addMoreFiles:)) return !self.operationInProgress;
+    if (item.action == @selector(togglePlayback:)) {
+        item.title = self.player.playing && [self entryToPlay:item] == self.playerEntry ? @"Pause" : @"Play";
+        return [self canTogglePlayback];
+    }
     // List and batch commands mirror their buttons, and wait while a sheet is open.
     NSDictionary<NSString *, NSButton *> *buttons = @{
         NSStringFromSelector(@selector(removeSelected:)): self.removeBtn,
@@ -2538,12 +3284,11 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
     if (self.fileList.count == 0) {
         self.targetPreviewStale = NO;
-        [self.window setTitle:@"LUFSpot"];
         [self updateOverlayVisibility];
         [self updateStatusForCount];
     } else {
         [self updateStatusForCount];
-        [self.window setTitle:[NSString stringWithFormat:@"LUFSpot — %@", LUFSpotFileCount(self.fileList.count)]];
+        [self updateWindowTitle];
     }
     [self updateTargetValidation];
 }
@@ -2600,6 +3345,12 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 
 - (void)setBusy:(BOOL)busy {
     self.operationInProgress = busy;
+    if (!busy) {
+        self.replacingFiles = NO;
+        self.analysisProgress = nil;
+        self.analysisPaths = nil;
+    }
+    [self updateWindowTitle];
     if (busy) [self updateNormalizationControls];
     self.targetField.enabled = !busy;
     self.reviewModeView.acceptsImports = !busy;
@@ -2623,6 +3374,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [self.addMoreBtn setEnabled:YES];
         [self updateTargetValidation];
     }
+    // The reason that Before and After are unavailable depends on the run.
+    [self closeVersionHint];
+    [self refreshPlayer];
 }
 
 - (void)cancelTask:(id)sender {
@@ -2702,8 +3456,11 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     unsigned long shownTotal = total.unsignedIntegerValue;
 
     // Update the progress label.
-    self.statusLabel.stringValue = [NSString stringWithFormat:@"%@ %lu of %lu: %@",
-        self.worker.analyzing ? @"Analyzed" : @"Processed", shownCurrent, shownTotal, fileName];
+    NSString *progress = [NSString stringWithFormat:@"%@ %lu of %lu",
+        self.worker.analyzing ? @"Analyzed" : @"Processed", shownCurrent, shownTotal];
+    if (self.worker.analyzing) self.analysisProgress = progress;
+    [self updateWindowTitle];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"%@: %@", progress, fileName];
     self.statusLabel.toolTip = self.statusLabel.stringValue;
 
     // Update the determinate progress bar with smooth animation.
@@ -2727,6 +3484,7 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     FileEntry *e = self.fileList[i];
     e.processing = NO;
 
+    BOOL comparable = [self plannedGainOfEntry:e] != 0;
     if (self.worker.analyzing) {
         // Keep completed previews usable after a later failure or cancellation.
         // READY/CAP_READY, not this batch-state flag, determines eligibility.
@@ -2768,6 +3526,13 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
     // A failed row reports no availability, so leave the command usable.
     e.nothingToRestore = ![row[@"can_restore"] boolValue] && ![e.status isEqualToString:@"FAILED"];
+
+    if (e == self.playerEntry) {
+        // Only a choice of version changes the sound of a playing track.
+        if (!comparable) self.prefersAfter = NO;
+        [self closeVersionHint];
+        [self refreshPlayer];
+    }
 
     NSNumber *filteredIndex = self.filteredPathIndex[e.path];
     if (filteredIndex) {
@@ -2921,6 +3686,8 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         (void)stop;
         self.filteredPathIndex[entry.path] = @(index);
     }];
+    // A shorter list drops the selection until it is restored below.
+    self.reloadingList = YES;
     [self.tableView reloadData];
     NSMutableIndexSet *selection = [NSMutableIndexSet indexSet];
     [self.filteredFileList enumerateObjectsUsingBlock:^(FileEntry *entry, NSUInteger index, BOOL *stop) {
@@ -2928,8 +3695,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         if ([selectedPaths containsObject:entry.path]) [selection addIndex:index];
     }];
     [self.tableView selectRowIndexes:selection byExtendingSelection:NO];
+    self.reloadingList = NO;
     [self updateStatusColumnWidth];
     [self updateNormalizationControls];
+    [self refreshPlayer];
 }
 
 // Status widens to its longest text, so every reason can be read by scrolling
@@ -3048,6 +3817,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     
     // Set accessibility label for VoiceOver: "Column name, value"
     c.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", colTitle, cellValue];
+    if ([c isKindOfClass:NameCell.class]) {
+        ((NameCell *)c).inPlayer = e == self.playerEntry;
+        if (e == self.playerEntry) c.accessibilityLabel = [c.accessibilityLabel stringByAppendingString:@", in player"];
+    }
     
     if (![tableColumn.identifier isEqualToString:@"status"]) return;
     NSString *status = LUFSpotShownStatus(e);
@@ -3066,6 +3839,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
         [tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Row Context Menu"];
+    NSMenuItem *playItem = [menu addItemWithTitle:@"Play" action:@selector(togglePlayback:) keyEquivalent:@""];
+    playItem.target = self;
+    playItem.representedObject = entry;
+    [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Analyze Selected" action:@selector(performDryRunSelected:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Normalize Selected" action:@selector(performApplySelected:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Restore Original" action:@selector(restoreSelected:) keyEquivalent:@""].target = self;
@@ -3199,8 +3976,10 @@ static NSString *LUFSpotTargetRangeHelp(void) {
     }
     if (!paths.count) return;
     // The worker revalidates fingerprints even when reusing measurements.
+    self.analysisProgress = @"Analyzing files…";
+    self.analysisPaths = [NSSet setWithArray:paths];
     [self setBusy:YES];
-    self.statusLabel.stringValue = @"Analyzing files…";
+    self.statusLabel.stringValue = self.analysisProgress;
     [self launchWorkerWithRequest:[self workerRequestForOperation:@"analyze" paths:paths]];
 }
 
@@ -3300,6 +4079,9 @@ static NSString *LUFSpotTargetRangeHelp(void) {
 }
 
 - (void)changeFilesAtPaths:(NSArray<NSString *> *)paths operation:(NSString *)operation progress:(NSString *)progress {
+    // The player would keep playing the old version of a replaced file.
+    [self closePlayer:nil];
+    self.replacingFiles = YES;
     [self setBusy:YES];
     self.applyDone = NO;
     self.lastApplySummary = nil;

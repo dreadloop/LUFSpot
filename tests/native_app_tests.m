@@ -6,6 +6,7 @@
 #include "../app/main.m"
 #pragma clang diagnostic pop
 #undef main
+#include <objc/runtime.h>
 #include <sys/wait.h>
 
 static void Check(BOOL condition, NSString *message) {
@@ -2008,6 +2009,369 @@ static NSDictionary *TestRestore(NSString *root) {
     return restoreRequest;
 }
 
+// Renders into memory, so these tests make no sound and need no audio output.
+@interface SilentPlayer : LUFSpotPlayer
+@property (nonatomic, assign) BOOL refusesToStart;
+@end
+@implementation SilentPlayer
+- (AVAudioEngine *)newEngine {
+    AVAudioEngine *engine = [AVAudioEngine new];
+    Check([engine enableManualRenderingMode:AVAudioEngineManualRenderingModeOffline
+        format:self.file.processingFormat maximumFrameCount:4096 error:nil], @"offline audio engine");
+    return engine;
+}
+// Offline rendering never reports audio as played back.
+- (AVAudioPlayerNodeCompletionCallbackType)completionType { return AVAudioPlayerNodeCompletionDataRendered; }
+- (BOOL)play:(NSError **)error { return !self.refusesToStart && [super play:error]; }
+// Renders about this much audio and returns its level in dB. Reports the largest step between samples.
+- (double)render:(NSTimeInterval)seconds step:(float *)step {
+    AVAudioFormat *format = self.engine.manualRenderingFormat;
+    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:4096];
+    double sum = 0;
+    NSUInteger frames = 0;
+    float previous = NAN;
+    while (frames < seconds * format.sampleRate) {
+        Check([self.engine renderOffline:4096 toBuffer:buffer error:nil] == AVAudioEngineManualRenderingStatusSuccess, @"render audio");
+        for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
+            float sample = buffer.floatChannelData[0][i];
+            sum += sample * sample;
+            if (step && !isnan(previous)) *step = MAX(*step, fabsf(sample - previous));
+            previous = sample;
+        }
+        frames += buffer.frameLength;
+    }
+    return 10 * log10(sum / frames);
+}
+@end
+
+@interface PlaybackDelegate : TestDelegate
+@property (nonatomic, copy) NSString *alertTitle;
+@property (nonatomic, assign) BOOL refusesToStart;
+@end
+@implementation PlaybackDelegate
+- (LUFSpotPlayer *)newPlayerWithURL:(NSURL *)url error:(NSError **)error {
+    SilentPlayer *player = [[SilentPlayer alloc] initWithURL:url error:error];
+    player.refusesToStart = self.refusesToStart;
+    return player;
+}
+- (void)alertWithTitle:(NSString *)title message:(NSString *)message style:(NSAlertStyle)style {
+    (void)message; (void)style;
+    self.alertTitle = title;
+}
+@end
+
+static NSInteger clickedTestRow = -1;
+@interface ClickedTableView : LUFSpotTableView
+@end
+@implementation ClickedTableView
+- (NSInteger)clickedRow { return clickedTestRow; }
+@end
+
+static NSMenuItem *PlayItemForRow(TestDelegate *app, NSInteger row) {
+    NSRect cell = [app.tableView frameOfCellAtColumn:0 row:row];
+    NSPoint point = [app.tableView convertPoint:NSMakePoint(NSMidX(cell), NSMidY(cell)) toView:nil];
+    NSMenu *menu = [app tableView:app.tableView menuForEvent:[NSEvent mouseEventWithType:NSEventTypeRightMouseDown
+        location:point modifierFlags:0 timestamp:0 windowNumber:app.window.windowNumber context:nil eventNumber:0
+        clickCount:1 pressure:1]];
+    NSMenuItem *item = menu.itemArray.firstObject;
+    Check([app validateMenuItem:item], @"Play is available for a clicked track");
+    return item;
+}
+
+static NSString *HintText(AppDelegate *app) {
+    return ((NSTextField *)app.versionHint.contentViewController.view.subviews.firstObject).stringValue;
+}
+
+static NSEvent *KeyPress(NSString *characters, NSTimeInterval time) {
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:time windowNumber:0 context:nil characters:characters
+        charactersIgnoringModifiers:characters isARepeat:NO keyCode:0];
+}
+
+static void PressListKey(TestDelegate *app, NSString *characters, NSTimeInterval time) {
+    [app.tableView keyDown:KeyPress(characters, time)];
+}
+
+static NSString *WriteTone(NSString *root, NSString *name, NSTimeInterval seconds, float amplitude) {
+    NSString *path = [root stringByAppendingPathComponent:name];
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:1];
+    AVAudioFile *file = [[AVAudioFile alloc] initForWriting:[NSURL fileURLWithPath:path] settings:@{
+        AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @44100, AVNumberOfChannelsKey: @1,
+        AVLinearPCMBitDepthKey: @32, AVLinearPCMIsFloatKey: @YES, AVAudioFileTypeKey: @(kAudioFileWAVEType)} error:nil];
+    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format
+        frameCapacity:(AVAudioFrameCount)(seconds * 44100)];
+    buffer.frameLength = buffer.frameCapacity;
+    for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++)
+        buffer.floatChannelData[0][i] = amplitude * (float)sin(2 * M_PI * 100 * i / 44100);
+    Check([file writeFromBuffer:buffer error:nil], @"write tone");
+    return path;
+}
+
+static void TestPlayback(NSString *root) {
+    const double exactStep = 20 * log10(2) / 4;
+    NSString *directory = [root stringByAppendingPathComponent:@"playback"];
+    [NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    PlaybackDelegate *app = [PlaybackDelegate new];
+    app.targetDefaults = [[NSUserDefaults alloc] initWithSuiteName:[root stringByAppendingPathComponent:@"LUFSpotPlaybackTests"]];
+    [app buildWindow];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    // Importing would refuse WAV files, but the player treats them like MP3s.
+    for (NSString *name in @[@"Clover.wav", @"Long Grass.wav", @"Long Tide.wav", @"Ferry.wav"])
+        [paths addObject:[app canonicalInputPath:WriteTone(directory, name, 4, 0.01f)]];
+    [paths addObject:[directory stringByAppendingPathComponent:@"Missing.mp3"]];
+    [app commitImportedPaths:paths];
+
+    // Before analysis there is one version to play.
+    NSTimeInterval now = 100;
+    PressListKey(app, @" ", now);
+    Check(!app.playerEntry && !app.openPlayerBtn.enabled &&
+        [app.openPlayerBtn.toolTip isEqual:@"Select a track to play."], @"playing needs a selected track");
+    SelectPaths(app, @[paths[0]]);
+    [app.window makeFirstResponder:app.openPlayerBtn];
+    BOOL focused = app.window.firstResponder == app.openPlayerBtn;
+    [app.openPlayerBtn performClick:nil];
+    Check(app.playerEntry == app.fileList[0] && app.player.playing, @"the play button plays the selected track");
+    Check(!focused || app.window.firstResponder == app.playBtn, @"keyboard focus moves to the button that replaces Play");
+    [app closePlayer:nil];
+    PressListKey(app, @" ", now += 2);
+    Check(app.player.playing && !app.playerRow.hidden && app.statusRow.hidden && app.player.gain == 0 &&
+        !app.versionControl.enabled && app.versionControl.selectedSegment == -1 && [app.playerLevelLabel.stringValue isEqual:@"__._ LUFS"] &&
+        [app.playerLevelLabel.accessibilityValue isEqual:@"Not measured"],
+        @"an unanalyzed track plays as it is");
+    PressListKey(app, @"\uF703", now += 2);
+    Check(!app.prefersAfter && app.versionHint.shown && [HintText(app) isEqual:@"Analyze this track to hear After."],
+        @"trying After explains that the track needs analysis");
+    PressListKey(app, @"\x1b", now += 2);
+    Check(!app.versionHint.shown && app.playerEntry, @"Escape closes the message before the player");
+
+    // Analyzing keeps the track playing, and moves its progress to the title.
+    app.prefersAfter = YES;
+    SilentPlayer *player = (SilentPlayer *)app.player;
+    [app performDryRun:nil];
+    Check(app.player == player && player.playing && [app.window.title isEqual:@"LUFSpot \u2014 Analyzing files\u2026"],
+        @"analyzing keeps the track playing");
+    Check([app.versionControl.accessibilityHelp isEqual:@"This track is being analyzed."],
+        @"starting an analysis updates why After is unavailable");
+    PressListKey(app, @"\uF703", now += 2);
+    [app setBusy:NO];
+    Check(!app.versionHint && [app.versionControl.accessibilityHelp isEqual:@"Analyze this track to hear After."],
+        @"an analysis that ends early updates why After is unavailable");
+    [app performDryRun:nil];
+    UseRequest(app, @"analyze", paths);
+    [app handleProgressLine:@{@"current": @1, @"total": @5, @"path": paths[1]}];
+    Check([app.window.title isEqual:@"LUFSpot \u2014 Analyzed 1 of 5"], @"the title shows progress while the player is open");
+    PressListKey(app, @"\uF703", now += 2);
+    Check([HintText(app) isEqual:@"This track is being analyzed."], @"trying After explains that analysis is running");
+    PressListKey(app, @"\x1b", now += 2);
+    NSArray<NSArray<NSString *> *> *results = @[@[@"READY", @"+6.00"], @[@"NORMAL", @"+0.00"],
+        @[@"NORMAL", @"+0.00"], @[@"READY", @"+45.00"], @[@"READY", @"+6.00"]];
+    [results enumerateObjectsUsingBlock:^(NSArray<NSString *> *result, NSUInteger i, BOOL *stop) {
+        (void)stop;
+        [app handleFileDone:@{@"row": @{@"input_path": paths[i], @"status": result[0], @"original_lufs": @"-20.00",
+            @"original_tp": @"-9.00", @"actual_mp3_gain_db": result[1], @"can_restore": @(i == 2)}}];
+        if (i == 0) Check(app.versionControl.enabled && app.versionControl.selectedSegment == 0 && player.gain == 0,
+            @"After becomes available without changing what plays");
+    }];
+    [app closePlayer:nil];
+    Check([app.window.title isEqual:@"LUFSpot \u2014 5 files"] && !app.statusRow.hidden, @"closing the player returns progress to the footer");
+    PressListKey(app, @" ", now += 2);
+    Check(app.player.playing, @"a track can start during an analysis");
+    [app handleDryRunResult];
+    app.worker = nil;
+    [app setBusy:NO];
+    Check(app.player.playing && [app.window.title isEqual:@"LUFSpot \u2014 5 files"], @"the title returns after an analysis");
+
+    // A run that replaces files stops playback, and nothing plays until it ends.
+    [app changeFilesAtPaths:@[paths[0]] operation:@"normalize" progress:@"Normalizing files\u2026"];
+    Check(!app.playerEntry && app.playerRow.hidden && !app.statusRow.hidden, @"normalizing closes the player");
+    Check(!app.openPlayerBtn.enabled, @"the play button is unavailable while files are replaced");
+    PressListKey(app, @" ", now += 2);
+    [app togglePlayback:nil];
+    Check(!app.playerEntry, @"nothing plays while files are replaced");
+    app.worker = nil;
+    [app setBusy:NO];
+    Check(app.openPlayerBtn.enabled, @"the play button returns after a run");
+
+    // Before and After differ by the exact gain, at the same place in the track.
+    PressListKey(app, @" ", now += 2);
+    player = (SilentPlayer *)app.player;
+    Check(player.position == 0 && app.versionControl.selectedSegment == 0 &&
+        [app.playerLevelLabel.stringValue isEqual:@"−20.0 LUFS"] &&
+        [app.playerLevelLabel.accessibilityValue isEqual:@"−20.0 LUFS"], @"a track starts at the beginning with Before");
+    float step = 0;
+    double before = [player render:0.5 step:&step];
+    NSTimeInterval position = player.position;
+    Check(fabs(position - 0.5) < 0.1, @"position follows playback");
+    PressListKey(app, @"\uF703", now += 2);
+    Check(app.player == player && player.playing && fabs(player.position - position) < 0.001 &&
+        app.versionControl.selectedSegment == 1 && [app.playerLevelLabel.stringValue isEqual:@"−14.0 LUFS"],
+        @"switching to After keeps the place in the track");
+    float switched = 0;
+    [player render:0.2 step:&switched];
+    Check(switched < step * 2.2, @"switching makes no click");
+    Check(fabs([player render:0.5 step:NULL] - before - 4 * exactStep) < 0.05, @"After plays at the exact planned gain");
+    app.versionControl.selectedSegment = 0;
+    [app versionChanged:app.versionControl];
+    [player render:0.2 step:NULL];
+    Check(fabs([player render:0.5 step:NULL] - before) < 0.05, @"Before returns to the level of the file");
+
+    // Pause keeps the place. Seeking works during playback and while paused.
+    PressListKey(app, @" ", now += 2);
+    position = player.position;
+    Check(!player.playing && position > 1.5 && app.playerEntry && [app.playBtn.accessibilityLabel isEqual:@"Play"], @"Space pauses");
+    app.waveformView.onSeek(1);
+    Check(!player.playing && fabs(player.position - 1) < 0.001, @"seeking keeps a paused track paused");
+    PressListKey(app, @" ", now += 2);
+    app.waveformView.onSeek(3);
+    Check(player.playing && fabs(player.position - 3) < 0.001, @"seeking keeps a playing track playing");
+    [player render:1.3 step:NULL];
+    Check(WaitUntil(2, ^{ return (BOOL)!player.playing; }) && player.position == 0 && app.playerEntry &&
+        [app.playBtn.accessibilityLabel isEqual:@"Play"], @"the end of a track returns to its beginning");
+    Check(WaitUntil(2, ^{ return (BOOL)(app.waveformView.waveform.peaks[LUFSpotWaveformPeaks - 1] > 0.009f); }) &&
+        fabsf(app.waveformView.waveform.peaks[0] - 0.01f) < 0.001f, @"the waveform covers the whole track");
+
+    // Dragging moves the time, and seeking to the end finishes the track.
+    app.waveformView.dragging = YES;
+    [app.waveformView trackMouse:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+        location:[app.waveformView convertPoint:NSMakePoint(NSMidX(app.waveformView.bounds) + 1, 5) toView:nil]
+        modifierFlags:0 timestamp:0 windowNumber:app.window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+    Check(!player.playing && [app.playerTimeLabel.stringValue isEqual:@"0:02"], @"the time follows a drag while paused");
+    app.waveformView.dragging = NO;
+    PressListKey(app, @" ", now += 2);
+    app.waveformView.onSeek(player.duration);
+    Check(!player.playing && player.position == 0 && [app.playBtn.accessibilityLabel isEqual:@"Play"],
+        @"seeking to the end finishes the track");
+
+    // The engine has already stopped when it reports a change of audio output.
+    app.waveformView.onSeek(1);
+    PressListKey(app, @" ", now += 2);
+    [player render:1 step:NULL];
+    position = player.position;
+    [player.engine stop];
+    [NSNotificationCenter.defaultCenter postNotificationName:AVAudioEngineConfigurationChangeNotification object:player.engine];
+    Check(WaitUntil(2, ^{ return (BOOL)!player.playing; }) && position > 1.9 && fabs(player.position - position) < 0.001 &&
+        [app.playBtn.accessibilityLabel isEqual:@"Play"], @"a change of audio output pauses without losing the place");
+
+    // Keys that a focused player control leaves unhandled work as they do in the list.
+    [app.waveformView keyDown:KeyPress(@" ", now += 2)];
+    Check(player.playing, @"Space plays from the waveform");
+    [app.closePlayerBtn keyDown:KeyPress(@"\x1b", now += 2)];
+    Check(!app.playerEntry, @"Escape closes the player from its own controls");
+
+    // A double-click plays from the beginning, but not when it deselects the track.
+    object_setClass(app.tableView, ClickedTableView.class);
+    clickedTestRow = 0;
+    [app playClickedRow:nil];
+    app.waveformView.onSeek(2);
+    [app playClickedRow:nil];
+    Check(app.player.playing && app.player.position == 0, @"a double-click restarts the track in the player");
+    SelectPaths(app, @[paths[3]]);
+    app.alertTitle = nil;
+    [app playClickedRow:nil];
+    Check(!app.playerEntry && !app.alertTitle, @"a double-click that deselects a track does not play it");
+
+    // The row menu plays the clicked track, also within a larger selection.
+    SelectPaths(app, @[paths[0], paths[3]]);
+    NSMenuItem *item = PlayItemForRow(app, 0);
+    [app togglePlayback:item];
+    Check(app.playerEntry == app.fileList[0], @"the row menu plays the clicked track");
+    Check([app validateMenuItem:item] && [item.title isEqual:@"Pause"], @"the row menu pauses the track that plays");
+    item = PlayItemForRow(app, 3);
+    Check([item.title isEqual:@"Play"], @"the row menu offers to play another selected track");
+    [app togglePlayback:item];
+    Check(app.playerEntry == app.fileList[3] && app.player.playing, @"the row menu switches tracks");
+
+    // Filtering can move the track to an earlier row.
+    SelectPaths(app, @[paths[3]]);
+    app.filterControl.selectedSegment = 1;
+    [app filterChanged:nil];
+    Check(!app.playerEntry, @"a filter that hides the track stops it");
+    app.filterControl.selectedSegment = 0;
+    [app filterChanged:nil];
+    SelectPaths(app, @[paths[4]]);
+    app.player = [app newPlayerWithURL:[NSURL fileURLWithPath:paths[0]] error:nil];
+    app.playerEntry = app.fileList[4];
+    app.filterControl.selectedSegment = 2;
+    [app filterChanged:nil];
+    Check(app.playerEntry == app.fileList[4] && app.tableView.selectedRow == 2, @"a filter that moves the track keeps it in the player");
+    app.filterControl.selectedSegment = 0;
+    [app filterChanged:nil];
+    [app closePlayer:nil];
+
+    SelectPaths(app, @[paths[0]]);
+    PressListKey(app, @" ", now += 2);
+    player = (SilentPlayer *)app.player;
+
+    // The track in the player is always selected.
+    [app playAfter:YES];
+    [app.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:3] byExtendingSelection:YES];
+    Check(app.player == player && player.playing, @"extending the selection keeps the track playing");
+    app.filterControl.selectedSegment = 2;
+    [app filterChanged:nil];
+    Check(app.player == player && player.playing && app.filteredFileList.count == 3, @"a filter that shows the track keeps it playing");
+    app.filterControl.selectedSegment = 0;
+    [app filterChanged:nil];
+    Check(app.player == player && player.playing, @"clearing the filter keeps the track playing");
+    PressListKey(app, @"\uF701", now += 2);
+    Check(!app.playerEntry && !app.statusRow.hidden, @"selecting another track stops playback");
+
+    // The choice of version carries over. A 45 dB boost exceeds one gain unit's range.
+    SelectPaths(app, @[paths[3]]);
+    PressListKey(app, @" ", now += 2);
+    player = (SilentPlayer *)app.player;
+    Check(app.versionControl.selectedSegment == 1 && fabs(player.gain - 30 * exactStep) < 1e-9, @"After carries over to the next track");
+    Check(fabs([player render:0.5 step:NULL] - before - 30 * exactStep) < 0.05, @"the largest planned boost is exact");
+    [app removeSelected:nil];
+    Check(!app.playerEntry && !player.playing, @"removing the track stops playback");
+
+    // A track that can be restored still has no change to hear.
+    SelectPaths(app, @[paths[2]]);
+    PressListKey(app, @" ", now += 2);
+    Check(app.player.gain == 0 && !app.versionControl.enabled && app.versionControl.selectedSegment == -1 &&
+        [app.playerLevelLabel.stringValue isEqual:@"−20.0 LUFS"], @"a normal track plays as it is");
+    [app.versionControl mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSZeroPoint modifierFlags:0
+        timestamp:0 windowNumber:app.window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+    Check(app.versionHint.shown && [HintText(app) isEqual:@"Normalizing won’t change this track."],
+        @"clicking the unavailable versions explains why");
+    PressListKey(app, @"\x1b", now += 2);
+    PressListKey(app, @"\x1b", now += 2);
+    Check(!app.playerEntry, @"Escape closes the player");
+
+    // Spaces inside a typed name still select, and Space plays right after typing.
+    // AppKit compares the times of typed keys with the clock.
+    now = NSProcessInfo.processInfo.systemUptime;
+    SelectPaths(app, @[paths[4]]);
+    for (NSString *key in @[@"l", @"o", @"n", @"g", @" ", @"t"]) PressListKey(app, key, now += 0.1);
+    Check(WaitUntil(2, ^{ return (BOOL)(app.tableView.selectedRow == 2); }) && !app.playerEntry,
+        @"a space in a typed name does not play");
+    WaitUntil(2, ^{ return NO; });
+    PressListKey(app, @"c", now = NSProcessInfo.processInfo.systemUptime);
+    Check(WaitUntil(2, ^{ return (BOOL)(app.tableView.selectedRow == 0); }), @"a typed letter selects a track");
+    PressListKey(app, @" ", now += 0.1);
+    Check(app.playerEntry == app.fileList[0], @"Space after typing a letter plays the track it selected");
+    [app closePlayer:nil];
+    app.typedPrefix = @"long";
+    app.typedTime = now;
+    PressListKey(app, @"\uF700", now += 0.1);
+    PressListKey(app, @" ", now += 0.1);
+    Check(app.playerEntry == app.fileList[0], @"an arrow key ends a typed name");
+
+    // A changed target removes the planned gain but not the track.
+    app.targetField.stringValue = @"16";
+    [app commitTargetInput];
+    Check(app.playerEntry && app.player.gain == 0 && !app.versionControl.enabled, @"a new target leaves one version");
+
+    SelectPaths(app, @[paths[4]]);
+    PressListKey(app, @" ", now += 2);
+    Check(!app.playerEntry && [app.alertTitle isEqual:@"“Missing.mp3” can’t be played"], @"a missing file reports an error");
+    app.refusesToStart = YES;
+    SelectPaths(app, @[paths[0]]);
+    PressListKey(app, @" ", now += 2);
+    Check(!app.playerEntry && !app.statusRow.hidden && [app.alertTitle isEqual:@"Playback couldn’t start"],
+        @"a missing audio output reports an error");
+    [app.window orderOut:nil];
+}
+
 static void TestWindowFrameRecords(void) {
     NSString *valid = @"-1800 100 820 620 -1920 0 1920 1080 ";
     Check(LUFSpotValidWindowFrameRecord(valid), @"valid records allow negative display coordinates");
@@ -2232,6 +2596,7 @@ int main(int argc, const char *argv[]) {
         TestMeasurementColumns(root);
         TestCopyPresentation(root);
         TestListPresentation(root);
+        TestPlayback(root);
         NSDictionary *restoreRequest = TestRestore(root);
         NSDictionary *analysisRequest = TestAnalysisSelected(root);
         NSDictionary *selectedRequest = TestSelected(root);

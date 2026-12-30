@@ -38,8 +38,8 @@ jobs:
       - run: make lint
       - run: make typecheck
       - run: make test-fast
-      - run: clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror app/main.m
-      - run: clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -DLUFSPOT_BUNDLED_RUNTIME=1 app/main.m
+      - run: clang -fsyntax-only -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wextra -Werror app/main.m
+      - run: clang -fsyntax-only -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wextra -Werror -DLUFSPOT_BUNDLED_RUNTIME=1 app/main.m
 
   integration:
     runs-on: macos-15

@@ -1,9 +1,9 @@
 # LUFSpot
 
 LUFSpot adjusts MP3 loudness on macOS without re-encoding. Drop files or folders, review
-the planned gain changes, and normalize. **Normalizing replaces your original files**
-after their new versions pass verification. LUFSpot keeps no backup copies, but **Restore
-Original** can undo the change.
+the planned gain changes, listen to them, and normalize. **Normalizing replaces your
+original files** after their new versions pass verification. LUFSpot keeps no backup
+copies, but **Restore Original** can undo the change.
 
 LUFSpot defaults to approximately **-14 LUFS**. **Target loudness** accepts **-30 to -5
 LUFS** with up to one decimal place and remembers the last valid value. Boosted output
@@ -131,10 +131,12 @@ compiler. Keep both resources in the bundle.
 3. Set **Target loudness** if needed. Enter `14` or `-14` for a target of -14 LUFS.
 4. Select rows and choose **Analyze Selected** to review their measured loudness,
    true peak, and planned gain, or choose **Analyze All** to measure the whole list.
-5. Choose **Normalize All** to replace every ready track with its normalized version, or
+5. To hear a change before you make it, select a track and press Space. See
+   [Listen before you normalize](#listen-before-you-normalize).
+6. Choose **Normalize All** to replace every ready track with its normalized version, or
    **Normalize Selected** to replace only the ready tracks in your selection. There is
    no confirmation step.
-6. To undo a change, select the track and choose **Restore Original** from the File menu
+7. To undo a change, select the track and choose **Restore Original** from the File menu
    or the right-click menu.
 
 ![Analyzing twelve MP3s, then normalizing the eleven that need a gain change](docs/images/analyze-and-normalize.gif)
@@ -173,6 +175,24 @@ Right-click a row to select it, then analyze, normalize, restore, or remove the
 selection, or reveal the file in Finder. The Status column widens to fit every reason;
 scroll the list sideways or hover over a status to read it in full. Imports are disabled
 during a run. Any import already in progress is added when the run finishes.
+
+### Listen before you normalize
+
+Select a track and press Space or click the play button below the list to play it from the
+beginning. You can also double-click the track. Press the Right Arrow key or choose
+**After** to hear it at the planned gain. Press the Left Arrow key or choose **Before**
+to hear it as it is. The track keeps its place when you switch. Click the waveform to go
+to another part. Space pauses, and Escape closes the player.
+
+Playing never changes the file. LUFSpot applies the gain while it plays, by the same
+amount that normalizing would. **Before** and **After** are dimmed when there is no
+change to hear: the track needs analysis, or normalizing won't change it. Click them to
+see which.
+
+Analyzing keeps the track playing, and the window title shows the progress. **After**
+becomes available when the track is ready. Normalizing or restoring stops playback, and
+so does selecting a different track. If the sound output changes, for example when you
+unplug headphones, playback pauses.
 
 ### What happens to your files
 

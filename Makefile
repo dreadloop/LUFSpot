@@ -110,7 +110,7 @@ check: lint typecheck test-fast
 # Local source-publication checks. This builds the existing development app;
 # it does not certify a distributable app or upload anything.
 publish-check: lint typecheck test-all
-	clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror app/main.m
+	clang -fsyntax-only -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wextra -Werror app/main.m
 	bash app/build_app.sh
 	git diff --check
 	@echo "Local checks passed. Review history, licenses, and packaging before publishing."

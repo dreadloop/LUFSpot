@@ -17,6 +17,10 @@
   with up to one decimal place. Preserve the -1 dBTP boost peak ceiling.
   Do not add limiting, compression, or formats incidentally.
 - Never rewrite already-normal or immutably peak-capped tracks.
+- Playback only reads files. Apply gain live, by the exact MP3 step and never a rounded
+  1.5 dB, so After sounds like the file that normalizing would produce. Before is always the
+  file as it is now, never an undone earlier change. The track in the player is always a
+  selected one. Analyzing keeps it playing; normalizing or restoring closes the player.
 
 ## Contracts
 
@@ -53,8 +57,8 @@ make check                           # ruff + mypy + fast tool-free tests
 make test-integration                # needs ffmpeg + mp3rgain
 make test-all                        # everything, including slow tests
 make publish-check                   # complete local publication gate, no upload
-clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror app/main.m
-clang -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -DLUFSPOT_BUNDLED_RUNTIME=1 app/main.m
+clang -fsyntax-only -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wextra -Werror app/main.m
+clang -fsyntax-only -mmacosx-version-min=14.0 -fobjc-arc -Wall -Wextra -Werror -DLUFSPOT_BUNDLED_RUNTIME=1 app/main.m
 bash app/build_app.sh
 make build-release                   # self-contained arm64 app and source companion
 make verify-release                  # relocated release runtime and safety smoke

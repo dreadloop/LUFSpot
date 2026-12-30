@@ -78,7 +78,7 @@ rm "$CONTENTS/icon-partial.plist"
 
 # Compile the native drop-target executable.
 echo "==> Compiling native app executable"
-clang -framework AppKit -framework Foundation -framework UniformTypeIdentifiers -framework UserNotifications -framework QuartzCore \
+clang -framework AppKit -framework AVFoundation -framework Foundation -framework UniformTypeIdentifiers -framework UserNotifications -framework QuartzCore \
       -mmacosx-version-min="$MACOS_MIN" ${COMPILE_FLAGS[@]+"${COMPILE_FLAGS[@]}"} \
       -fobjc-arc -Wall -Wextra -Werror -O2 -o "$MACOS/LUFSpot" "$SCRIPT_DIR/main.m"
 
