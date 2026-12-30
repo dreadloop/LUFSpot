@@ -5,6 +5,8 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 ## Unreleased
 
+## 2.2.0
+
 ### Added
 
 - Hear a change before you normalize. Select a track and press Space or click the play
