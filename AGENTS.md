@@ -87,6 +87,11 @@ as `slow`. Use generated synthetic MP3 fixtures in temporary directories and
 include adversarial truncated, stale-cache, metadata, subprocess, and cleanup
 cases for safety changes.
 
+Never use a personal music file, in a test or in the app. LUFSpot replaces its
+input and keeps no backup. For manual checks, use fresh copies of generated MP3s
+and a scratch copy of the app with its own preferences, as in
+[docs/images/CAPTURE.md](docs/images/CAPTURE.md#app).
+
 ## Commit messages
 
 - Use a concise imperative subject describing the concrete change, short enough
