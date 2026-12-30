@@ -5,6 +5,8 @@ Notable user-visible changes to LUFSpot. Entries for a release move here from
 
 ## Unreleased
 
+## 2.1.0
+
 ### Added
 
 - The Dock icon shows a progress bar while LUFSpot analyzes, normalizes, or restores tracks.
