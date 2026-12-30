@@ -16,23 +16,38 @@ resulting files also work in other players.
 
 ## Install
 
-LUFSpot is currently built locally. The development build uses installed tools;
-the self-contained build bundles its Python runtime and audio tools. Neither
-build is Developer ID signed or notarized.
+The download needs an Apple Silicon Mac with macOS 14 or newer. It includes Python and
+the audio tools, so there is nothing else to install. It has not been tested on macOS 14.
+
+1. Download `LUFSpot-<version>-macos-arm64.zip` and `SHA256SUMS` from the
+   [latest release](https://github.com/dreadloop/LUFSpot/releases/latest) into the same
+   folder. To verify the download, run this in that folder:
+
+   ```sh
+   shasum -a 256 --ignore-missing -c SHA256SUMS
+   ```
+
+2. Double-click the ZIP, then move `LUFSpot.app` to Applications and open it.
+3. If macOS blocks the first launch and you trust the download, use **System Settings →
+   Privacy & Security → Open Anyway**. See [Apple's
+   instructions](https://support.apple.com/en-us/102445). The app is ad-hoc signed,
+   without a Developer ID certificate or notarization.
+
+LUFSpot replaces your MP3s and keeps no backup. Try it on copies first.
+
+## Build from source
 
 The development build needs Python 3.10 or newer with pip, Homebrew, and Xcode 26 or newer
 (selected with `xcode-select`). Setup installs ffmpeg and mp3rgain from `M-Igashi/tap`. The app targets
 macOS 14, but your Python and Homebrew packages must also support
-your macOS version. The self-contained build targets Apple Silicon and macOS 14 or
-newer. Older macOS versions and Intel Macs have not been validated for distribution.
+your macOS version. Intel Macs have not been tested.
 
 ```sh
 ./setup.sh
 ```
 
 Setup installs missing tools, bundles the pinned Mutagen metadata verifier, builds
-`LUFSpot.app`, and ad-hoc signs it. This development build is not Developer ID signed or
-notarized.
+`LUFSpot.app`, and ad-hoc signs it.
 
 ### Self-contained local build
 
@@ -56,9 +71,7 @@ LUFSpot/Mutagen program uses GPLv3 terms.
 The app includes dependency license texts in `Contents/Resources/Licenses/`.
 
 The release app uses only bundled Python and audio tools. It requires no
-Homebrew or Python installation on the recipient's Mac. It targets Apple
-Silicon and macOS 14 or later; compatibility on macOS 14 still needs a clean-Mac
-test before public distribution. Intel builds are not provided.
+Homebrew or Python installation on the recipient's Mac. Intel builds are not provided.
 
 Run `make verify-release` to repeat the relocation and safety checks. Your installed
 ffmpeg generates test fixtures; the app's bundled tools analyze, normalize, verify, and
@@ -265,7 +278,9 @@ package. Tests and the bundled worker configure their own search paths for `impo
 lufspot_core`; installed code should use `import backend.lufspot_core`.
 
 LUFSpot supports its macOS app, not a normalization command-line interface. The worker
-protocol is private. [AGENTS.md](AGENTS.md) records project rules. The
+protocol is private. See [CONTRIBUTING.md](CONTRIBUTING.md) before you open an issue or
+pull request, and report security problems as described in [SECURITY.md](SECURITY.md).
+[AGENTS.md](AGENTS.md) records project rules. The
 [changelog](CHANGELOG.md) lists user-visible changes. [Performance
 notes](docs/PERFORMANCE.md) describe the synthetic benchmark.
 Development installs allow compatible Mutagen updates. App builds pin its version in
@@ -280,8 +295,7 @@ Development installs allow compatible Mutagen updates. App builds pin its versio
   loudness relationships.
 - Already-clipped source audio is not repaired.
 - ID3 `RVA2` and Sound Check (`iTunNORM`) values do not change with the gain.
-- Public binary distribution is not yet supported. The release process still needs a
-  signing, notarization, and installation plan.
+- Downloads are not notarized, so macOS may block the first launch.
 
 LUFSpot remembers the main window's size and position between launches and keeps it
 visible if the display arrangement changes. It stores settings in macOS user defaults.

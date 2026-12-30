@@ -65,12 +65,12 @@ git diff --check
 `make check`, `make test-fast`, lint, typecheck, the `clang` line, and
 `git diff --check` need no external audio tools. `.github/workflows/ci.yml`
 runs only for `v*` version tags and manual dispatch (`gh workflow run CI`),
-because macOS minutes count ten times against the private repository's Actions
-allowance; run the checks locally for everyday changes. It has a fast job for
-the oldest and newest supported Python (3.10 and 3.14), an integration job that
-runs the full suite, and a macOS 26 job that builds `LUFSpot.app` with Xcode
-26.4.1. CI also runs `git show --format= --check --diff-merges=first-parent HEAD`
-on the committed HEAD and compiles both development and bundled-runtime launchers.
+because macOS runners can take a long time to start; run the checks locally for
+everyday changes. It has a fast job for the oldest and newest supported Python
+(3.10 and 3.14), an integration job that runs the full suite, and a macOS 26 job
+that builds `LUFSpot.app` with Xcode 26.4.1. CI also runs
+`git show --format= --check --diff-merges=first-parent HEAD` on the committed HEAD
+and compiles both development and bundled-runtime launchers.
 
 The self-contained release is separate from the development app. Its compiled
 launcher uses only bundled Python, and release workers use only bundled audio
