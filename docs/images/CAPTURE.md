@@ -4,6 +4,7 @@ How the README images were made, so they can be recaptured when the window chang
 
 | File | Size | Shows |
 | --- | --- | --- |
+| `icon.png` | 256x256 | The app icon in its default appearance |
 | `analyzed.png` | 2160x1040 | Twelve MP3s after Analyze All, with loudness, true peak, planned gain, and status |
 | `analyze-and-normalize.gif` | 1500x722, 10 fps | Pressing Analyze All, then Normalize All, until every row finishes |
 
@@ -14,6 +15,18 @@ How the README images were made, so they can be recaptured when the window chang
 - Start with the screen unlocked and leave the mouse and keyboard alone while frames are taken. Notifications and other windows can appear in the capture.
 - Launch the app in the foreground. A window started in the background can render blank.
 - Captures are Display P3. Convert them to sRGB with `sips -m "/System/Library/ColorSync/Profiles/sRGB Profile.icc" <file>` before compressing.
+
+## Icon
+
+After changing `app/AppIcon.icon`, export `icon.png` again from the repository root:
+
+```sh
+"$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool" app/AppIcon.icon \
+  --export-image --output-file docs/images/icon.png --platform macOS --rendition Default \
+  --width 256 --height 256 --scale 1
+sips -m "/System/Library/ColorSync/Profiles/sRGB Profile.icc" docs/images/icon.png
+pngquant --quality 85-98 --strip --force --output docs/images/icon.png docs/images/icon.png
+```
 
 ## Fixtures
 

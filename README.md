@@ -1,9 +1,17 @@
-# LUFSpot
+<p align="center">
+  <img src="docs/images/icon.png" width="112" alt="">
+</p>
 
-LUFSpot adjusts MP3 loudness on macOS without re-encoding. Drop files or folders, review
-the planned gain changes, listen to them, and normalize. **Normalizing replaces your
-original files** after their new versions pass verification. LUFSpot keeps no backup
+<h1 align="center">LUFSpot</h1>
+
+<p align="center">Balance the volume of your MP3s without re-encoding.</p>
+
+LUFSpot is a Mac app that turns quiet MP3s up and loud ones down. Drop in files or
+folders, review the planned changes, listen to them, and normalize. **Normalizing replaces
+your original files** after their new versions pass verification. LUFSpot keeps no backup
 copies, but **Restore Original** can undo the change.
+
+<img src="docs/images/analyzed.png" width="900" alt="LUFSpot after analysis, listing each MP3 with its loudness, true peak, planned gain, and status">
 
 LUFSpot defaults to approximately **-14 LUFS**. **Target loudness** accepts **-30 to -5
 LUFS** with up to one decimal place and remembers the last valid value. Boosted output
@@ -11,8 +19,6 @@ must measure at or below **-1 dBTP**. These defaults approximate [Spotify's Norm
 setting](https://support.spotify.com/us/artists/article/loudness-normalization/).
 LUFSpot adjusts each MP3 independently and does not control Spotify playback. The
 resulting files also work in other players.
-
-<img src="docs/images/analyzed.png" width="900" alt="LUFSpot after analysis, listing each MP3 with its loudness, true peak, planned gain, and status">
 
 ## Install
 
